@@ -1138,6 +1138,9 @@ void UiCanvas::drawWidget(const tr::XmlNode& widget, std::vector<int32_t>& path,
     if (const auto cc = childClips_.find(&widget); cc != childClips_.end())
         childClip = intersect(childClip, Rect{rect.x0 + cc->second.x0, rect.y0 + cc->second.y0, rect.x0 + cc->second.x1, rect.y0 + cc->second.y1});
     for (size_t k = 0; k < widget.children.size(); ++k) {
+        // A ComboBox's Entry is only the pattern its drop-down items are copied from: the loader (FUN_008f0ee0) adds its Button, Text
+        // and DropDown as children but not the Entry (+ 0xD4), so the game never draws it (drawn, its slot covered the button's arrow).
+        if (widget.tag == "ComboBox" && widget.children[k].tag == "Entry") continue;
         path.push_back(int32_t(k));
         drawWidget(widget.children[k], path, placed, childClip, false, target);
         path.pop_back();
