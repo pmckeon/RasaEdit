@@ -327,6 +327,8 @@ public:
     bool showFog = true;                    // distance fog in the sky colour (the .sky's own "Used" flag is false everywhere)
     bool showMapLights = true;              // the map's lights.xml (up to 32 in view, nearest first)
     bool blackBackground = false;           // clear to black instead of the sky colour (the front-end SceneView's SetClearColor)
+    // A fixed light set instead of the sky's (the front-end SceneView widgets' SetupSceneView lights, AssetPreview); placed lights still add.
+    std::optional<SceneLighting> fixedLighting;
     const std::string& globeErrors() const { return globeErrors_; }   // globe maps that could not be loaded, one per line
     bool localShadows = true;               // shadows of spot lights with CastsShadows (the game's selection, see lighting())
     bool localShadowTerrain = true;         // terrain chunks among the placed lights' shadow casters

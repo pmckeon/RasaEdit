@@ -978,7 +978,7 @@ void UiCanvas::applyButtonState(const tr::XmlNode& button) {
         else if (state == 5) def = button.attribute("PressedTextureDef");
         else if (state == 2) def = button.attribute(on ? "DownHighlightedTextureDef" : "UpHighlightedTextureDef");
         else def = button.attribute(on ? "DownTextureDef" : "UpTextureDef");
-        if (bitmap) {
+        if (bitmap && !def.empty()) {
             ButtonOverride& o = buttonOverrides_[bitmap];
             o.texture = true;
             o.textureDef = def;
@@ -987,7 +987,10 @@ void UiCanvas::applyButtonState(const tr::XmlNode& button) {
     }
     const char* texture = state == 4 ? "DisabledTextureDef" : state == 3 || state == 5 ? "DownTextureDef" : state == 2 ? "HighlightedTextureDef" : "UpTextureDef";
     const char* prefix = state == 4 ? "Disabled" : state == 3 || state == 5 ? "Down" : state == 2 ? "Highlight" : "Up";
-    if (bitmap) {
+    // An empty state texture (the constructor's "") leaves the bitmap's own texture: the game draws a button's Bitmap textureDef when
+    // the button names no state textures (UIBitmap::SetTextureByDef, FUN_008f4840, asserts on a name the definitions lack; how ""
+    // gets past it is not traced - this follows the game's visible result).
+    if (bitmap && !button.attribute(texture).empty()) {
         ButtonOverride& o = buttonOverrides_[bitmap];
         o.texture = true;
         o.textureDef = button.attribute(texture);
@@ -996,8 +999,8 @@ void UiCanvas::applyButtonState(const tr::XmlNode& button) {
         ButtonOverride& o = buttonOverrides_[textNode];
         o.colour = true;
         const std::string p = prefix;
-        if (button.hasAttribute(p + "TextColorR"))
-            for (int c = 0; c < 4; ++c) o.rgba[c] = float(intAttribute(button, (p + "TextColor" + "RGBA"[c]).c_str(), 255)) / 255.0f;
+        // Missing channels keep the constructor's 0xFFFFFFFF (opaque white), so a state without the attribute still sets white.
+        for (int c = 0; c < 4; ++c) o.rgba[c] = float(intAttribute(button, (p + "TextColor" + "RGBA"[c]).c_str(), 255)) / 255.0f;
         o.offset = true;
         o.offsetX = intAttribute(button, (p + "TextAnchorOffsetX").c_str());
         o.offsetY = intAttribute(button, (p + "TextAnchorOffsetY").c_str());

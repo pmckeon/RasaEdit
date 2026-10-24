@@ -156,7 +156,13 @@ public:
     size_t editIndexAt(const tr::XmlNode* box, int32_t x) const;
     // A slider's thumb ratio after `step` value units (the wheel), clamped to min .. max.
     static float sliderRatioStepped(const tr::XmlNode& slider, float ratio, int step);
-    static bool isButton(const tr::XmlNode& n) { return n.hasAttribute("UpTextureDef"); }
+    // Push buttons (PushButton and the parts loaded the same way: ScrollUpBtn / ScrollDownBtn, Thumb, Track, Entry) and toggle buttons
+    // (Button, ToggleButton) - by kind, as the game's factory (FUN_00897260) creates them by tag; every state attribute is optional
+    // (a hand-made button may name no texture states at all).
+    static bool isButton(const tr::XmlNode& n) {
+        return n.tag == "PushButton" || n.tag == "ScrollUpBtn" || n.tag == "ScrollDownBtn" || n.tag == "Thumb" || n.tag == "Track" ||
+               n.tag == "Entry" || n.tag == "Button" || n.tag == "ToggleButton";
+    }
     // Whether the last render sampled an animation that has not come to rest (repeat / pingpong, or before its end).
     bool animating() const { return animating_; }
 

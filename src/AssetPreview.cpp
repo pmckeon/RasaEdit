@@ -466,6 +466,35 @@ void AssetPreview::openScene(EditorContext& ctx, const std::string& mesh) {
 
 // gfxView's projection (tabula_rasa.exe FUN_005e7360, traced 2026-10-20): s = 1 / tan(fieldOfView / 2) is the scale of the view's
 // LONGER side and the other is s x long / short, so a wide view's fieldOfView is horizontal (1.047 = 60 degrees across).
+// The front-end screens' light set: gameuiutil.py g_kLoginFrontEndLightInfo (login, credits, options) and g_kCharacterFrontEndLightInfo
+// (character select / create) are the same - directional light 1 travelling (10, 0, 10), colour (0.9, 0.8, 0.8), light 2 black,
+// hemisphere top 0.95, bottom 0.3 - handed to the SceneView by SetupSceneView. VERIFIED in OpenRasa's login.trace (2026-10-25, the login
+// screen at 1920 x 1080): the game draws that view FORWARD - texture x vertex colour x (lerp(bottom, top, (N.y + 1) / 2) + Color x
+// sat(N . -Direction)) (the backdrop plates' TRDiffMapVertColorNoFog: vs_2_x gHemiLight / gDirLight[0], ps texture x oD0 x MatDiffuse
+// x 2, MatDiffuse 0.5), no fog; gDirLight[0] is the light combiner's CombinedDirLight, direction normalize((0, -1, 0) + travel x
+// luminance(colour)) = (0.4516 -0.7695 0.4516). This renderer is deferred (albedo = texture x vertex colour x 2, final = albedo x
+// light), so it gets half the light; the plates are flat, so per vertex = per pixel. Matched the in-game shot within 0 - 12 % per region.
+SceneLighting AssetPreview::frontEndLighting() {
+    const float colour[3] = {0.9f, 0.8f, 0.8f};
+    const float lum = 0.3f * colour[0] + 0.59f * colour[1] + 0.11f * colour[2];
+    const float k = lum / std::sqrt(2.0f);   // normalize(10, 0, 10) x luminance
+    tr::Vec3 travel{k, -1.0f, k};
+    const float n = std::sqrt(travel.x * travel.x + travel.y * travel.y + travel.z * travel.z);
+    travel = tr::Vec3{travel.x / n, travel.y / n, travel.z / n};
+    SceneLighting l;
+    l.towardsLight = tr::Vec3{-travel.x, -travel.y, -travel.z};
+    l.sunFront = Vec4f{0.5f * colour[0], 0.5f * colour[1], 0.5f * colour[2], 1};
+    l.sunBack = Vec4f{0, 0, 0, 1};
+    l.forwardTowards = l.towardsLight;
+    l.forwardColour = Vec4f{colour[0], colour[1], colour[2], 1};
+    l.hemiTop = Vec4f{0.475f, 0.475f, 0.475f, 1};
+    l.hemiBottom = Vec4f{0.15f, 0.15f, 0.15f, 1};
+    l.fog = false;
+    l.sunShadows = false;
+    l.clearColour = SDL_FColor{0, 0, 0, 1};
+    return l;
+}
+
 float AssetPreview::frontEndFovY(float aspect) const {
     const float halfAcross = 1.047f * 0.5f;
     return aspect >= 1.0f ? 2.0f * std::atan(std::tan(halfAcross) / aspect) : 2.0f * halfAcross;
@@ -797,6 +826,8 @@ void AssetPreview::render(EditorContext&, SDL_GPUCommandBuffer* commands) {
     }
     ViewCamera& camera = scene_->camera();
     scene_->blackBackground = frontEndCamera_;
+    if (frontEndCamera_) scene_->fixedLighting = frontEndLighting();
+    else scene_->fixedLighting.reset();
     if (frontEndCamera_) {
         camera.yaw = 0;
         camera.pitch = 0;

@@ -679,7 +679,7 @@ int SceneView::shadowCacheEntry(ShadowCache& cache, const tr::PlacedLight& light
 }
 
 SceneLighting SceneView::lighting() const {
-    SceneLighting l = skyLightingAt();
+    SceneLighting l = fixedLighting ? *fixedLighting : skyLightingAt();
     l.showLight = showLightBuffer;
     l.debugView = debugView;
     l.cameraForward = camera_.forward();

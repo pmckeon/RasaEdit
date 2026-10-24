@@ -101,6 +101,7 @@ private:
     // clears to black; the view fills the screen, so the image takes the screen's shape (frontEndAspect_: 0 = 16:9, 1 = 4:3).
     bool frontEndCamera_ = false;
     int frontEndAspect_ = 0;
+    static SceneLighting frontEndLighting();   // the front-end SceneView's light set (gameuiutil.py), as drawn by the game
     float frontEndFovY(float aspect) const;
     float animationTime_ = 0;
     const ModelAnimationLinks* links_ = nullptr;
