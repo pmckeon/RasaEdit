@@ -367,6 +367,7 @@ public:
     void setRegionEnvironmentMaps(const std::vector<std::pair<int32_t, std::string>>& regionEnvironmentMaps);
     std::string activeEnvironmentMap() const;   // lower-case file name of the cube in use ("" = none loaded)
     const std::map<std::string, std::string>& environmentMapErrors() const { return environmentMapErrors_; }
+    int skyDay = 0;                         // the sky clock's day (layers with a fractional RotsPerDay turn on from day to day)
     float timeOfDay = 0.5f;                 // fraction of the day; the map's starting sky time by default
     float startTimeOfDay() const { return startTimeOfDay_; }
     bool skyLighting = true;                // false: plain editor lighting

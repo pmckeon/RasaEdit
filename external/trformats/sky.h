@@ -256,9 +256,9 @@ Vec3 skyLightColour(const SkyLight& light, uint32_t keyType, float time);   // c
 float skyLightShadowOpacity(const SkyLight& light, float time);
 SkyFogKey sampleSkyFog(const Sky& sky, float time);                           // all zero if the sky has no fog frames
 float sampleLayerAlpha(const SkyLayer& layer, float time);                    // 1 if no alpha keys
-// A layer-space direction rotated into the world at time: initial yaw/pitch/roll, then RotsPerDay turns about the
-// rotation axis per day (order UNVERIFIED; the sun's light points straight down at time 0.5 with these rules).
-Vec3 skyLayerDirection(const SkyLayer& layer, const Vec3& direction, float time);
+// A layer-space direction rotated into the world on a day at a time of day: initial yaw/pitch/roll, then RotsPerDay turns about the
+// rotation axis per day, counted from day 0 (order of the initial angles UNVERIFIED; the sun's light points straight down at time 0.5).
+Vec3 skyLayerDirection(const SkyLayer& layer, const Vec3& direction, float time, int day = 0);
 // The keyed colour at a time of day (cyclic linear interpolation like the engine's FUN_00885af0; no keys: (0, 0, 0) alpha 1).
 SkyColourKey sampleLayerColour(const SkyLayer& layer, float time);
 Vec3 sampleLayerOffset(const SkyLayer& layer, float time);     // no keys: 0

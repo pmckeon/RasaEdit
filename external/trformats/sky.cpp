@@ -745,14 +745,20 @@ float sampleLayerAlpha(const SkyLayer& layer, float time) {
     return cyclic<SkyAlphaKey, V3>(keys, time, [](const SkyAlphaKey& k) { return V3{k.alpha, 0, 0}; }).x;
 }
 
-Vec3 skyLayerDirection(const SkyLayer& layer, const Vec3& direction, float time) {
+Vec3 skyLayerDirection(const SkyLayer& layer, const Vec3& direction, float time, int day) {
     // InitialRoll turns the other way to the other angles here (fitted to in-game shadows: Concordia Wilderness'
     // sun layer, roll -30 deg, puts the 12:00 sun east at (0.5, 0.87, 0); the opposite sign put it west and lit
     // faces that are dark in game). The engine's own rotation code is not decoded.
     Vec3 v = rotateAbout(direction, Vec3{0, 0, 1}, -layer.initialRoll);
     v = rotateAbout(v, Vec3{1, 0, 0}, layer.initialPitch);
     v = rotateAbout(v, Vec3{0, 1, 0}, layer.initialYaw);
-    const float turns = layer.rotationsPerDay * (time - std::floor(time));
+    // The turn (FUN_00885af0, traced 2026-10-26): frac(RotsPerDay x day) + RotsPerDay x time, wrapped into 0 .. 1 (added / taken 1
+    // at a time), x 2 pi (0x00c2b5e0) about the normalised RotationAxis - so a layer with a fractional RotsPerDay starts each day at a
+    // different angle. The layer's lights take the layer's rotation (FUN_008409d0 in the same loop).
+    const double whole = double(layer.rotationsPerDay) * double(day);
+    float turns = float(whole - std::floor(whole)) + layer.rotationsPerDay * (time - std::floor(time));
+    while (turns < 0.0f) turns += 1.0f;
+    while (turns > 1.0f) turns -= 1.0f;
     return rotateAbout(v, layer.rotationAxis, turns * 6.2831853f);
 }
 

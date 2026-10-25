@@ -1179,7 +1179,7 @@ SceneLighting SceneView::skyLightingAt() const {
             if (light.hemi || !light.active) continue;
             const tr::Vec3 front = scaled(tr::skyLightColour(light, 3, t), w.weight);
             const tr::Vec3 back = scaled(tr::skyLightColour(light, 4, t), w.weight);
-            const tr::Vec3 travel = tr::skyLayerDirection(layer, light.orientation, t);
+            const tr::Vec3 travel = tr::skyLayerDirection(layer, light.orientation, t, skyDay);
             const Directional d{normalized(tr::Vec3{-travel.x, -travel.y, -travel.z}), front, back, tr::skyLightShadowOpacity(light, t), light.castsShadows};
             (luminance(front) <= 0.0f && luminance(back) <= 0.0f ? unlit : directional).push_back(d);
         }
@@ -2935,9 +2935,9 @@ void SceneView::queueSkyLayers(const tr::Sky& sky, float fade) {
         Model* model = objectModelFor(layer.geoFilename);
         if (!model || !model->loaded) continue;
         // Rotation: the layer's basis vectors through the same rotation as its lights.
-        const tr::Vec3 ex = tr::skyLayerDirection(layer, tr::Vec3{1, 0, 0}, t);
-        const tr::Vec3 ey = tr::skyLayerDirection(layer, tr::Vec3{0, 1, 0}, t);
-        const tr::Vec3 ez = tr::skyLayerDirection(layer, tr::Vec3{0, 0, 1}, t);
+        const tr::Vec3 ex = tr::skyLayerDirection(layer, tr::Vec3{1, 0, 0}, t, skyDay);
+        const tr::Vec3 ey = tr::skyLayerDirection(layer, tr::Vec3{0, 1, 0}, t, skyDay);
+        const tr::Vec3 ez = tr::skyLayerDirection(layer, tr::Vec3{0, 0, 1}, t, skyDay);
         const tr::Vec3 offset = tr::sampleLayerOffset(layer, t);
         Mat4 world = identityMatrix();
         world.row0 = Vec4f{ex.x, ey.x, ez.x, camera_.position.x + offset.x};
