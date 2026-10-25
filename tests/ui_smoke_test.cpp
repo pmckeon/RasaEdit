@@ -1312,6 +1312,20 @@ int main() {
                             (long long)preview.soundFrames_);
                 check(preview.kind_ == AssetPreview::Kind::Sound && preview.soundSpec_.freq > 0, sound);
             }
+            // A Bink movie: opened from data/movies, the first frame decoded and uploaded; then the clock moved to 2 s (no audio device:
+            // wall time) decodes up to frame trunc(2 x 29.97) = 59.
+            preview.select(ctx, "ncsoft.bik");
+            frames(editor, device, 2);
+            check(preview.kind_ == AssetPreview::Kind::Movie && preview.movieShown_ == 0 && preview.movieTexture_ && preview.movie_ &&
+                      preview.movie_->width() == 960 && preview.movie_->audioChannels() == 2,
+                  "movie preview opens ncsoft.bik and shows its first frame");
+            preview.moviePlaying_ = true;
+            preview.movieWallClock_ = 2.0;
+            preview.movieLastNs_ = SDL_GetTicksNS();
+            preview.advanceMovie();
+            preview.moviePlaying_ = false;
+            std::printf("      ncsoft.bik at 2 s: frame %d, %zu audio samples waiting\n", preview.movieShown_, preview.movieAudioPending_.size());
+            check(preview.movieShown_ == 59 && !preview.movieAudioPending_.empty(), "movie preview decodes to the frame the clock reached");
             preview.select(ctx, "sky_foreas_bootcamp_d11.sky");
             frames(editor, device, 2);
             check(preview.kind_ == AssetPreview::Kind::Text && preview.text_.find("SkyData") != std::string::npos, "text preview shows the .sky");

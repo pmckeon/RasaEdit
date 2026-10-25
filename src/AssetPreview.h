@@ -11,7 +11,9 @@
 // - .pkg: the package played on a body (an object whose usable state attaches it, else the effect proxy particle_proxy.geo):
 //   accessories, particle attaches, lights and beams - timed ones for their duration - with Restart; its sound events' audio sets
 //   listed with Play buttons.
+// - .bik: the movie played (Bink.h, FFmpeg's Bink 1 decoder ported), with its sound; Play / Pause / Restart / Mute.
 
+#include "Bink.h"
 #include "ModelAnimations.h"
 #include "SoundPlayer.h"
 #include "Renderer.h"
@@ -48,8 +50,11 @@ public:
     // Opens the chosen package body (packageBody_) and plays the package on it.
     void openPackageBody(EditorContext& ctx);
 
+    // A selected movie: decodes the frames its clock has reached (called by the preview each frame; public for the smoke test).
+    void advanceMovie();
+
 private:
-    enum class Kind { None, Model, Texture, Sound, Text, Info };
+    enum class Kind { None, Model, Texture, Sound, Text, Info, Movie };
     void releaseModel();
     void openScene(EditorContext& ctx, const std::string& mesh);   // the preview scene: one entity of this model, or none ("")
     void drawAnimationModels(EditorContext& ctx);
@@ -61,6 +66,9 @@ private:
     void drawPackage(EditorContext& ctx);
     void drawTexture();
     void drawSound();
+    void releaseMovie();
+    bool restartMovie();                      // (re)opens moviePath_ and decodes the first frame
+    void drawMovie();
 
     // Decoded contents of a structured asset (.cat, .map, .vis, .mkr): titled tables, filtered together; a cell that names an asset
     // the archives hold is a link that opens it (EditorContext::showAssetRequest).
@@ -135,4 +143,21 @@ private:
     bool mixerInitialised_ = false;
     MIX_Mixer* mixer_ = nullptr;
     MIX_Track* track_ = nullptr;
+
+    // Movie (.bik, a loose file in data/movies): decoded on the main thread as the clock reaches each frame. The clock is the audio
+    // played (the stream paces the pictures; the shipped movies store their audio ~0.72 s ahead, so it stays queued), else wall time.
+    // The audio device opens on the first Play only (decoded audio waits in movieAudioPending_ until then).
+    std::unique_ptr<media::BinkMovie> movie_;
+    std::string moviePath_;
+    SDL_AudioStream* movieAudio_ = nullptr;
+    bool movieAudioSubsystem_ = false;
+    std::vector<float> movieAudioPending_;
+    uint64_t moviePushed_ = 0;                // audio sample frames given to the stream
+    double movieWallClock_ = 0;               // seconds played, for a movie without sound
+    uint64_t movieLastNs_ = 0;
+    int movieShown_ = -1;                     // the frame on screen
+    bool moviePlaying_ = false, movieMuted_ = false;
+    std::vector<uint8_t> movieRgba_;
+    bool movieChanged_ = false;
+    SDL_GPUTexture* movieTexture_ = nullptr;
 };

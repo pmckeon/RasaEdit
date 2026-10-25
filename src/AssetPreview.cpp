@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <stdexcept>
 
@@ -71,6 +72,7 @@ void AssetPreview::release() {
     renderer_.reset();
     releaseTexture();
     releaseSound();
+    releaseMovie();
     packageSound_.release();
     if (mixer_) MIX_DestroyMixer(mixer_);      // destroys its tracks too
     mixer_ = nullptr;
@@ -112,6 +114,7 @@ void AssetPreview::select(EditorContext& ctx, const std::string& name) {
     releaseModel();
     releaseTexture();
     releaseSound();
+    releaseMovie();
     links_ = nullptr;
     playing_.clear();
     animationFile_.clear();
@@ -196,7 +199,7 @@ void AssetPreview::select(EditorContext& ctx, const std::string& name) {
             // Bink video (RAD Game Tools; the game's intro, logos and the movies data/movies names after maps): the header only, as
             // FFmpeg's bink demuxer reads it - "BIK" + revision, u32 size - 8, u32 frames, u32 largest frame, u32 frames, u32 width,
             // u32 height, u32 fps numerator, u32 denominator, u32 video flags, u32 audio tracks; per track u32 (decoded size), then
-            // u16 sample rate + u16 flags (0x2000 stereo, 0x1000 DCT) each, then a u32 id each. Not played: Bink has no decoder here.
+            // u16 sample rate + u16 flags (0x2000 stereo, 0x1000 DCT) each, then a u32 id each. Played from the loose file (Bink.h).
             tr::ByteReader r(data);
             const uint32_t magic = r.u32();
             if ((magic & 0xFFFFFF) != 0x4B4942 && (magic & 0xFFFFFF) != 0x32424B) throw std::runtime_error("not a Bink file");
@@ -221,8 +224,13 @@ void AssetPreview::select(EditorContext& ctx, const std::string& name) {
                     summary_ += line;
                 }
             }
-            summary_ += "(Bink is not played: no Bink decoder in the editor)\n";
             kind_ = Kind::Info;
+            if (location && !location->inArchive) {
+                moviePath_ = location->filePath;
+                if (restartMovie()) kind_ = Kind::Movie;
+            } else {
+                summary_ += "(not played: only loose movie files are played)\n";
+            }
         } else if (ext == ".wav" || ext == ".ogg" || ext == ".mp3") {
             // Decoded on the fly while playing, from the file kept in memory (the stream reads soundFile_).
             if (!mixerInitialised_) mixerInitialised_ = MIX_Init();
@@ -550,6 +558,7 @@ void AssetPreview::draw(EditorContext& ctx) {
         case Kind::Model: drawModel(ctx); break;
         case Kind::Texture: drawTexture(); break;
         case Kind::Sound: drawSound(); break;
+        case Kind::Movie: drawMovie(); break;
         default: break;
     }
     ImGui::TextWrapped("%s", summary_.c_str());
@@ -804,6 +813,43 @@ void AssetPreview::drawModel(EditorContext& ctx) {
 }
 
 void AssetPreview::render(EditorContext&, SDL_GPUCommandBuffer* commands) {
+    if (kind_ == Kind::Movie) {
+        // The movie's picture: a texture of its size, re-uploaded when a new frame was decoded (outside any pass).
+        if (!movie_ || movieRgba_.empty() || !device_) return;
+        if (!movieTexture_) {
+            SDL_GPUTextureCreateInfo info = {};
+            info.type = SDL_GPU_TEXTURETYPE_2D;
+            info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+            info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+            info.width = uint32_t(movie_->width());
+            info.height = uint32_t(movie_->height());
+            info.layer_count_or_depth = 1;
+            info.num_levels = 1;
+            movieTexture_ = SDL_CreateGPUTexture(device_, &info);
+            movieChanged_ = true;
+        }
+        if (!movieChanged_ || !movieTexture_) return;
+        SDL_GPUTransferBufferCreateInfo tb = {};
+        tb.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+        tb.size = uint32_t(movieRgba_.size());
+        SDL_GPUTransferBuffer* buffer = SDL_CreateGPUTransferBuffer(device_, &tb);
+        void* mapped = SDL_MapGPUTransferBuffer(device_, buffer, false);
+        std::memcpy(mapped, movieRgba_.data(), movieRgba_.size());
+        SDL_UnmapGPUTransferBuffer(device_, buffer);
+        SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(commands);
+        SDL_GPUTextureTransferInfo from = {};
+        from.transfer_buffer = buffer;
+        SDL_GPUTextureRegion to = {};
+        to.texture = movieTexture_;
+        to.w = uint32_t(movie_->width());
+        to.h = uint32_t(movie_->height());
+        to.d = 1;
+        SDL_UploadToGPUTexture(copy, &from, &to, false);
+        SDL_EndGPUCopyPass(copy);
+        SDL_ReleaseGPUTransferBuffer(device_, buffer);
+        movieChanged_ = false;
+        return;
+    }
     if (kind_ != Kind::Model || !modelVisible_ || !scene_ || !renderer_ || !renderer_->colourTarget()) return;
     scene_->loadPending(0.05);
     if (particlesOnly_) {
@@ -871,6 +917,161 @@ void AssetPreview::drawTexture() {
                           ImGuiWindowFlags_HorizontalScrollbar))
         ImGui::Image(ImTextureRef((ImTextureID)(intptr_t)texture_), size);
     ImGui::EndChild();
+}
+
+void AssetPreview::releaseMovie() {
+    if (movieAudio_) SDL_DestroyAudioStream(movieAudio_);
+    movieAudio_ = nullptr;
+    if (movieAudioSubsystem_) SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    movieAudioSubsystem_ = false;
+    if (movieTexture_ && device_) SDL_ReleaseGPUTexture(device_, movieTexture_);
+    movieTexture_ = nullptr;
+    movie_.reset();
+    moviePath_.clear();
+    movieAudioPending_.clear();
+    movieRgba_.clear();
+    moviePlaying_ = false;
+    movieShown_ = -1;
+}
+
+// (Re)opens moviePath_ and decodes the first frame; the audio stream (when open) is emptied and given the new audio.
+bool AssetPreview::restartMovie() {
+    movie_ = std::make_unique<media::BinkMovie>();
+    std::string error;
+    if (!movie_->open(moviePath_, &error)) {
+        summary_ += "(not played: " + error + ")\n";
+        movie_.reset();
+        return false;
+    }
+    if (movieAudio_) {
+        SDL_PauseAudioStreamDevice(movieAudio_);
+        SDL_ClearAudioStream(movieAudio_);
+    }
+    movieAudioPending_.clear();
+    moviePushed_ = 0;
+    movieWallClock_ = 0;
+    movieShown_ = -1;
+    moviePlaying_ = false;
+    advanceMovie();
+    return movieShown_ == 0;
+}
+
+// Decodes the frames the clock has reached (the first at once) and converts the newest to RGBA: limited-range BT.601 (full range for
+// the 'k' revision), each chroma sample over 2 x 2 pixels - binkw32's own conversion is not traced. Unlike the game (which closes a
+// movie once Bink's next frame number reaches the frame count), the preview shows every frame.
+void AssetPreview::advanceMovie() {
+    if (!movie_) return;
+    const uint64_t now = SDL_GetTicksNS();
+    double clock = 0;
+    if (movieAudio_ && movie_->audioChannels()) {
+        const int queued = std::max(SDL_GetAudioStreamQueued(movieAudio_), 0);
+        clock = std::max(double(moviePushed_) - double(queued) / (4.0 * movie_->audioChannels()), 0.0) / movie_->audioRate();
+    } else {
+        if (moviePlaying_) movieWallClock_ += double(now - movieLastNs_) / 1e9;
+        clock = movieWallClock_;
+    }
+    movieLastNs_ = now;
+    const int due = movieShown_ < 0 ? 0 : moviePlaying_ ? int(std::floor(clock * movie_->framesPerSecond())) : movieShown_;
+    bool decoded = false;
+    while (movieShown_ < due && movie_->nextFrame() < movie_->frameCount()) {
+        std::string error;
+        if (!movie_->decodeNext(&error)) {
+            summary_ += "(frame " + std::to_string(movie_->nextFrame()) + ": " + error + ")\n";
+            moviePlaying_ = false;
+            break;
+        }
+        ++movieShown_;
+        decoded = true;
+        const std::vector<float> samples = movie_->takeAudio();
+        if (movieAudio_) {
+            SDL_PutAudioStreamData(movieAudio_, samples.data(), int(samples.size() * sizeof(float)));
+            moviePushed_ += samples.size() / size_t(std::max(movie_->audioChannels(), 1));
+        } else {
+            movieAudioPending_.insert(movieAudioPending_.end(), samples.begin(), samples.end());
+        }
+    }
+    // The end: the last frame has had its time.
+    if (moviePlaying_ && movie_->nextFrame() >= movie_->frameCount() && clock * movie_->framesPerSecond() >= double(movie_->frameCount())) {
+        moviePlaying_ = false;
+        if (movieAudio_) SDL_PauseAudioStreamDevice(movieAudio_);
+    }
+    if (!decoded) return;
+    const int w = movie_->width(), h = movie_->height();
+    movieRgba_.resize(size_t(w) * size_t(h) * 4);
+    const bool full = movie_->fullRange();
+    const int ky = full ? 65536 : 76309, rv = full ? 91881 : 104597, gu = full ? 22554 : 25675, gv = full ? 46802 : 53279,
+              bu = full ? 116130 : 132201, y0 = full ? 0 : 16;
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* yr = movie_->plane(0) + y * movie_->stride(0);
+        const uint8_t* ur = movie_->plane(1) + (y >> 1) * movie_->stride(1);
+        const uint8_t* vr = movie_->plane(2) + (y >> 1) * movie_->stride(2);
+        uint8_t* out = movieRgba_.data() + size_t(y) * size_t(w) * 4;
+        for (int x = 0; x < w; ++x, out += 4) {
+            const int l = (yr[x] - y0) * ky, u = ur[x >> 1] - 128, v = vr[x >> 1] - 128;
+            out[0] = uint8_t(std::clamp((l + rv * v + 32768) >> 16, 0, 255));
+            out[1] = uint8_t(std::clamp((l - gu * u - gv * v + 32768) >> 16, 0, 255));
+            out[2] = uint8_t(std::clamp((l + bu * u + 32768) >> 16, 0, 255));
+            out[3] = 255;
+        }
+    }
+    movieChanged_ = true;
+}
+
+void AssetPreview::drawMovie() {
+    if (!movie_) return;
+    advanceMovie();
+    const bool atEnd = movie_->nextFrame() >= movie_->frameCount() && !moviePlaying_;
+    if (ImGui::Button(moviePlaying_ ? "Pause" : atEnd ? "Play again" : "Play")) {
+        if (atEnd) restartMovie();
+        moviePlaying_ = !moviePlaying_ || atEnd;
+        if (moviePlaying_ && !movieAudio_ && movie_->audioChannels()) {
+            // The audio device opens on the first Play only; the audio decoded so far goes in first.
+            movieAudioSubsystem_ = SDL_InitSubSystem(SDL_INIT_AUDIO);
+            const SDL_AudioSpec spec = {SDL_AUDIO_F32, movie_->audioChannels(), movie_->audioRate()};
+            movieAudio_ = movieAudioSubsystem_ ? SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr) : nullptr;
+            if (!movieAudio_) summary_ += std::string("(no audio output: ") + SDL_GetError() + ")\n";
+        }
+        if (movieAudio_ && !movieAudioPending_.empty()) {
+            SDL_SetAudioStreamGain(movieAudio_, movieMuted_ ? 0.0f : 1.0f);
+            SDL_PutAudioStreamData(movieAudio_, movieAudioPending_.data(), int(movieAudioPending_.size() * sizeof(float)));
+            moviePushed_ += movieAudioPending_.size() / size_t(movie_->audioChannels());
+            movieAudioPending_.clear();
+        }
+        if (movieAudio_) {
+            if (moviePlaying_) SDL_ResumeAudioStreamDevice(movieAudio_);
+            else SDL_PauseAudioStreamDevice(movieAudio_);
+        }
+        movieLastNs_ = SDL_GetTicksNS();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Restart")) {
+        const bool was = moviePlaying_;
+        restartMovie();
+        moviePlaying_ = was;
+        if (movieAudio_) {
+            SDL_PutAudioStreamData(movieAudio_, movieAudioPending_.data(), int(movieAudioPending_.size() * sizeof(float)));
+            moviePushed_ += movieAudioPending_.size() / size_t(std::max(movie_->audioChannels(), 1));
+            movieAudioPending_.clear();
+            if (was) SDL_ResumeAudioStreamDevice(movieAudio_);
+        }
+        movieLastNs_ = SDL_GetTicksNS();
+    }
+    if (movie_->audioChannels()) {
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Mute", &movieMuted_) && movieAudio_) SDL_SetAudioStreamGain(movieAudio_, movieMuted_ ? 0.0f : 1.0f);
+    }
+    ImGui::SameLine();
+    const double fps = movie_->framesPerSecond();
+    char label[96];
+    std::snprintf(label, sizeof label, "frame %d / %u   %.1f / %.1f s", movieShown_ + 1, movie_->frameCount(),
+                  fps > 0 ? (movieShown_ + 1) / fps : 0.0, fps > 0 ? movie_->frameCount() / fps : 0.0);
+    ImGui::ProgressBar(float(movieShown_ + 1) / float(std::max<uint32_t>(movie_->frameCount(), 1)), ImVec2(-1, 0), label);
+    if (!movieTexture_) return;
+    // The picture keeps the movie's shape (the game's UIMovie fits it the same way), as wide as the panel allows.
+    const ImVec2 room = ImGui::GetContentRegionAvail();
+    const float scale = std::max(0.05f, std::min(std::max(32.0f, room.x) / float(movie_->width()),
+                                                 std::max(120.0f, room.y * 0.7f) / float(movie_->height())));
+    ImGui::Image(ImTextureRef((ImTextureID)(intptr_t)movieTexture_), ImVec2(float(movie_->width()) * scale, float(movie_->height()) * scale));
 }
 
 void AssetPreview::drawSound() {

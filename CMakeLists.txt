@@ -54,6 +54,7 @@ add_executable (RasaEdit
     "src/Panels.cpp" "src/Panels.h"
     "src/AssetPreview.cpp" "src/AssetPreview.h"
     "src/SoundPlayer.cpp" "src/SoundPlayer.h"
+    "src/Bink.cpp" "src/Bink.h" "src/BinkData.h"
     "src/TerrainOverview.cpp" "src/TerrainOverview.h"
     "src/RadarMap.cpp" "src/RadarMap.h"
     "src/GpuTexture.cpp" "src/GpuTexture.h"
@@ -108,7 +109,7 @@ if (RASAEDIT_BUILD_TESTS)
     target_link_libraries(viewport_test PRIVATE SDL3::SDL3 Freetype::Freetype trformats ${RASAEDIT_SQLITE})
 
     # Whole-editor smoke test: real ImGui frames and both workspaces, headless.
-    add_executable(ui_smoke_test tests/ui_smoke_test.cpp src/Editor.cpp src/EditorContext.cpp src/ClientWorkspace.cpp src/ClientPvs.cpp src/ClientCollision.cpp src/Collision.cpp src/GameConfig.cpp src/RasaNetMapUsables.cpp src/ServerWorkspace.cpp src/MissionEditor.cpp src/Lookups.cpp src/ModelExchange.cpp src/ModelImport.cpp src/BlenderPanel.cpp src/AssetsWorkspace.cpp src/ModelAnimations.cpp src/MissionValidation.cpp src/Json.cpp src/LootEditor.cpp src/ModuleEditor.cpp src/RecipeEditor.cpp src/Panels.cpp src/AssetPreview.cpp src/SoundPlayer.cpp
+    add_executable(ui_smoke_test tests/ui_smoke_test.cpp src/Editor.cpp src/EditorContext.cpp src/ClientWorkspace.cpp src/ClientPvs.cpp src/ClientCollision.cpp src/Collision.cpp src/GameConfig.cpp src/RasaNetMapUsables.cpp src/ServerWorkspace.cpp src/MissionEditor.cpp src/Lookups.cpp src/ModelExchange.cpp src/ModelImport.cpp src/BlenderPanel.cpp src/AssetsWorkspace.cpp src/ModelAnimations.cpp src/MissionValidation.cpp src/Json.cpp src/LootEditor.cpp src/ModuleEditor.cpp src/RecipeEditor.cpp src/Panels.cpp src/AssetPreview.cpp src/SoundPlayer.cpp src/Bink.cpp
                    src/Renderer.cpp src/SceneView.cpp src/PvsBuilder.cpp src/ParticleSim.cpp src/Beams.cpp src/GpuTexture.cpp src/WorldDatabase.cpp src/Migrations.cpp src/DbConnection.cpp src/Avatar.cpp src/TerrainOverview.cpp src/RadarMap.cpp src/UiCanvas.cpp src/UiSchema.cpp src/UiWorkspace.cpp src/UiDefinitions.cpp src/TextWorkspace.cpp)
     target_include_directories(ui_smoke_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(ui_smoke_test PRIVATE SDL3::SDL3 SDL3_mixer::SDL3_mixer imgui::imgui Freetype::Freetype trformats ${RASAEDIT_SQLITE})
