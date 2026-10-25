@@ -168,6 +168,8 @@ Renderer::Renderer(SDL_GPUDevice* device) : device_(device) {
                                    SDL_GPU_SHADERSTAGE_FRAGMENT, 1);
     refractFragment_ = createShader(refractFragmentDxil, sizeof refractFragmentDxil, refractFragmentSpirv, sizeof refractFragmentSpirv, "psRefract",
                                     SDL_GPU_SHADERSTAGE_FRAGMENT, 5);
+    transporterFragment_ = createShader(transporterFragmentDxil, sizeof transporterFragmentDxil, transporterFragmentSpirv,
+                                        sizeof transporterFragmentSpirv, "psMain", SDL_GPU_SHADERSTAGE_FRAGMENT, 2);
     if (!SDL_GPUTextureSupportsFormat(device_, depthFormat_, SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET))
         depthFormat_ = SDL_GPU_TEXTUREFORMAT_D24_UNORM;
     trianglePipeline_ = createPipeline(sceneVertex_, sceneFragment_, SDL_GPU_PRIMITIVETYPE_TRIANGLELIST);
@@ -184,6 +186,8 @@ Renderer::Renderer(SDL_GPUDevice* device) : device_(device) {
     culledTranslucentPipeline_ = createPipeline(sceneVertex_, sceneFragment_, SDL_GPU_PRIMITIVETYPE_TRIANGLELIST, 1, true, flip);
     subtractivePipeline_ = createPipeline(sceneVertex_, sceneFragment_, SDL_GPU_PRIMITIVETYPE_TRIANGLELIST, 3);
     refractPipeline_ = createPipeline(sceneVertex_, refractFragment_, SDL_GPU_PRIMITIVETYPE_TRIANGLELIST, 4, false, false, false);   // no depth target
+    transporterPipeline_ = createPipeline(sceneVertex_, transporterFragment_, SDL_GPU_PRIMITIVETYPE_TRIANGLELIST, 2);
+    culledTransporterPipeline_ = createPipeline(sceneVertex_, transporterFragment_, SDL_GPU_PRIMITIVETYPE_TRIANGLELIST, 2, true, flip);
     linearSampler_ = createSampler(device_, true, true);
     pointSampler_ = createSampler(device_, false, false);
     clampSampler_ = createSampler(device_, true, false);
@@ -327,6 +331,8 @@ Renderer::Renderer(SDL_GPUDevice* device) : device_(device) {
     white_ = uploadRgbaTexture(device_, &white, 1, 1);
     const uint32_t black = 0xFF000000;
     black_ = uploadRgbaTexture(device_, &black, 1, 1);
+    const uint32_t grey = 0xFF808080;
+    grey_ = uploadRgbaTexture(device_, &grey, 1, 1);
     {
         SDL_GPUTextureCreateInfo t = {};
         t.type = SDL_GPU_TEXTURETYPE_3D;
@@ -365,6 +371,7 @@ Renderer::~Renderer() {
     if (depth_) SDL_ReleaseGPUTexture(device_, depth_);
     if (white_) SDL_ReleaseGPUTexture(device_, white_);
     if (black_) SDL_ReleaseGPUTexture(device_, black_);
+    if (grey_) SDL_ReleaseGPUTexture(device_, grey_);
     if (blackCube_) SDL_ReleaseGPUTexture(device_, blackCube_);
     if (whiteVolume_) SDL_ReleaseGPUTexture(device_, whiteVolume_);
     if (linearSampler_) SDL_ReleaseGPUSampler(device_, linearSampler_);
@@ -386,10 +393,10 @@ Renderer::~Renderer() {
     if (skinDummy_) SDL_ReleaseGPUBuffer(device_, skinDummy_);
     if (particleBuffer_) SDL_ReleaseGPUBuffer(device_, particleBuffer_);
     if (particleTransfer_) SDL_ReleaseGPUTransferBuffer(device_, particleTransfer_);
-    for (SDL_GPUGraphicsPipeline* p : {trianglePipeline_, culledTrianglePipeline_, linePipeline_, terrainPipeline_, culledTerrainPipeline_, translucentPipeline_, additivePipeline_, culledAdditivePipeline_, culledTranslucentPipeline_, subtractivePipeline_, refractPipeline_})
+    for (SDL_GPUGraphicsPipeline* p : {trianglePipeline_, culledTrianglePipeline_, linePipeline_, terrainPipeline_, culledTerrainPipeline_, translucentPipeline_, additivePipeline_, culledAdditivePipeline_, culledTranslucentPipeline_, subtractivePipeline_, refractPipeline_, transporterPipeline_, culledTransporterPipeline_})
         if (p) SDL_ReleaseGPUGraphicsPipeline(device_, p);
     if (frameCopy_) SDL_ReleaseGPUTexture(device_, frameCopy_);
-    for (SDL_GPUShader* s : {sceneVertex_, sceneFragment_, terrainVertex_, terrainFragment_, refractFragment_})
+    for (SDL_GPUShader* s : {sceneVertex_, sceneFragment_, terrainVertex_, terrainFragment_, refractFragment_, transporterFragment_})
         if (s) SDL_ReleaseGPUShader(device_, s);
     if (shadowAtlas_) SDL_ReleaseGPUTexture(device_, shadowAtlas_);
     if (cookies_) SDL_ReleaseGPUTexture(device_, cookies_);
@@ -620,6 +627,7 @@ void Renderer::beginFrame(const Mat4& viewProjection, const tr::Vec3& cameraPosi
     draws_.clear();
     translucentDraws_.clear();
     additiveDraws_.clear();
+    transporterDraws_.clear();
     skyDraws_.clear();
     refractDraws_.clear();
     waterDraws_.clear();
@@ -663,6 +671,12 @@ void Renderer::draw(const GpuMesh& mesh, const Mat4& model, const Vec4f& tint, b
         return;
     }
     draws_.push_back(item);
+}
+
+void Renderer::drawTransporter(const GpuMesh& mesh, const Mat4& model, const TransporterOverlay& overlay, bool cullBack) {
+    if (lighting_.showLight) return;              // forward: not in the light buffer
+    if (!mesh.vertices || mesh.indexCount == 0) return;
+    transporterDraws_.push_back(TransporterItem{&mesh, model, overlay, currentSkin_, currentBoneBase_, currentSkinNormals_, cullBack});
 }
 
 void Renderer::drawRefract(const GpuMesh& mesh, const Mat4& model, const RefractMaterial& material) {
@@ -1143,6 +1157,28 @@ void Renderer::record(SDL_GPUCommandBuffer* /*caller's command buffer: the scene
         bound = nullptr;
     }
     for (const DrawItem& item : translucentDraws_) recordItem(commands, pass, item, bound);     // after all opaque geometry
+    for (const TransporterItem& item : transporterDraws_) {                                     // TRN2 overlays over their bodies
+        if (reserveDescriptors(commands, pass, 2, 2)) bound = nullptr;
+        SDL_GPUGraphicsPipeline* pipeline = cullBackFaces && item.cullBack ? culledTransporterPipeline_ : transporterPipeline_;
+        if (pipeline != bound) {
+            SDL_BindGPUGraphicsPipeline(pass, pipeline);
+            bound = pipeline;
+        }
+        SDL_GPUBufferBinding vertexBinding = {item.mesh->vertices, 0};
+        SDL_BindGPUVertexBuffers(pass, 0, &vertexBinding, 1);
+        SDL_GPUBufferBinding indexBinding = {item.mesh->indices, 0};
+        SDL_BindGPUIndexBuffer(pass, &indexBinding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+        VertexUniforms vertexUniforms{viewProjection_, item.model, item.skinVertices ? 1u : 0u, item.boneBase, item.skinNormals ? 1u : 0u, 0};
+        SDL_PushGPUVertexUniformData(commands, 0, &vertexUniforms, sizeof vertexUniforms);
+        bindSkin(pass, item.skinVertices);
+        const SDL_GPUTextureSamplerBinding samplers[2] = {{item.overlay.diffuse ? item.overlay.diffuse : black_, linearSampler_},
+                                                          {item.overlay.detail ? item.overlay.detail : grey_, linearSampler_}};
+        SDL_BindGPUFragmentSamplers(pass, 0, samplers, 2);
+        const TransporterOverlay& o = item.overlay;
+        const Vec4f u[7] = {o.diffuseU, o.diffuseV, o.detailU, o.detailV, o.anchor, o.projection, o.colour};
+        SDL_PushGPUFragmentUniformData(commands, 0, u, sizeof u);
+        SDL_DrawGPUIndexedPrimitives(pass, item.mesh->indexCount, 1, 0, 0, 0);
+    }
     for (const DrawItem& item : additiveDraws_) recordItem(commands, pass, item, bound);        // glows, holograms, light cones
     recordParticles(commands, pass);
     if (refraction) {

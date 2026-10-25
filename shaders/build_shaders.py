@@ -20,6 +20,7 @@ SHADERS = [   # (array name prefix, source, entry point, profile)
     ('waterFragment', 'water.hlsl', 'psWater', 'ps_6_0'),
     ('pvsCount', 'pvs.hlsl', 'csCount', 'cs_6_0'),
     ('pvsMark', 'pvs.hlsl', 'csMark', 'cs_6_0'),
+    ('transporterFragment', 'transporter.hlsl', 'psMain', 'ps_6_0'),
 ]
 
 def compile(dxc, source, entry, profile, spirv):

@@ -282,9 +282,9 @@ struct SfxBeam {
 // FUN_00767550, trigger FUN_00766ec0; all 253 shipped events parse exactly): u8 (+ 8), u8 target (+ 0xc), u8 loop (+ 0x2c, a
 // TRasa::ModifierTrack at + 0x14), u32 n, n x (f32 seconds, f32 opacity), [v2+: u32 durationMs (+ 0x30; v1: the last key x 1000)],
 // [v3: u8 (+ 0x10: when set the trigger looks up something on the body first - NOT traced)]. The trigger makes a product
-// (FUN_007779b0) per selected body that animates its opacity (NOT traced further). Every object use of it is a state TRANSITION
-// (usabledata.specialFX (class, state, previous state) with a previous state other than 97): dropships flying in / out, a reactor
-// destroyed, deaths - none is a steady state the editor shows, so the editor parses it and does not apply it.
+// (FUN_007779b0, TRasa::SfxAnimateOpacityProduct) per selected body that multiplies the body's opacity by the curve (see
+// SceneView::bodyOpacity). Object uses are state TRANSITIONS (usabledata.specialFX with a previous state other than 97: dropships,
+// deaths); the character select's vfx_tierselect_recruit.pkg fades each new mannequin in with it.
 struct SfxOpacity {
     uint32_t version = 0;
     uint32_t marker = 0, target = 0;
@@ -373,6 +373,34 @@ struct SfxTimer {
 // fires 0; `TIME` events fire Timer markers; `STOP` (SfxStopEvent, trigger FUN_00764a10 -> FUN_00755250) stops every live product
 // and fires 24. The other markers come from outside the package (the body's animation markers, ability scripts - NOT traced).
 // Shipped: 2,201 of 3,583 particle attaches, 819 of 1,112 lights and 1,703 of 2,775 sounds wait for 0.
+// `TRN2` transporter overlay v1 (TRasa::SfxTransporter2VFXEvent, unserializer FUN_00766180, product SfxTransporter2VFXProduct:
+// constructor FUN_00776a60, update FUN_00777090, apply FUN_00777380; read 2026-10-25): u8 marker (+ 8), u8 location (+ 0xc),
+// u32 durationMs (+ 0x14; the product ends at it, 0 = never), u32 blend mode (+ 0x18; non-zero passes a phase to FUN_007ffe50 - NOT
+// traced), the diffuse layer: asset texture, u32 projection (+ 0x34), f32 rotation (+ 0x3c, radians), f32 x2 scale (+ 0x88), curves u /
+// v scroll; the detail layer the same; four colour curves (TransporterColor r, g, b, a); u8 connection point (+ 0x10; 0 = the body,
+// else the accessory on that connection point - the shipped values 66 Pistol_Holster, 11 Right_Hand, 62). A curve here is u8 loop,
+// f32 min, f32 max (editor limits), u32 n, n x (f32 seconds, f32 value). The product makes TRTransporter2.fx an extra material of the
+// body (FUN_00817920) and per frame sets DiffMapUVTransform / DetMapUVTransform = Scaling(s) x translation(u, v curves) x RotationZ
+// (FUN_00776ea0; for projection <= 2 the scale is max(scale, 1e-4) / the body's bounds extent along the projection's axes: 0 x, y,
+// 1 z, y, 2 x, z), TransporterColor = the colour curves, Anchor = the body's position. Each curve runs on its own clock (ms of frame
+// time x 0.001), wrapped at its last key whatever its loop byte; the colour curves share one. All 172 shipped events are v1 and
+// parse exactly (viewport_test RASA_PKGSCAN; =transporters lists them). The older TRNS (SfxTransporterVFXEvent, TRTransporter.fx, three
+// layers, 146 events) is not read.
+struct SfxTransporterLayer {
+    std::string texture;
+    uint32_t projection = 0;
+    float rotation = 0;
+    float scaleU = 1, scaleV = 1;
+    SfxCurve scrollU, scrollV;
+};
+struct SfxTransporter {
+    uint32_t version = 0;
+    uint32_t marker = 0, location = 0;
+    uint32_t durationMs = 0, blendMode = 0;
+    SfxTransporterLayer diffuse, detail;
+    SfxCurve colourR, colourG, colourB, colourA;
+    uint32_t connectionPoint = 0;
+};
 struct SfxPackage {
     std::vector<uint32_t> events;                // every event's tag, in order
     std::vector<uint32_t> eventMarkers;          // each event's first byte (+ 8 on the event object: the marker that fires it)
@@ -381,6 +409,7 @@ struct SfxPackage {
     std::vector<SfxLight> lights;
     std::vector<SfxBeam> beams;
     std::vector<SfxOpacity> opacities;
+    std::vector<SfxTransporter> transporters;
     std::vector<SfxSound> sounds;
     std::vector<SfxTimer> timers;
     std::vector<uint32_t> stops;                 // `STOP` events' markers

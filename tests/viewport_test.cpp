@@ -361,6 +361,17 @@ int main(int argc, char** argv) {
             if (envValue("RASA_SHOWLIGHT")) scene.showLightBuffer = true;
             if (envValue("RASA_NOENV")) scene.environmentMaps = false;
             if (const char* lt = envValue("RASA_LIGHTTIME")) scene.lightTime = float(std::atof(lt));   // light modifier time, s
+            // RASA_PKGON=<entity>,<package>,<seconds>: play a special-FX package on a map entity (as the Assets preview does) and draw the
+            // frame that many seconds after its start - e.g. its AOPC fade and TRN2 overlays.
+            if (const char* v = envValue("RASA_PKGON")) {
+                const std::string spec = v;
+                const size_t a = spec.find(','), b = spec.rfind(',');
+                if (a != std::string::npos && b > a) {
+                    scene.previewTimedEffects = true;
+                    scene.setEntityPackage(size_t(std::atoi(spec.c_str())), spec.substr(a + 1, b - a - 1));
+                    scene.lightTime += float(std::atof(spec.c_str() + b + 1));
+                }
+            }
             // RASA_LIGHTSTEPS=<seconds>: advance the clock frame by frame as the app does (advanceLights at 30 Hz) instead of setting it.
             if (const char* ls = envValue("RASA_LIGHTSTEPS")) for (int k = 0; k < int(std::atof(ls) * 30.0f); ++k) scene.advanceLights(1.0f / 30.0f);
             if (envValue("RASA_NOLIGHTMODS")) scene.animateLights = false;
@@ -454,7 +465,7 @@ int main(int argc, char** argv) {
             std::map<uint32_t, size_t> tags;                     // every event chunk's tag (decoded or not)
             std::map<uint32_t, std::string> tagExample;
             std::map<uint32_t, std::map<uint32_t, size_t>> markers;   // tag -> first byte (the marker) -> events
-            size_t tracers = 0, towards = 0, projectiles = 0;
+            size_t tracers = 0, towards = 0, projectiles = 0, transporters = 0;
             std::map<uint32_t, size_t> tracerTargets, towardsTargets;   // tracers by target; towards by source x 100 + target
             std::map<uint32_t, size_t> timerFires;
             size_t timersAtOnce = 0;   // tag -> first byte (the marker) -> events
@@ -477,7 +488,17 @@ int main(int argc, char** argv) {
                     lights += p.lights.size();
                     beams += p.beams.size();
                     opacities += p.opacities.size();
+                    transporters += p.transporters.size();
                     sounds += p.sounds.size();
+                    // RASA_PKGSCAN=transporters: packages with a TRN2 overlay or an AOPC opacity event.
+                    if (std::string(envValue("RASA_PKGSCAN")) == "transporters" && (!p.transporters.empty() || !p.opacities.empty())) {
+                        std::printf("overlay package %s:", name.c_str());
+                        for (const tr::SfxTransporter& t : p.transporters)
+                            std::printf(" [TRN2 marker %u %u ms %s / %s proj %u / %u cp %u]", t.marker, t.durationMs, t.diffuse.texture.c_str(),
+                                        t.detail.texture.c_str(), t.diffuse.projection, t.detail.projection, t.connectionPoint);
+                        for (const tr::SfxOpacity& o : p.opacities) std::printf(" [AOPC marker %u target %u %u ms]", o.marker, o.target, o.durationMs);
+                        std::printf("\n");
+                    }
                     // RASA_PKGSCAN=tracers: packages with an accessory tracer or a particles-towards event, with their assets.
                     if (std::string(envValue("RASA_PKGSCAN")) == "tracers") {
                         for (const tr::SfxTracer& t : p.tracers)
@@ -510,8 +531,9 @@ int main(int argc, char** argv) {
                 for (const auto& [m, c] : markers[t]) std::printf(" %u x%zu", m, c);
                 std::printf("\n");
             }
-            std::printf("pkg scan: %zu packages, %zu failed; %zu accessories, %zu particle attaches, %zu lights, %zu beams, %zu opacities, %zu sounds\n",
-                        packages, failed, accessories, particles, lights, beams, opacities, sounds);
+            std::printf("pkg scan: %zu packages, %zu failed; %zu accessories, %zu particle attaches, %zu lights, %zu beams, %zu opacities, %zu "
+                        "transporter overlays, %zu sounds\n",
+                        packages, failed, accessories, particles, lights, beams, opacities, transporters, sounds);
             std::printf("pkg parsed: %zu tracers (targets", tracers);
             for (const auto& [t, n] : tracerTargets) std::printf(" %u x%zu", t, n);
             std::printf("), %zu particles-towards (source,target", towards);

@@ -278,6 +278,18 @@ public:
     void drawAdditive(const GpuMesh& mesh, const Mat4& model, const Vec4f& tint, SDL_GPUTexture* texture, bool lit = false,
                       SDL_GPUTexture* detail = nullptr, int detailSet = 0, bool cullBack = false,
                       const TrMaterial* uvTransforms = nullptr);
+    // The game's TRTransporter2.fx overlay (a special-FX package's TRN2 event, e.g. the character select's fade-in glow): drawn over a
+    // body piece after the translucent pieces, see shaders/transporter.hlsl. UV transforms: the first two columns of each layer's
+    // D3D texture matrix (S x T x R, SfxTransporter2VFXProduct FUN_00776ea0).
+    struct TransporterOverlay {
+        SDL_GPUTexture* diffuse = nullptr;
+        SDL_GPUTexture* detail = nullptr;
+        Vec4f diffuseU{1, 0, 0, 0}, diffuseV{0, 1, 0, 0}, detailU{1, 0, 0, 0}, detailV{0, 1, 0, 0};
+        Vec4f anchor{0, 0, 0, 0};
+        Vec4f projection{0, 0, 0, 0};
+        Vec4f colour{1, 1, 1, 1};
+    };
+    void drawTransporter(const GpuMesh& mesh, const Mat4& model, const TransporterOverlay& overlay, bool cullBack);
     // The game's TRAdditiveAnisoSpec* effects (holograms): additive, with detail/decal layers and a view-angle light ramp.
     void drawAnisoAdditive(const GpuMesh& mesh, const Mat4& model, const AnisoMaterial& material, bool cullBack = false, bool sky = false);
     // Sky layers (TRasa::SkyLayer bodies in the Sky phase, see SceneView::queueSky): drawn after the opaque geometry and before
@@ -406,6 +418,19 @@ private:
     SDL_GPUGraphicsPipeline* translucentPipeline_ = nullptr;
     SDL_GPUGraphicsPipeline* refractPipeline_ = nullptr;
     SDL_GPUShader* refractFragment_ = nullptr;
+    SDL_GPUShader* transporterFragment_ = nullptr;
+    SDL_GPUGraphicsPipeline* transporterPipeline_ = nullptr;
+    SDL_GPUGraphicsPipeline* culledTransporterPipeline_ = nullptr;
+    struct TransporterItem {
+        const GpuMesh* mesh;
+        Mat4 model;
+        TransporterOverlay overlay;
+        SDL_GPUBuffer* skinVertices;
+        uint32_t boneBase;
+        bool skinNormals;
+        bool cullBack;
+    };
+    std::vector<TransporterItem> transporterDraws_;
     SDL_GPUTexture* frameCopy_ = nullptr;      // the colour target after opaque geometry, sampled by refraction
     struct RefractItem {
         const GpuMesh* mesh;
@@ -500,6 +525,7 @@ private:
     SDL_GPUSampler* clampSampler_ = nullptr;    // trilinear, clamp (lookup ramps)
     SDL_GPUTexture* white_ = nullptr;
     SDL_GPUTexture* black_ = nullptr;          // default glow
+    SDL_GPUTexture* grey_ = nullptr;           // 0.5: a neutral detail map
     SDL_GPUTextureFormat colourFormat_ = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
     SDL_GPUTextureFormat depthFormat_ = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
     SDL_GPUTexture* colour_ = nullptr;

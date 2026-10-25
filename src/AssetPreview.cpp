@@ -472,8 +472,10 @@ void AssetPreview::openScene(EditorContext& ctx, const std::string& mesh) {
 // screen at 1920 x 1080): the game draws that view FORWARD - texture x vertex colour x (lerp(bottom, top, (N.y + 1) / 2) + Color x
 // sat(N . -Direction)) (the backdrop plates' TRDiffMapVertColorNoFog: vs_2_x gHemiLight / gDirLight[0], ps texture x oD0 x MatDiffuse
 // x 2, MatDiffuse 0.5), no fog; gDirLight[0] is the light combiner's CombinedDirLight, direction normalize((0, -1, 0) + travel x
-// luminance(colour)) = (0.4516 -0.7695 0.4516). This renderer is deferred (albedo = texture x vertex colour x 2, final = albedo x
-// light), so it gets half the light; the plates are flat, so per vertex = per pixel. Matched the in-game shot within 0 - 12 % per region.
+// luminance(colour)) = (0.4516 -0.7695 0.4516). The character screens' mannequins are drawn forward too (OpenRasa's
+// tabula_rasa.10.trace, 2026-10-25: Pal per-pixel forward shaders with the hemi and combined directional light unscaled), so the full
+// light set applies, and the non-Pal pieces (the plates) get MatDiffuse x 0.5 (SceneView::forwardScene); the plates are flat, so per
+// vertex = per pixel. Matched the in-game login shot within 0 - 12 % per region.
 SceneLighting AssetPreview::frontEndLighting() {
     const float colour[3] = {0.9f, 0.8f, 0.8f};
     const float lum = 0.3f * colour[0] + 0.59f * colour[1] + 0.11f * colour[2];
@@ -483,12 +485,12 @@ SceneLighting AssetPreview::frontEndLighting() {
     travel = tr::Vec3{travel.x / n, travel.y / n, travel.z / n};
     SceneLighting l;
     l.towardsLight = tr::Vec3{-travel.x, -travel.y, -travel.z};
-    l.sunFront = Vec4f{0.5f * colour[0], 0.5f * colour[1], 0.5f * colour[2], 1};
+    l.sunFront = Vec4f{colour[0], colour[1], colour[2], 1};
     l.sunBack = Vec4f{0, 0, 0, 1};
     l.forwardTowards = l.towardsLight;
     l.forwardColour = Vec4f{colour[0], colour[1], colour[2], 1};
-    l.hemiTop = Vec4f{0.475f, 0.475f, 0.475f, 1};
-    l.hemiBottom = Vec4f{0.15f, 0.15f, 0.15f, 1};
+    l.hemiTop = Vec4f{0.95f, 0.95f, 0.95f, 1};
+    l.hemiBottom = Vec4f{0.3f, 0.3f, 0.3f, 1};
     l.fog = false;
     l.sunShadows = false;
     l.clearColour = SDL_FColor{0, 0, 0, 1};
@@ -828,6 +830,7 @@ void AssetPreview::render(EditorContext&, SDL_GPUCommandBuffer* commands) {
     scene_->blackBackground = frontEndCamera_;
     if (frontEndCamera_) scene_->fixedLighting = frontEndLighting();
     else scene_->fixedLighting.reset();
+    scene_->forwardScene = frontEndCamera_;
     if (frontEndCamera_) {
         camera.yaw = 0;
         camera.pitch = 0;

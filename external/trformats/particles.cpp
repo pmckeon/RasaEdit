@@ -592,6 +592,45 @@ SfxPackage readSfxPackage(const Bytes& data) {
             if (event.version >= 3) o.unknown10 = r.u8();
             finish(r, event);
             package.opacities.push_back(o);
+        } else if (event.tag == fourcc("TRN2") && event.version == 1) {
+            auto curve = [&r]() {
+                SfxCurve c;
+                c.loop = r.u8() != 0;
+                r.f32();                        // min (an editor limit)
+                c.uiMax = r.f32();
+                const uint32_t n = r.u32();
+                for (uint32_t k = 0; k < n; ++k) {
+                    const float t = r.f32();
+                    c.keys.emplace_back(t, r.f32());
+                }
+                return c;
+            };
+            auto layer = [&]() {
+                SfxTransporterLayer l;
+                l.texture = readAsset(r);
+                l.projection = r.u32();
+                l.rotation = r.f32();
+                l.scaleU = r.f32();
+                l.scaleV = r.f32();
+                l.scrollU = curve();
+                l.scrollV = curve();
+                return l;
+            };
+            SfxTransporter t;
+            t.version = event.version;
+            t.marker = r.u8();
+            t.location = r.u8();
+            t.durationMs = r.u32();
+            t.blendMode = r.u32();
+            t.diffuse = layer();
+            t.detail = layer();
+            t.colourR = curve();
+            t.colourG = curve();
+            t.colourB = curve();
+            t.colourA = curve();
+            t.connectionPoint = r.u8();
+            finish(r, event);
+            package.transporters.push_back(t);
         } else if (event.tag == fourcc("SND ")) {
             SfxSound a;
             a.version = event.version;

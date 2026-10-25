@@ -104,6 +104,52 @@ public:
                           AvatarResolver avatarFor = nullptr);
     // Rebuilds the server placements after the content was edited (same content object).
     void refreshServerContent();
+    // Bodies the game's scripts made (extern_gameclient_entitybody.CreateBody), drawn as the client assembles them (OpenRasa): the
+    // body's mesh at its position / yaw / scale; each swap set ReplaceSwapset gave another suit draws that suit's pieces of the swap set
+    // (the base mesh's own name = back to the base); HueSwapset per swap set (tabula_rasa.exe FUN_004fcc60 -> FUN_00800340): every
+    // piece of the swap set gets the skin colour if one was given and its group is "flesh", else the item hue (None = grey 0.5);
+    // pieces of swap sets never hued keep their material's Hue; accessories (AddAccessory) on their connection points, their colour not
+    // a hue (FUN_0081d640, see bodyAccessories); the animation PlayAnimation last started, looping or held at its end. Rebuilt when a
+    // body's version changes (its animation restarts only when the animation itself changed).
+    struct ScriptBody {
+        uint64_t id = 0;
+        uint64_t version = 0;
+        std::string mesh;
+        tr::Vec3 position;
+        float yaw = 0, scale = 1;
+        struct Swapset {
+            uint32_t id = 0;
+            std::string mesh;
+        };
+        std::vector<Swapset> swapsets;
+        struct Hue {
+            uint32_t swapset = 0;
+            Vec4f item;
+            bool hasSkin = false;
+            Vec4f skin;
+        };
+        std::vector<Hue> hues;
+        struct Accessory {
+            int32_t connectionPoint = 0;
+            std::string mesh;
+        };
+        std::vector<Accessory> accessories;
+        std::string animation;
+        bool loop = true;
+        struct Layer {                  // every animation playing, oldest first (EntityBody PlayAnimation .. UnloadAnimation)
+            std::string name;
+            bool loop = true;
+            float start = 0;            // seconds into the animation when started
+            float weight = 1;           // the blend target
+            float blend = 0;            // seconds to reach it (blend in; once unloaded, blend out)
+            bool unloaded = false;
+            uint64_t serial = 0;
+        };
+        std::vector<Layer> layers;
+        uint64_t packageSerial = 0;     // the package AttachFXPackage started last (a new serial = started again); "" = none / stopped
+        std::string package;
+    };
+    void setScriptBodies(const std::vector<ScriptBody>& bodies);
     // The client's map-screen markers of this map (uimapmarker.factionedmarkers), drawn with the Server layer: a pole and ring at
     // each, a line to the teleporter / Kraftwerk (map_marker) or control point (marker_entity_id) bound to it, dim when none is.
     struct ClientMapMarker {
@@ -329,6 +375,11 @@ public:
     bool blackBackground = false;           // clear to black instead of the sky colour (the front-end SceneView's SetClearColor)
     // A fixed light set instead of the sky's (the front-end SceneView widgets' SetupSceneView lights, AssetPreview); placed lights still add.
     std::optional<SceneLighting> fixedLighting;
+    // A scene the game draws forward (the front-end / character SceneView, verified in login.trace and tabula_rasa.10.trace): every
+    // piece is lit by the full forward lights. Pal* forward = the deferred albedo x light (ps2x_BaseHemiDir*); the other lit effects'
+    // forward pixel shaders multiply by MatDiffuse x 2 (MatDiffuse x gModulateScale 0.5, FUN_005bd040), i.e. their deferred albedo x
+    // MatDiffuse x 0.5 - the scale applied here to deferred-drawn non-Pal pieces.
+    bool forwardScene = false;
     const std::string& globeErrors() const { return globeErrors_; }   // globe maps that could not be loaded, one per line
     bool localShadows = true;               // shadows of spot lights with CastsShadows (the game's selection, see lighting())
     bool localShadowTerrain = true;         // terrain chunks among the placed lights' shadow casters
@@ -462,6 +513,8 @@ private:
         // TexCoordTransform0, detail = UV set n x TexCoordTransform<n>); only the transform fields are used.
         TrMaterial forwardUv;
         float matDiffuseAlpha = 1.0f;
+        Vec4f matDiffuse{1, 1, 1, 1};          // the material's MatDiffuse as stored (forwardScene)
+        bool palForward = false;               // a Pal* effect: its forward technique takes the deferred albedo (no MatDiffuse)
         bool flesh = false;                    // swap group "flesh": hued with the skin colour
         uint32_t swapId = 0;                   // avatar swap set (0: not swappable)
         bool aniso = false;                    // TRAdditiveAnisoSpec* effect (holograms): drawn with anisoMaterial
@@ -597,6 +650,8 @@ private:
         std::vector<StateBeam> beams;
         std::vector<tr::SfxTimer> timers;
         std::vector<uint32_t> stops;
+        std::vector<tr::SfxOpacity> opacities;  // AOPC on the body itself (target 0)
+        std::vector<tr::SfxTransporter> transporters;   // TRN2 overlays (the body's own package)
     };
     struct LiveTimer {
         tr::SfxTimer timer;
@@ -607,15 +662,32 @@ private:
     struct PackagePlayer {
         StateEffects pending;
         std::vector<LiveTimer> timers;
+        struct LiveOpacity {                // a fired AOPC (SfxAnimateOpacityProduct): its curve from startTime
+            tr::SfxOpacity event;
+            float startTime = 0;
+        };
+        std::vector<LiveOpacity> opacities;
+        struct LiveTransporter {            // a fired TRN2 (SfxTransporter2VFXProduct): its curves from startTime
+            tr::SfxTransporter event;
+            float startTime = 0;
+        };
+        std::vector<LiveTransporter> transporters;
         std::vector<std::pair<float, uint32_t>> fired;   // (lightTime, marker), the last 64
         uint32_t random = 1;                // Park-Miller (the game's FUN_007880d0 stream is not reproduced)
         std::string markerAnimation;        // the animation whose markers it follows, and its time at the last update
         float markerLast = -1;
         bool active() const {
             return !pending.particles.empty() || !pending.lights.empty() || !pending.beams.empty() || !pending.accessories.empty() ||
-                   !pending.timers.empty() || !pending.stops.empty();
+                   !pending.timers.empty() || !pending.stops.empty() || !pending.opacities.empty() || !pending.transporters.empty();
         }
     };
+    // The body's opacity from its package's opacity products at `time` (1 = none running).
+    static float bodyOpacity(const PackagePlayer& player, float time);
+    // The player's running TRN2 overlays on connection point `connectionPoint` (0 = the body) at `time`, for a body at `anchor` whose
+    // model bounds are `bounds` (projections 0..2 scale by its extent).
+    std::vector<Renderer::TransporterOverlay> transporterOverlays(const PackagePlayer& player, float time, uint32_t connectionPoint,
+                                                                  const tr::Vec3& anchor, const tr::Bounds& bounds);
+    const std::vector<Renderer::TransporterOverlay>* pieceOverlays_ = nullptr;   // drawn over each solid piece while set
     struct IdleSequence {               // a creature's idle playback (poseIdle)
         float start = 0;                // light-clock time the current animation started
         float last = -1;                // light-clock time of the last update (a clock running backwards restarts)
@@ -694,6 +766,32 @@ private:
         int32_t garrisonKind = 0;       // 1 Bane garrison, 2 AFS garrison
         bool extraFigure = false;       // a spawn pool's second and later figures (the first carries ring, arrow and link)
         bool facing = false;            // draw a facing arrow
+        bool scriptBody = false;        // a body of the game's scripts (setScriptBodies): its model only, never selected or picked
+        uint64_t scriptId = 0, scriptVersion = 0, scriptPackageSerial = 0;
+        std::string scriptAnimation;
+        std::string scriptPose, scriptMesh;
+        struct ScriptLayer {
+            ScriptBody::Layer layer;
+            float startTime = 0;        // lightTime when it was (re)started
+            float weight = 0;           // its current weight, ramping linearly to the target at `rate` per second
+            float target = 1;
+            float rate = 0;
+            float lastTime = 0;         // lightTime of the weight's last update
+        };
+        mutable std::vector<ScriptLayer> scriptLayers;
+        // The layers combined into one single-key animation per frame (poseScriptLayers): a track per bone any layer or the base
+        // skeleton names; rebuilt (a new object, so pointer-keyed caches start afresh) when the set of layers changes.
+        mutable std::shared_ptr<tr::Animation> scriptCombined;
+        mutable std::vector<std::vector<std::pair<int, int>>> scriptSources;   // per combined track: every (layer, track) with it
+        mutable std::vector<int> scriptBindBone;                              // per combined track: its base skeleton bone, -1 none
+        mutable std::string scriptCombinedKey;         // the "%" model key the body's models were built with (kept while only the animation changes)
+        struct SwapHue {
+            bool set = false;
+            Vec4f item;
+            bool hasSkin = false;
+            Vec4f skin;
+        };
+        std::vector<SwapHue> swapHues;  // script bodies: per swap set (0..31)
         bool area = false;              // region or mission area outline
         AreaShape shape;
     };
@@ -725,6 +823,7 @@ private:
     const tr::Animation* idleAnimation(const std::string& name);
     const std::vector<int>& idleTracks(const Model& model, const tr::Animation& animation);
     bool poseIdle(const ServerPlacement& s);
+    bool poseScriptLayers(const ServerPlacement& s);
     bool poseIdle(const Placement& p, size_t index);       // a map usable's state animation sequence
     // The shared core: the sequence's current pose on `model` (and the avatar parts), into skinOverride_ / idlePosed_.
     bool poseSequence(const Model* model, const std::vector<AvatarDraw>& parts, const std::vector<tr::GameData::FamilyAnimation>& idles,

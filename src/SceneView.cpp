@@ -1970,8 +1970,15 @@ void SceneView::loadModel(const std::string& name, Model& model) {
                 // Pal* forward (ps2x_BaseHemiDir*, the preferred static forward technique of every Pal normal-map effect,
                 // disassembled 2026-10-20): alpha = MatDiffuse.a x gBlendFade (preshader mul c5.x, c2.w, c3.x).
                 for (const tr::GeoParameter& gp : piece.parameters)      // MatDiffuse.a: x the fade for fading forward pieces
-                    if (gp.key == "MatDiffuse") part.matDiffuseAlpha = parseColour(gp.value).w;
-                if (palDeferred && !hair) {
+                    if (gp.key == "MatDiffuse") {
+                        part.matDiffuse = parseColour(gp.value);
+                        part.matDiffuseAlpha = part.matDiffuse.w;
+                    }
+                part.palForward = palDeferred;
+                // TRHair fades too: in the character select capture (tabula_rasa.10.trace, frames ~11984-12000) the mannequin's hair fades
+                // in with the body. Its forward technique is not disassembled: taken as the Pal one (its deferred shader is the Pal hued
+                // shader + texkill on the normal map's alpha), alpha MatDiffuse.a - UNVERIFIED.
+                if (palDeferred) {
                     part.fadeAlphaMode = 6;
                     part.palFading = true;
                 }
@@ -3012,7 +3019,155 @@ const std::vector<int>& SceneView::poseBoneIndices(const Model& part, const Mode
 // runs backwards restarts the sequence (with the clock stopped - SceneView::animate off - the creature holds its pose). Fills
 // skinOverride_ (the base model's and each part's palette) and idlePosed_ (the base skeleton's posed bones, for accessory sockets).
 // False: draw the models' stored first frame.
+// A script body's animation layers (EntityBody PlayAnimation), combined as the engine's anmPriorityBlendController does (traced
+// 2026-10-25, tabula_rasa.exe). Per bone ("target") the playing animations' tracks are grouped by the track's priority - the per-track
+// value of the .anm (anmTrackMaster + 0x54, read by the TRAK loader FUN_00609c90; anmTrack + 0x10 = master slot 10, FUN_005fc4c0;
+// e.g. 0 Bip01 Master / Footsteps, 90 m_weapon_pistol_idle, 95 m_idle_combat, 27 / 100 the face idles) - one group per value (the
+// target's per-priority groups, FUN_009f2750), the groups in ascending order (std::list sort FUN_009f2c10 / FUN_009f30a0: the lowest
+// value first). Within a group (FUN_009f3e00) the tracks are averaged by weight (each blended in with weight / the running sum);
+// across groups (FUN_009f28c0) each adds min(its weight sum, 1 - the weight so far), blended in by that share of the new total, until
+// the total reaches 1; what is left blends toward the bone's bind pose. A track's weight = the animation's weight x the track's own
+// (FUN_00982e50: + 0x80 x + 0x44; the track's own taken as 1 - NOT traced). A track's missing components keep the bind pose's.
+// Rotations blend by normalised lerp (the target's blend, vtable + 0x1c, is NOT decoded - slerp or nlerp).
+bool SceneView::poseScriptLayers(const ServerPlacement& s) {
+    const Model* base = s.model;
+    if (!base || !base->loaded || !base->avatarPose || base->skeleton.bones.empty()) return false;
+    // Weights move on to now; an unloaded layer that has reached 0 is dropped.
+    for (ServerPlacement::ScriptLayer& l : s.scriptLayers) {
+        const float dt = std::max(0.0f, lightTime - l.lastTime);
+        l.lastTime = lightTime;
+        if (l.rate != 0.0f) {
+            l.weight += l.rate * dt;
+            if ((l.rate > 0.0f && l.weight >= l.target) || (l.rate < 0.0f && l.weight <= l.target)) {
+                l.weight = l.target;
+                l.rate = 0;
+            }
+        }
+    }
+    s.scriptLayers.erase(std::remove_if(s.scriptLayers.begin(), s.scriptLayers.end(),
+                                        [](const ServerPlacement::ScriptLayer& l) { return l.layer.unloaded && l.weight <= 0.0f; }),
+                         s.scriptLayers.end());
+    if (s.scriptLayers.empty()) return false;
+    std::vector<const tr::Animation*> anims;
+    std::string key;
+    for (const ServerPlacement::ScriptLayer& l : s.scriptLayers) {
+        anims.push_back(idleAnimation(l.layer.name));
+        key += l.layer.name + (anims.back() ? "+" : "-") + "|";
+    }
+    if (!s.scriptCombined || s.scriptCombinedKey != key) {
+        if (s.scriptCombined)
+            for (auto it = idleTracks_.begin(); it != idleTracks_.end();)
+                it = it->first.second == s.scriptCombined.get() ? idleTracks_.erase(it) : std::next(it);
+        auto combined = std::make_shared<tr::Animation>();
+        s.scriptSources.clear();
+        s.scriptBindBone.clear();
+        std::unordered_map<std::string, size_t> byName;
+        auto trackFor = [&](const std::string& name) {
+            const std::string lower = tr::toLowerAscii(name);
+            auto found = byName.find(lower);
+            if (found != byName.end()) return found->second;
+            tr::AnimTrack t;
+            t.name = name;
+            t.target = tr::fourcc("SKEL");
+            t.keys.push_back(tr::AnimKey{});
+            combined->tracks.push_back(t);
+            s.scriptSources.emplace_back();
+            s.scriptBindBone.push_back(-1);
+            return byName[lower] = combined->tracks.size() - 1;
+        };
+        for (size_t b = 0; b < base->skeleton.bones.size(); ++b) s.scriptBindBone[trackFor(base->skeleton.bones[b].name)] = int(b);
+        for (size_t li = 0; li < anims.size(); ++li)
+            if (anims[li])
+                for (size_t ti = 0; ti < anims[li]->tracks.size(); ++ti)
+                    s.scriptSources[trackFor(anims[li]->tracks[ti].name)].emplace_back(int(li), int(ti));
+        s.scriptCombined = combined;
+        s.scriptCombinedKey = key;
+    }
+    auto nlerp = [](const tr::Quat& a, const tr::Quat& b, float t) {
+        const float d = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+        const float sb = d < 0.0f ? -t : t, sa = 1.0f - t;
+        const tr::Quat q{a.x * sa + b.x * sb, a.y * sa + b.y * sb, a.z * sa + b.z * sb, a.w * sa + b.w * sb};
+        const float n = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+        return n > 0.0f ? tr::Quat{q.x / n, q.y / n, q.z / n, q.w / n} : a;
+    };
+    auto lerp3 = [](const tr::Vec3& a, const tr::Vec3& b, float t) { return tr::Vec3{a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t}; };
+    auto blendKey = [&](tr::AnimKey& into, const tr::AnimKey& from, float t) {
+        into.rotation = nlerp(into.rotation, from.rotation, t);
+        into.translation = lerp3(into.translation, from.translation, t);
+        into.scale = lerp3(into.scale, from.scale, t);
+    };
+    struct Entry {
+        uint32_t priority;
+        float weight;
+        tr::AnimKey key;
+    };
+    std::vector<Entry> entries;
+    tr::Animation& combined = *s.scriptCombined;
+    for (size_t k = 0; k < combined.tracks.size(); ++k) {
+        tr::AnimTrack& t = combined.tracks[k];
+        tr::AnimKey bind;
+        const bool hasBind = s.scriptBindBone[k] >= 0;
+        if (hasBind) {
+            const tr::GeoBone& bone = base->skeleton.bones[size_t(s.scriptBindBone[k])];
+            bind.rotation = bone.rotation;
+            bind.translation = bone.translation;
+            bind.scale = bone.scale;
+        }
+        entries.clear();
+        for (const auto& [li, ti] : s.scriptSources[k]) {
+            const ServerPlacement::ScriptLayer& l = s.scriptLayers[size_t(li)];
+            if (l.weight <= 0.0f) continue;
+            const tr::Animation& a = *anims[size_t(li)];
+            const tr::AnimTrack& source = a.tracks[size_t(ti)];
+            float time = lightTime - l.startTime + l.layer.start;
+            if (a.duration > 0.0f) time = l.layer.loop ? std::fmod(std::max(time, 0.0f), a.duration) : std::clamp(time, 0.0f, a.duration);
+            const tr::AnimKey sampled = tr::sampleTrack(source, time);
+            tr::AnimKey key = bind;
+            if (source.hasRotation) key.rotation = sampled.rotation;
+            if (source.hasTranslation) key.translation = sampled.translation;
+            if (source.hasScale) key.scale = sampled.scale;
+            entries.push_back(Entry{source.flags, l.weight, key});
+        }
+        // Ascending priority; within one, in play order.
+        std::stable_sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.priority < b.priority; });
+        tr::AnimKey result = bind;
+        float total = 0.0f;
+        for (size_t e = 0; e < entries.size() && total < 1.0f;) {
+            tr::AnimKey group = entries[e].key;       // one priority group: its weighted average and weight sum
+            float sum = entries[e].weight;
+            size_t f = e + 1;
+            for (; f < entries.size() && entries[f].priority == entries[e].priority; ++f) {
+                sum += entries[f].weight;
+                blendKey(group, entries[f].key, entries[f].weight / sum);
+            }
+            const float share = std::min(sum, 1.0f - total);
+            if (share > 0.0f) {
+                const float newTotal = total + share;
+                if (total <= 0.0f) result = group;
+                else blendKey(result, group, share / newTotal);
+                total = newTotal;
+            }
+            e = f;
+        }
+        if (total > 0.0f && total < 1.0f && hasBind) {        // the rest toward the bind pose
+            tr::AnimKey blended = bind;
+            blendKey(blended, result, total);
+            result = blended;
+        }
+        result.time = 0;
+        t.keys[0] = result;
+        const bool driven = total > 0.0f || hasBind;
+        t.hasRotation = t.hasTranslation = t.hasScale = driven;
+    }
+    size_t loadedParts = 0;
+    for (const AvatarDraw& part : s.avatarParts)
+        if (part.model && part.model->loaded) ++loadedParts;
+    s.idle.cacheTime = -1;                      // the combined keys change in place every frame
+    return poseSequenceAt(*base, s.avatarParts, combined, 0.0f, loadedParts, s.idle);
+}
+
 bool SceneView::poseIdle(const ServerPlacement& s) {
+    if (s.scriptBody && !s.scriptLayers.empty()) return poseScriptLayers(s);
     return poseSequence(s.model, s.avatarParts, s.idles, s.idleType, s.idleDelayLower, s.idleDelayUpper, s.idle, sequenceSeed(s.selection));
 }
 
@@ -3189,6 +3344,18 @@ void SceneView::addPackageEffects(const std::string& package, Model* body, int d
             e.eventIndex = effects.lights.size();
             effects.lights.push_back(e);
         }
+        // Animate opacity (AOPC) on the body itself; a nested package's would fade its accessory (not drawn faded here).
+        if (!body)
+            for (const tr::SfxOpacity& o : p.opacities)
+                if (o.target == 0) {
+                    effects.opacities.push_back(o);
+                    effects.opacities.back().marker = markerOf(o.marker);
+                }
+        if (!body)
+            for (const tr::SfxTransporter& t : p.transporters) {
+                effects.transporters.push_back(t);
+                effects.transporters.back().marker = markerOf(t.marker);
+            }
         for (const tr::SfxBeam& b : p.beams) {
             StateBeam e;
             e.body = body;
@@ -3575,6 +3742,10 @@ void SceneView::queueDraws(const Selection& selection) {
         return selected ? Vec4f{1.0f, 0.9f, 0.45f, 1} : showTextures ? Vec4f{1, 1, 1, 1} : Vec4f{0.8f, 0.8f, 0.8f, 1};
     };
     auto scaledTint = [](const Vec4f& t, float s) { return Vec4f{t.x * s, t.y * s, t.z * s, t.w}; };   // VertColor x2
+    auto forwardTint = [&](const Vec4f& t, const ModelPiece& piece) {      // forwardScene: non-Pal pieces x MatDiffuse x 0.5
+        if (!forwardScene || piece.palForward) return t;
+        return Vec4f{t.x * piece.matDiffuse.x * 0.5f, t.y * piece.matDiffuse.y * 0.5f, t.z * piece.matDiffuse.z * 0.5f, t.w};
+    };
     // Additive pieces; holograms (aniso) use the game's own material when textures are shown.
     struct SkinScope {                 // GPU skinning applies to the piece being drawn only
         Renderer& renderer;
@@ -3646,6 +3817,8 @@ void SceneView::queueDraws(const Selection& selection) {
             if (piece.additive || groupHidden(piece)) continue;
             setPieceSkin(piece);
             const Mat4 world = pieceWorld(piece);
+            if (pieceOverlays_ && !piece.refract && !piece.water)
+                for (const Renderer::TransporterOverlay& o : *pieceOverlays_) renderer_->drawTransporter(piece.mesh, world, o, !piece.twoSided);
             if (piece.refract) {
                 if (showTextures && showEffects) {
                     RefractMaterial m = piece.refractMaterial;
@@ -3692,7 +3865,7 @@ void SceneView::queueDraws(const Selection& selection) {
                     continue;
                 }
                 if (showLightBuffer && piece.lavaForward) continue;       // forward-only: not in the game's light buffer
-                Vec4f drawTint = scaledTint(tint, piece.colourScale);
+                Vec4f drawTint = forwardTint(scaledTint(tint, piece.colourScale), piece);
                 if (fading && piece.palFading && !onlyMode1 && showTextures && materialMaps) {
                     // Pal* forward: translucent with the full Pal material; alpha = MatDiffuse.a (the fade x the material's alpha)
                     // x gBlendFade (its runtime value is NOT traced: 1).
@@ -3725,14 +3898,22 @@ void SceneView::queueDraws(const Selection& selection) {
             if (!visible(p.centre, p.radius)) continue;
             ++drawnEntities_;
             const bool selected = int(k) == selectedEntity;
-            const float fade = gameDistances ? entityDistanceAlpha(p) : 1.0f;
+            // Its state package's opacity products (AOPC) multiply the distance fade, as the body's alpha does (FUN_00816590).
+            const float opacity = bodyOpacity(p.player, lightTime);
+            const float fade = (gameDistances ? entityDistanceAlpha(p) : 1.0f) * opacity;
             {
                 struct IdleScope {              // a map usable's state animation applies to this placement only
                     SceneView& view;
                     ~IdleScope() { view.skinOverride_.clear(); }
                 } idleScope{*this};
                 if (!p.idles.empty()) poseIdle(p, k);
-                if (p.model && p.model->loaded) drawModelPieces(*p.model, p.world, p.hue, selected, selected ? 1.0f : fade);
+                // Its package's TRN2 overlays on the body (connection point 0).
+                std::vector<Renderer::TransporterOverlay> overlays;
+                if (showEffects && p.model && p.model->loaded && !p.player.transporters.empty())
+                    overlays = transporterOverlays(p.player, lightTime, 0, tr::Vec3{p.world.row0.w, p.world.row1.w, p.world.row2.w}, p.model->bounds);
+                pieceOverlays_ = overlays.empty() ? nullptr : &overlays;
+                if (p.model && p.model->loaded) drawModelPieces(*p.model, p.world, p.hue, selected, selected ? opacity : fade);
+                pieceOverlays_ = nullptr;
             }
             if (showStateEffects)                // a map usable's state accessories (e.g. a fire pit's flames' mesh), at the entity
                 for (Model* a : p.stateAccessories)
@@ -3985,7 +4166,7 @@ void SceneView::queueDraws(const Selection& selection) {
     for (const ServerPlacement& s : serverPlacements_) {
         const SelectionKind kind = s.selection.kind;
         if (kind == SelectionKind::Region ? !showRegions : kind == SelectionKind::MissionArea ? !showMissionAreas : !showServer) continue;
-        const bool selected = sameSelection(s.selection, selection);
+        const bool selected = !s.scriptBody && sameSelection(s.selection, selection);
         if (!selected && garrisonSuspended(s)) continue;     // the side not shown at its point: nothing drawn
         const Vec4f colour = selected ? highlight : s.colour;
         if (s.area) {
@@ -4037,10 +4218,14 @@ void SceneView::queueDraws(const Selection& selection) {
                 ~IdleScope() { view.skinOverride_.clear(); }
             } idleScope{*this};
             const bool idling = poseIdle(s);
+            // A script body's opacity products (AOPC, e.g. the character select's fade-in, vfx_tierselect_recruit.pkg).
+            const float fade = s.scriptBody ? bodyOpacity(s.player, lightTime) : 1.0f;
             Mat4 drawWorld = s.world;          // accessories on connection points draw elsewhere
             auto drawPiece = [&](const ModelPiece& piece, const Vec4f& partHue) {
                 SkinScope skinScope{*renderer_};
                 setPieceSkin(piece);
+                if (pieceOverlays_ && !piece.additive && !piece.water)
+                    for (const Renderer::TransporterOverlay& o : *pieceOverlays_) renderer_->drawTransporter(piece.mesh, drawWorld, o, !piece.twoSided);
                 if (piece.additive) {
                     if (showEffects) drawEffect(nullptr, piece, drawWorld, drawWorld);   // avatar parts come from several models: no material tracks
                     return;
@@ -4056,8 +4241,29 @@ void SceneView::queueDraws(const Selection& selection) {
                     return;
                 }
                 Vec4f hue = !showTextures || !piece.hued ? Vec4f{0, 0, 0, 0} : piece.flesh ? s.skinHue : partHue;
+                if (s.scriptBody && showTextures && piece.hued) {
+                    // HueSwapset per swap set (FUN_00800340): skin on flesh pieces when given, else the item hue; never hued: the
+                    // material's own Hue.
+                    const ServerPlacement::SwapHue* h = piece.swapId < s.swapHues.size() && s.swapHues[piece.swapId].set ? &s.swapHues[piece.swapId] : nullptr;
+                    hue = !h ? piece.materialHue : piece.flesh && h->hasSkin ? h->skin : h->item;
+                }
                 if (hue.w > 0.5f && piece.hueUnweighted) hue.w = 2.0f;
-                renderer_->draw(piece.mesh, drawWorld, scaledTint(tint, piece.colourScale), true, showTextures ? piece.texture : nullptr, showTextures && piece.alphaTest, hue,
+                Vec4f drawTint = forwardTint(scaledTint(tint, piece.colourScale), piece);
+                if (fade < 0.999f && showTextures && materialMaps) {
+                    // Fading (as drawModelPieces): MatDiffuse.a = the opacity x the material's alpha, drawn forward and blended.
+                    if (piece.fadeAlphaMode != 0 && piece.trMaterial.active) {
+                        renderer_->drawFadingForward(piece.mesh, drawWorld,
+                                                     scaledTint(Vec4f{tint.x, tint.y, tint.z, tint.w * piece.matDiffuseAlpha * fade}, piece.colourScale),
+                                                     piece.texture, piece.trMaterial, !piece.twoSided, piece.fadeAlphaMode,
+                                                     piece.alphaTest ? piece.alphaReference : 0.0f);
+                        return;
+                    }
+                    if (piece.palFading) {
+                        renderer_->setNextFading(6);
+                        drawTint.w = tint.w * piece.matDiffuseAlpha * fade;
+                    }
+                }
+                renderer_->draw(piece.mesh, drawWorld, drawTint, true, showTextures ? piece.texture : nullptr, showTextures && piece.alphaTest, hue,
                                showTextures ? piece.glow : nullptr, piece.twoSided, piece.alphaReference,
                                showTextures && materialMaps ? piece.normalMap : nullptr, showTextures && materialMaps ? piece.glossMap : nullptr,
                                showTextures && materialMaps && piece.environment,
@@ -4074,7 +4280,12 @@ void SceneView::queueDraws(const Selection& selection) {
             // their non-flesh pieces grey 0.5 (tabula_rasa.exe FUN_004fcc60: an unset hue becomes (0.5, 0.5, 0.5, 1))
             // and flesh pieces the skin colour (FUN_00800340). Other pieces keep no hue here.
             const bool skinned = s.skinHue.w > 0.5f;
-            const bool avatar = !s.avatarParts.empty() || skinned;
+            const bool avatar = s.scriptBody || !s.avatarParts.empty() || skinned;
+            // A script body's TRN2 overlays (connection point 0 = the body; others on its accessories, below).
+            std::vector<Renderer::TransporterOverlay> bodyOverlays;
+            if (s.scriptBody && showEffects && !s.player.transporters.empty())
+                bodyOverlays = transporterOverlays(s.player, lightTime, 0, s.position, s.model->bounds);
+            pieceOverlays_ = bodyOverlays.empty() ? nullptr : &bodyOverlays;
             if (avatar) {
                 for (const ModelPiece& piece : s.model->pieces)
                     if (piece.swapId >= 32 || ((replaced >> piece.swapId) & 0x1) == 0)
@@ -4087,20 +4298,27 @@ void SceneView::queueDraws(const Selection& selection) {
                 for (const ModelPiece& piece : part.model->pieces)
                     if (piece.swapId == part.swapsetId) drawPiece(piece, part.hue);
             }
+            pieceOverlays_ = nullptr;
             for (const Model* accessory : s.accessories)
                 if (accessory && accessory->loaded) drawModelPieces(*accessory, s.world, Vec4f{0, 0, 0, 0}, selected);
             for (const ServerPlacement::BodyAccessory& a : s.bodyAccessories) {
                 if (!bodyAccessoryWorld(s, a, idling ? &idlePosed_ : nullptr, drawWorld)) continue;
+                std::vector<Renderer::TransporterOverlay> accessoryOverlays;
+                if (s.scriptBody && showEffects && !s.player.transporters.empty())
+                    accessoryOverlays = transporterOverlays(s.player, lightTime, a.connectionPoint,
+                                                            tr::Vec3{drawWorld.row0.w, drawWorld.row1.w, drawWorld.row2.w}, a.model->bounds);
+                pieceOverlays_ = accessoryOverlays.empty() ? nullptr : &accessoryOverlays;
                 // The appearance colour is not a hue here (traced 2026-10-14): AddAccessory's RGBA reaches FinalizeAddAccessory
                 // (4th argument) -> FUN_0081d640, which, unless it is the default (0, 0, 0, 1) at 0x00d088a8, sets it on every
                 // piece's parameters of semantic "Diffuse" and "Ambient" (FUN_0081d6f0 -> FUN_005bdc60 = GetParameterBySemantic)
                 // - MatDiffuse / MatAmbient, which the Pal deferred G-buffer shaders do not read. So the pieces keep their
                 // material's stored Hue (McAllister's pistol colour 0x00000001 made it black before; in game it is grey metal).
                 // MatDiffuse.a of TR-effect accessories (alpha in some TR shaders) is not reproduced.
-                drawModelPieces(*a.model, drawWorld, Vec4f{0, 0, 0, 0}, selected);       // pieces keep their material Hue
+                drawModelPieces(*a.model, drawWorld, Vec4f{0, 0, 0, 0}, selected, fade);       // pieces keep their material Hue
+                pieceOverlays_ = nullptr;
             }
             drawWorld = s.world;
-        } else {
+        } else if (!s.scriptBody) {
             renderer_->draw(unitBoxLines_, multiply(s.world, boxMatrix(tr::Bounds{tr::Vec3{-0.5f, 0, -0.5f}, tr::Vec3{0.5f, 2, 0.5f}})), colour, false);
         }
         if (s.ringRadius > 0) {
@@ -4490,6 +4708,7 @@ Selection SceneView::pick(float ndcX, float ndcY, bool pickEntities, bool pickSe
     for (const ServerPlacement& s : serverPlacements_) {
         const SelectionKind kind = s.selection.kind;
         if (!pickServer) break;
+        if (s.scriptBody) continue;
         if (kind == SelectionKind::Region ? !showRegions : kind == SelectionKind::MissionArea ? !showMissionAreas : !showServer) continue;
         if (garrisonSuspended(s)) continue;             // not drawn unselected: picked from the lists
         float t = 1e30f;
@@ -4748,6 +4967,8 @@ SceneView::EffectLists SceneView::effectLists(ServerPlacement& s) {
 void SceneView::startPackage(EffectLists lists, StateEffects fx, bool warm) {
     lists.player->pending = std::move(fx);
     lists.player->timers.clear();
+    lists.player->opacities.clear();
+    lists.player->transporters.clear();
     lists.player->fired.clear();
     lists.player->markerAnimation.clear();
     lists.player->markerLast = -1;
@@ -4802,6 +5023,10 @@ void SceneView::fireMarker(EffectLists lists, uint32_t marker, bool warm) {
         if (it == lists.beams->end()) it = lists.beams->insert(lists.beams->end(), e);
         it->startTime = lightTime;
     }
+    for (const tr::SfxOpacity& o : player.pending.opacities)
+        if (o.marker == marker) player.opacities.push_back(PackagePlayer::LiveOpacity{o, lightTime});
+    for (const tr::SfxTransporter& t : player.pending.transporters)
+        if (t.marker == marker) player.transporters.push_back(PackagePlayer::LiveTransporter{t, lightTime});
     for (const tr::SfxTimer& t : player.pending.timers)
         if (t.marker == marker) {
             LiveTimer live;
@@ -4826,11 +5051,74 @@ void SceneView::stopPlayer(EffectLists lists) {
     lists.lights->clear();
     lists.beams->clear();
     lists.player->timers.clear();
+    lists.player->opacities.clear();
+    lists.player->transporters.clear();
     if (!startingPackage_) invalidateShadowMaps();
     if (marker24Fired_) return;               // a STOP waiting for 24 must not loop
     marker24Fired_ = true;
     fireMarker(lists, 24);
     marker24Fired_ = false;
+}
+
+// TRasa::SfxAnimateOpacityProduct (constructor FUN_007779b0, update vtable slot 2 FUN_00777ba0, apply FUN_00777d00, end FUN_00777dc0):
+// elapsed ms (from the frame times) x 0.001 -> the keyed curve (FUN_00848c40), clamped below at 0.001 (0x00c2b654), and the body's
+// opacity (+ 0x90) becomes opacity x value / the product's previous value - so each running product multiplies the body's opacity by
+// its current value. With a duration the product ends once elapsed >= durationMs and divides its value back out (opacity restored);
+// without one the clock wraps at the curve's end. The body's alpha (+ 0x90 x + 0x94 distance fade x ...) reaches the pieces as the
+// distance fade does (FUN_00816590 -> FUN_007ffd80: MatDiffuse.a, the Translucent phase below 0.999).
+float SceneView::bodyOpacity(const PackagePlayer& player, float time) {
+    float opacity = 1.0f;
+    for (const PackagePlayer::LiveOpacity& o : player.opacities) {
+        float elapsed = std::max(0.0f, time - o.startTime);
+        if (o.event.durationMs != 0 && elapsed * 1000.0f >= float(o.event.durationMs)) continue;    // ended: restored
+        tr::SfxCurve curve;
+        curve.loop = o.event.loop || o.event.durationMs == 0;
+        curve.keys = o.event.keys;
+        opacity *= std::max(tr::sfxCurveValue(curve, elapsed), 0.001f);
+    }
+    return opacity;
+}
+
+// SfxTransporter2VFXProduct (see tr::SfxTransporter): while elapsed < durationMs (or for ever when 0), each layer's texture matrix
+// M = Scaling(s) x translation(u, v curve values) x RotationZ(rotation) (FUN_00776ea0, D3DX row vectors), passed as its first two
+// columns; TransporterColor = the colour curves; Anchor = the body's position. Every curve's clock wraps at its last key.
+std::vector<Renderer::TransporterOverlay> SceneView::transporterOverlays(const PackagePlayer& player, float time, uint32_t connectionPoint,
+                                                                         const tr::Vec3& anchor, const tr::Bounds& bounds) {
+    std::vector<Renderer::TransporterOverlay> out;
+    auto value = [](tr::SfxCurve curve, float t) {
+        curve.loop = true;
+        return tr::sfxCurveValue(curve, t);
+    };
+    const tr::Vec3 extent = subtract(bounds.max, bounds.min);
+    for (const PackagePlayer::LiveTransporter& live : player.transporters) {
+        const tr::SfxTransporter& e = live.event;
+        if (e.connectionPoint != connectionPoint) continue;
+        const float t = std::max(0.0f, time - live.startTime);
+        if (e.durationMs != 0 && t * 1000.0f >= float(e.durationMs)) continue;     // the product has ended
+        Renderer::TransporterOverlay o;
+        auto columns = [&](const tr::SfxTransporterLayer& l, Vec4f& u, Vec4f& v) {
+            float su = l.scaleU, sv = l.scaleV;
+            if (l.projection <= 2) {
+                const float ex = l.projection == 1 ? extent.z : extent.x;
+                const float ey = l.projection == 2 ? extent.z : extent.y;
+                su = std::max(su, 1e-4f) / (ex != 0 ? ex : 1.0f);
+                sv = std::max(sv, 1e-4f) / (ey != 0 ? ey : 1.0f);
+            }
+            const float tu = value(l.scrollU, t), tv = value(l.scrollV, t);
+            const float c = std::cos(l.rotation), s = std::sin(l.rotation);
+            u = Vec4f{su * c, -sv * s, tu * c - tv * s, 0};
+            v = Vec4f{su * s, sv * c, tu * s + tv * c, 0};
+        };
+        columns(e.diffuse, o.diffuseU, o.diffuseV);
+        columns(e.detail, o.detailU, o.detailV);
+        o.diffuse = e.diffuse.texture.empty() ? nullptr : texture(e.diffuse.texture);
+        o.detail = e.detail.texture.empty() ? nullptr : texture(e.detail.texture);
+        o.anchor = Vec4f{anchor.x, anchor.y, anchor.z, 0};
+        o.projection = Vec4f{float(e.diffuse.projection % 3), float(e.detail.projection % 3), 0, 0};
+        o.colour = Vec4f{value(e.colourR, t), value(e.colourG, t), value(e.colourB, t), value(e.colourA, t)};
+        out.push_back(o);
+    }
+    return out;
 }
 
 void SceneView::firePackageMarker(uint32_t marker) {
@@ -5189,6 +5477,114 @@ SceneView::Model* SceneView::modelFor(const std::string& mesh, const std::string
 }
 
 void SceneView::refreshServerContent() { setServerContent(serverContent_, serverDatabase_, serverMeshForClass_, serverAvatarFor_); }
+
+void SceneView::setScriptBodies(const std::vector<ScriptBody>& bodies) {
+    // Script bodies follow the other placements, in the order given. Updated in place, so what plays on them (the package's particle
+    // systems, which refer to their placement by index) goes on; a change in which bodies there are rebuilds them all.
+    size_t first = serverPlacements_.size();
+    std::vector<uint64_t> ids;
+    for (size_t i = 0; i < serverPlacements_.size(); ++i)
+        if (serverPlacements_[i].scriptBody) {
+            first = std::min(first, i);
+            ids.push_back(serverPlacements_[i].scriptId);
+        }
+    bool same = ids.size() == bodies.size();
+    for (size_t i = 0; same && i < bodies.size(); ++i) same = ids[i] == bodies[i].id;
+    if (!same) {
+        serverPlacements_.erase(std::remove_if(serverPlacements_.begin(), serverPlacements_.end(), [](const ServerPlacement& s) { return s.scriptBody; }),
+                                serverPlacements_.end());
+        first = serverPlacements_.size();
+        liveParticles_.erase(std::remove_if(liveParticles_.begin(), liveParticles_.end(),
+                                            [&](const LiveParticles& l) { return l.server && l.placement >= first; }),
+                             liveParticles_.end());
+        liveBeams_.erase(std::remove_if(liveBeams_.begin(), liveBeams_.end(), [&](const LiveBeam& l) { return l.server && l.placement >= first; }),
+                         liveBeams_.end());
+        for (const ScriptBody& b : bodies) {
+            ServerPlacement s;
+            s.scriptBody = true;
+            s.scriptId = b.id;
+            serverPlacements_.push_back(std::move(s));
+        }
+    }
+    for (size_t i = 0; i < bodies.size(); ++i) {
+        const ScriptBody& b = bodies[i];
+        ServerPlacement& s = serverPlacements_[first + i];
+        if (s.scriptVersion != b.version) {
+            s.scriptVersion = b.version;
+            s.position = b.position;
+            s.world = placementMatrix(b.position, tr::Quat{0, std::sin(b.yaw * 0.5f), 0, std::cos(b.yaw * 0.5f)}, b.scale);
+            // "%": built for GPU skinning so the animation can pose it per frame (poseIdle), as the creatures' avatars. The key names the
+            // first animation only; a later animation is posed on the same models - a new key would load new models, drawn in the bind
+            // pose (a T pose) for the frames they take to load.
+            if (s.scriptPose.empty() != b.animation.empty() || s.scriptMesh != b.mesh) {
+                s.scriptPose = b.animation.empty() ? std::string() : "%" + b.animation;
+                s.scriptMesh = b.mesh;
+            }
+            const std::string& pose = s.scriptPose;
+            s.model = modelFor(b.mesh, pose);
+            s.avatarParts.clear();
+            for (const ScriptBody::Swapset& w : b.swapsets)
+                if (!w.mesh.empty() && tr::toLowerAscii(w.mesh) != tr::toLowerAscii(b.mesh))
+                    s.avatarParts.push_back(AvatarDraw{modelFor(w.mesh, pose, b.mesh), w.id, Vec4f{0, 0, 0, 0}});
+            s.swapHues.assign(32, ServerPlacement::SwapHue{});
+            for (const ScriptBody::Hue& h : b.hues)
+                if (h.swapset < 32) s.swapHues[h.swapset] = ServerPlacement::SwapHue{true, h.item, h.hasSkin, h.skin};
+            s.bodyAccessories.clear();
+            for (const ScriptBody::Accessory& a : b.accessories)
+                s.bodyAccessories.push_back(ServerPlacement::BodyAccessory{objectModelFor(a.mesh), uint32_t(a.connectionPoint), Vec4f{0, 0, 0, 0}});
+            if (s.scriptAnimation != b.animation || s.idles.empty() != b.animation.empty()) {
+                s.idles.clear();
+                if (!b.animation.empty()) s.idles.push_back(tr::GameData::FamilyAnimation{b.animation, 1});
+                s.idle = IdleSequence{};                // a new animation starts from its beginning
+            }
+            s.scriptAnimation = b.animation;
+            s.idleType = b.loop ? 2 : 1;
+            // The blender's weights (anmPriorityBlendController slot 6, FUN_00983330): PlayAnimation sets the target weight, reached
+            // linearly over its blend time (at once for blend <= 0) from the weight the animation has - 0 for a new one; UnloadAnimation
+            // blends it to 0 over its blend out, after which it is removed (the slot 2 update, FUN_00982e50).
+            std::vector<ServerPlacement::ScriptLayer> layers;
+            for (const ScriptBody::Layer& l : b.layers) {
+                ServerPlacement::ScriptLayer sl;
+                sl.layer = l;
+                sl.startTime = lightTime;
+                sl.lastTime = lightTime;
+                const ServerPlacement::ScriptLayer* old = nullptr;
+                for (const ServerPlacement::ScriptLayer& o : s.scriptLayers)
+                    if (tr::toLowerAscii(o.layer.name) == tr::toLowerAscii(l.name)) old = &o;
+                if (old && old->layer.serial == l.serial) {
+                    layers.push_back(*old);
+                    continue;
+                }
+                if (old) {
+                    sl.weight = old->weight;
+                    if (l.unloaded) sl.startTime = old->startTime;   // unloading does not restart it
+                }
+                sl.target = l.unloaded ? 0.0f : l.weight;
+                if (l.blend <= 0.0f) {
+                    sl.weight = sl.target;
+                    sl.rate = 0;
+                } else {
+                    sl.rate = (sl.target - sl.weight) / l.blend;
+                }
+                layers.push_back(sl);
+            }
+            s.scriptLayers = std::move(layers);                // animationspecificationtype 2 looping / 1 one-shot (held at its end)
+        }
+        // The package AttachFXPackage started last (TRasa::SfxManager; body.AttachFXPackage): started with marker 0 on this body when it
+        // is a new one, not warmed up (it begins now); stopped (Stop) or none: its effects end.
+        if (s.scriptPackageSerial != b.packageSerial) {
+            s.scriptPackageSerial = b.packageSerial;
+            if (b.package.empty()) {
+                stopPlayer(effectLists(s));
+            } else {
+                StateEffects fx;
+                addPackageEffects(b.package, nullptr, 0, fx);
+                startPackage(effectLists(s), std::move(fx), false);
+                loadGlobeMaps();
+            }
+        }
+    }
+}
 
 void SceneView::viewRay(float ndcX, float ndcY, tr::Vec3& origin, tr::Vec3& direction) const {
     const float aspect = float(renderer_->width()) / float(std::max<uint32_t>(1, renderer_->height()));
