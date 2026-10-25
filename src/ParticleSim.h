@@ -48,7 +48,13 @@ public:
     // world: the system's frame (entity placement x contact point). seed: per-instance random sequence.
     ParticleInstance(const tr::ParticleSystem& system, const Mat4& world, uint32_t seed);
 
-    void update(float dt);
+    // One step of the system (pfxParticleSystem update FUN_00583f50): while it is enabled its time advances and, once past its duration
+    // (when that is under 100000), its groups are disabled (FUN_005845d0(system, 0)); every group's operators then run (FUN_0066d910).
+    // Returns whether it is still alive - a group enabled or holding particles (the manager deletes a system that is not, FUN_007d8d90).
+    bool update(float dt);
+    bool alive() const;
+    // The system's duration (FUN_00584690: the largest of its groups' root operator durations, vtable slot 29).
+    float duration() const { return duration_; }
     void setGeoPoints(GeoPointSource source) { geoPoints_ = std::move(source); }
     size_t particleCount() const;
     // World-space bounding sphere of the live particles (positions, grown by the largest size); false when there are none.
@@ -87,4 +93,8 @@ private:
     std::vector<std::vector<Particle>> particles_;      // per group
     uint32_t unsupported_ = 0;
     GeoPointSource geoPoints_;
+    float duration_ = 0;            // + 0x1a8
+    float time_ = 0;                // + 0x1ac, reset to 0 at the start
+    bool enabled_ = true;           // + 0x1a4, set by the reset (FUN_005834b0 -> FUN_005845d0(system, 1))
+    std::vector<uint8_t> groupEnabled_;    // groups' Enabled (+ 0x154), set by the reset
 };

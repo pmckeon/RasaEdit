@@ -2407,12 +2407,16 @@ void SceneView::advanceParticles(float dt) {
     if (!showParticles || !showEntities) {
         liveParticles_.clear();
         liveBeams_.clear();
+        for (const Placement& p : placements_) p.particlesStarted = false;
         return;
     }
+    // The engine's particle clock: PreRender's elapsed milliseconds / 1000, at most 1 s (FUN_004d2000).
+    const float engineDt = animate ? std::clamp(dt, 0.0f, 1.0f) : 0.0f;
     dt = animate ? std::clamp(dt, 0.0f, 0.1f) : 0.0f;     // paused: the systems keep their particles where they are
     // Drop systems the camera has left behind (with some slack so they do not flicker at the edge).
     const float keep = particleDistance * 1.25f;
     liveParticles_.erase(std::remove_if(liveParticles_.begin(), liveParticles_.end(), [&](const LiveParticles& l) {
+                             if (!l.server && !l.mapState) return false;    // map entities' systems live as long as the body (below)
                              const tr::Vec3 centre = l.server ? serverPlacements_[l.placement].position : placements_[l.placement].centre;
                              const tr::Vec3 d = subtract(centre, camera_.position);
                              return dot(d, d) > keep * keep;
@@ -2575,16 +2579,14 @@ void SceneView::advanceParticles(float dt) {
         const tr::Vec3 d = subtract(p.centre, camera_.position);
         if (dot(d, d) <= particleDistance * particleDistance) startBeams(false, k, p.stateBeams, p.model, p.world);
     }
-    std::vector<uint8_t> live(placements_.size(), 0);
-    for (const LiveParticles& l : liveParticles_)
-        if (!l.server && !l.mapState) live[l.placement] = 1;
+    // Map entities' systems - the model's own psys mounts and the .map's attaches -, as the engine runs them (traced 2026-10-26): made when
+    // the body's model has loaded (PostLoad -> FUN_00816ea0 / FUN_004fe7e0), wherever the body is, and started by the attach's reset
+    // (FUN_00867180 -> FUN_005834b0) - no warm-up; not made again for the same body. Stepped below as the ParticleSystemManager does.
     for (size_t k = 0; k < placements_.size(); ++k) {
         const Placement& p = placements_[k];
-        if (live[k] || !p.model || !p.model->loaded) continue;
+        if (p.particlesStarted || !p.model || !p.model->loaded) continue;
+        p.particlesStarted = true;
         const size_t own = p.model->particles.size();
-        if (own + p.mapParticles.size() == 0) continue;
-        const tr::Vec3 d = subtract(p.centre, camera_.position);
-        if (dot(d, d) > particleDistance * particleDistance) continue;
         for (size_t m = 0; m < own + p.mapParticles.size(); ++m) {
             // The model's own psys mounts, then the map's attaches (Placement::mapParticles): cpID -1 = the body, else the contact point
             // with that id (FUN_00625300 compares contact point + 8).
@@ -2610,13 +2612,36 @@ void SceneView::advanceParticles(float dt) {
             l.mount = m;
             l.instance = std::make_unique<ParticleInstance>(*system, multiply(p.world, local), uint32_t(k * 7919u + m * 104729u + 1u));
             l.instance->setGeoPoints(geoPointSource());
-            // Warm-up: 3 s at 30 steps per second, so looping effects are already running (the files' own warm-up
-            // fields are not understood).
-            for (int step = 0; step < 90; ++step) l.instance->update(1.0f / 30.0f);
             liveParticles_.push_back(std::move(l));
         }
     }
-    for (LiveParticles& l : liveParticles_) l.instance->update(dt);
+    // The ParticleSystemManager's frame (FUN_007d8d90 -> FUN_00867700 per system): a budget of 100 steps a frame (50 for systems with flag
+    // 0x40000 - which systems carry it is not traced; all count against the 100 here). A system whose body was drawn (SceneBody + 0x5c =
+    // the frame) and that is within the budget steps once its unstepped time reaches 1/30 s (SceneBody + 0xf0, set by the constructor);
+    // any other steps only when 5 s have gathered (0x00bc5998) - so systems off screen, and every system during a loading screen, advance
+    // in 5 s steps. A step passes the gathered time to the system update (FUN_00583f50) and costs one from the budget; a system no longer
+    // alive is deleted. Other systems (server objects', state packages') keep the editor's per-frame update.
+    int budget = 100;
+    for (size_t i = 0; i < liveParticles_.size();) {
+        LiveParticles& l = liveParticles_[i];
+        if (l.server || l.mapState) {
+            l.instance->update(dt);
+            ++i;
+            continue;
+        }
+        const bool drawn = drawFrame_ != 0 && l.placement < drawnFrame_.size() && drawnFrame_[l.placement] == drawFrame_;
+        const bool onScreen = drawn && budget > 0;
+        l.accumulated += engineDt;
+        bool keep = true;
+        if ((onScreen && l.accumulated >= 1.0f / 30.0f) || l.accumulated >= 5.0f) {
+            const float step = l.accumulated;
+            l.accumulated = 0;
+            --budget;
+            if (step > 0.0f && !l.instance->update(step)) keep = false;
+        }
+        if (keep) ++i;
+        else liveParticles_.erase(liveParticles_.begin() + std::ptrdiff_t(i));
+    }
 }
 
 std::vector<Mat4> SceneView::animatedPieceMatrices(const Model& model, float time) const {
@@ -3917,6 +3942,8 @@ void SceneView::queueDraws(const Selection& selection) {
     endSection(0);
     drawnEntities_ = 0;
     fadingForwardPieces_ = 0;
+    ++drawFrame_;
+    if (drawnFrame_.size() != placements_.size()) drawnFrame_.assign(placements_.size(), 0);
     if (showEntities) {
         const float maxDistance2 = drawDistance * drawDistance;
         for (size_t k = 0; k < placements_.size(); ++k) {
@@ -3928,6 +3955,7 @@ void SceneView::queueDraws(const Selection& selection) {
             if (dot(d, d) > maxDistance2 + p.radius * p.radius * 4 && int(k) != selectedEntity) continue;
             if (!visible(p.centre, p.radius)) continue;
             ++drawnEntities_;
+            drawnFrame_[k] = drawFrame_;
             const bool selected = int(k) == selectedEntity;
             renderer_->setShadowCasting(p.castsShadow);      // the sun's map takes only casting bodies (see setClassShadowCasting)
             struct CastScope {

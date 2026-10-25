@@ -662,6 +662,32 @@ int main(int argc, char** argv) {
                 std::printf("\n");
             }
         }
+        // RASA_PFXDURATIONS=1: every .pfx's duration (ParticleInstance::duration, the engine's FUN_00584690 rule): never ending (100000) or
+        // finite - those stop being Enabled after it and are deleted once their particles are gone; how long a finite one lasts (stepping
+        // at 30 Hz until not alive, 60 s at most).
+        if (envValue("RASA_PFXDURATIONS")) {
+            size_t endless = 0, finite = 0, zero = 0, failed = 0, gone = 0;
+            std::map<int, size_t> byDuration;   // whole seconds
+            for (const std::string& file : assets.namesWithExtension(".pfx")) {
+                try {
+                    const tr::ParticleSystem system = tr::readParticleSystem(assets.read(file));
+                    ParticleInstance instance(system, identityMatrix(), 1u);
+                    const float d = instance.duration();
+                    if (d >= 100000.0f) { ++endless; continue; }
+                    if (d <= 0.0f) ++zero; else ++finite;
+                    ++byDuration[int(d)];
+                    float t = 0;
+                    while (t < 60.0f && instance.update(1.0f / 30.0f)) t += 1.0f / 30.0f;
+                    if (t < 60.0f) ++gone;
+                    if (std::string(envValue("RASA_PFXDURATIONS")) == "all") std::printf("  pfx %s duration %.2f s, gone after %.2f s\n", file.c_str(), d, t);
+                } catch (const std::exception&) {
+                    ++failed;
+                }
+            }
+            std::printf("pfx durations: %zu endless, %zu finite, %zu zero, %zu unreadable; %zu of the finite / zero gone within 60 s\n", endless,
+                        finite, zero, failed, gone);
+            for (const auto& [s, n] : byDuration) std::printf("  %d s: %zu\n", s, n);
+        }
         // RASA_PFXRUN=<file.pfx>[,seconds]: run one particle system on its own (identity frame, 30 steps a second) and print each
         // group's particle count and extent every half second - checks emit-from-particle (a group fed by the previous one), bounce
         // and terminate-outside domains.
@@ -2715,7 +2741,7 @@ int main(int argc, char** argv) {
         }
         std::printf("environment cube at the camera: %s\n", scene.activeEnvironmentMap().c_str());
         for (const auto& e : scene.environmentMapErrors()) std::printf("environment cube %s failed: %s\n", e.first.c_str(), e.second.c_str());
-        // Particle systems: started (with their warm-up) and run for RASA_PARTICLES seconds more (default 0.5);
+        // Particle systems: see RASA_PARTICLELOAD below; then run on screen for RASA_PARTICLES seconds (default 0.5);
         // RASA_NOPARTICLES=1 leaves them out.
         if (envValue("RASA_NOPARTICLES")) scene.showParticles = false;
         if (envValue("RASA_NOBEAMS")) scene.showBeams = false;            // no accessory beams
@@ -2882,7 +2908,13 @@ int main(int argc, char** argv) {
                 std::printf(" %s x%.2f", scene.skies()[w.index].name.c_str(), w.weight);
             std::printf("\n");
         }
+        // Map entities' systems run as in the game (SceneView::advanceParticles): made when the models have loaded, first a loading screen of
+        // RASA_PARTICLELOAD seconds (default 10, about the measured map load) with nothing drawn - they step every 5 s -, then RASA_PARTICLES
+        // seconds on screen (1/30 s steps for the bodies the frame queued here draws).
+        const float loadSeconds = envValue("RASA_PARTICLELOAD") ? float(std::atof(envValue("RASA_PARTICLELOAD"))) : 10.0f;
         scene.advanceParticles(0.0f);
+        for (float t = 0; t < loadSeconds; t += 1.0f / 30.0f) scene.advanceParticles(1.0f / 30.0f);
+        scene.queueDraws(Selection{});
         for (float t = 0; t < particleSeconds; t += 1.0f / 30.0f) scene.advanceParticles(1.0f / 30.0f);
         std::printf("particle systems running: %zu, %zu particles\n", scene.liveParticleSystems(), scene.liveParticles());
         if (envValue("RASA_LISTBEAMS"))

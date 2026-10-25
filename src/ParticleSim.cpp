@@ -165,9 +165,53 @@ bool domainHit(const PlacedDomain& pd, const tr::Vec3& from, const tr::Vec3& to,
 
 }  // namespace
 
+namespace {
+
+// An operator's duration (pfxParticleOperator vtable slot 29, traced 2026-10-26): 0 for every operator (FUN_0096d920) except composites -
+// the largest of their children (FUN_009f11b0) -, emitters (pfxEmit / pfxEmitBase / pfxEmitFromParticle: 100000, FUN_009a7a50) and
+// sequences (FUN_009afa40): per stage in order, its end = the next stage's time (100000 for the last); a stage without an operator gives
+// min(d, end), one with an operator min(max(its duration, d), end), d starting at 0. (pfxApplyAfter uses the base: 0.)
+float operatorDuration(const tr::ParticleOperator& op) {
+    using K = tr::ParticleOperatorKind;
+    switch (op.kind) {
+    case K::Composite: {
+        float d = 0;
+        for (const tr::ParticleOperator& child : op.children) d = std::max(d, operatorDuration(child));
+        return d;
+    }
+    case K::Sequence: {
+        float d = 0;
+        for (size_t k = 0; k < op.stages.size(); ++k) {
+            const float end = k + 1 < op.stages.size() ? op.stages[k + 1].time : 100000.0f;
+            const int32_t child = op.stages[k].child;
+            if (child < 0 || size_t(child) >= op.children.size()) d = std::min(d, end);
+            else d = std::min(std::max(operatorDuration(op.children[size_t(child)]), d), end);
+        }
+        return d;
+    }
+    case K::Emit:
+    case K::EmitFromParticle:
+        return 100000.0f;
+    default:
+        return 0.0f;
+    }
+}
+
+}  // namespace
+
 ParticleInstance::ParticleInstance(const tr::ParticleSystem& system, const Mat4& world, uint32_t seed)
-    : system_(&system), world_(world), random_(seed ? seed : 0x9E3779B9u), slots_(system.stateCount), particles_(system.groups.size()) {
-    for (size_t g = 0; g < system.groups.size(); ++g) particles_[g].reserve(std::min<uint32_t>(system.groups[g].maxParticles, 4096));
+    : system_(&system), world_(world), random_(seed ? seed : 0x9E3779B9u), slots_(system.stateCount), particles_(system.groups.size()),
+      groupEnabled_(system.groups.size(), 1) {
+    for (size_t g = 0; g < system.groups.size(); ++g) {
+        particles_[g].reserve(std::min<uint32_t>(system.groups[g].maxParticles, 4096));
+        duration_ = std::max(duration_, operatorDuration(system.groups[g].op));
+    }
+}
+
+bool ParticleInstance::alive() const {
+    for (size_t g = 0; g < particles_.size(); ++g)
+        if (groupEnabled_[g] || !particles_[g].empty()) return true;
+    return false;
 }
 
 float ParticleInstance::random() {
@@ -552,10 +596,18 @@ void ParticleInstance::apply(const tr::ParticleOperator& op, size_t group, float
     }
 }
 
-void ParticleInstance::update(float dt) {
+bool ParticleInstance::update(float dt) {
     // The system's Enabled flag, like its groups', is set by its reset at start (FUN_005834b0 -> FUN_005845d0(system, 1)).
-    if (dt <= 0.0f) return;
+    if (dt <= 0.0f) return alive();
+    if (enabled_) {
+        time_ += dt;
+        if (duration_ < time_ && duration_ < 100000.0f) {
+            enabled_ = false;
+            std::fill(groupEnabled_.begin(), groupEnabled_.end(), uint8_t(0));
+        }
+    }
     for (size_t g = 0; g < system_->groups.size(); ++g) apply(system_->groups[g].op, g, dt);
+    return alive();
 }
 
 bool ParticleInstance::worldBounds(tr::Vec3& centre, float& radius) const {

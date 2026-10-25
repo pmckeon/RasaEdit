@@ -736,6 +736,7 @@ private:
             int32_t contactPoint = -1;
         };
         std::vector<MapParticleMount> mapParticles;
+        mutable bool particlesStarted = false;  // its systems were made (once its model loaded - PostLoad); not again for this placement
         Vec4f hue = Vec4f{0, 0, 0, 0};   // the entity's hue1 / 255 when it is set (w = 1), else the materials keep theirs
         // A usable the .map places, in the use state the server sends it (setMapUsableStates; -1 = none, as the client draws it
         // without one): the state's special-FX accessories, particle attaches and lights, as server objects carry theirs.
@@ -1036,6 +1037,7 @@ private:
                                                 // stateAccessories[body]'s own particle systems
         int body = -1;                          // server: index in serverBodies (its model's mount), -1 = a state particle
         std::unique_ptr<ParticleInstance> instance;
+        float accumulated = 0;                  // map entities' systems: time not yet stepped (SceneParticle + 0x28)
     };
     std::vector<LiveParticles> liveParticles_;
     // Persistent accessory beams (durationMs 0, both targets 0) of server objects' and map usables' use states, made when they come
@@ -1084,6 +1086,10 @@ private:
     size_t modelsLoaded_ = 0;
     size_t modelsFailed_ = 0;
     size_t drawnEntities_ = 0;
+    // The last queueDraws' number and, per map entity, the number of the last one that drew it (the engine's SceneBody + 0x5c frame
+    // stamp, which decides whether its particle systems count as on screen).
+    uint32_t drawFrame_ = 0;
+    std::vector<uint32_t> drawnFrame_;
     size_t fadingForwardPieces_ = 0;
     double queueSectionMs_[6] = {};
     double queueTerrainMs_ = 0;
