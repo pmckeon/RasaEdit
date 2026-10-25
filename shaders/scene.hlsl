@@ -55,7 +55,7 @@ cbuffer FragmentUniforms : register(b0, space3)
     float4 fogColour;         // rgb; w: 1 = fog on
     float4 fogRange;          // x: start distance, y: density, z: 1 = light-buffer debug view, w: 2 normals / 3 spec intensity / 4 albedo view
     float4 cameraPosition;    // xyz
-    float4 localCount;        // x: number of placed lights
+    float4 localCount;        // x: number of placed lights, y: 1 = specular lighting off (SceneLighting::specular)
     float4 localPosition[MAX_LOCAL_LIGHTS];
     float4 localColour[MAX_LOCAL_LIGHTS];
     float4 localSpot[MAX_LOCAL_LIGHTS];
@@ -433,8 +433,9 @@ float4 psMain(VertexOutput input) : SV_Target0
         if (exponent > 0.0 && ndl > 0.0 && ndh > 0.0)
             lit += pow(ndh, exponent) * gloss.g * s.sunFront;
     }
-    // Not for fading (forward) pieces: the forward vertex-lit shaders add no specular (oT5 = 0).
-    if ((material.y > 0.5 || (trBits & 0x4)) && !(trBits & 0x10))
+    // Not for fading (forward) pieces: the forward vertex-lit shaders add no specular (oT5 = 0). Nor with the Specular Lighting option
+    // off (localCount.y): the light passes then bind no specular buffer.
+    if ((material.y > 0.5 || (trBits & 0x4)) && !(trBits & 0x10) && localCount.y < 0.5)
     {
         const float4 gloss = material.y > 0.5 ? glossTexture.Sample(glossSampler, input.uv)
                                               : float4(saturate(trSpecular.x), trSpecular.y * trGloss, 0, 0);

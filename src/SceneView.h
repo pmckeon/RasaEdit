@@ -382,6 +382,10 @@ public:
     bool forwardScene = false;
     const std::string& globeErrors() const { return globeErrors_; }   // globe maps that could not be loaded, one per line
     bool localShadows = true;               // shadows of spot lights with CastsShadows (the game's selection, see lighting())
+    // The game's StaticShadows / DynamicShadows options (tabula_rasa.exe FUN_00806f00, render settings bits 22 / 21): a shadow-casting
+    // light whose kind is switched off is no shadow candidate - static lights (IsStatic) by the first, the others by the second.
+    bool staticLightShadows = true;
+    bool dynamicLightShadows = true;
     bool localShadowTerrain = true;         // terrain chunks among the placed lights' shadow casters
     bool spotCookies = true;                // spot lights' 2D globe maps (diagnostic switch)
     // The game's limits on placed-light shadows (client.cfg, each / 100 clamped to 0..1, tabula_rasa.exe FUN_007bfcb0 / FUN_007bfc50):
@@ -427,6 +431,7 @@ public:
     bool showSun = true;                    // the sky's sun/moon
     bool showSkyDome = true;                // the sky's layer models (dome, sun / moon discs, stars, clouds, horizon)
     bool showShadows = true;                // sun shadows
+    bool specularLighting = true;           // the game's Specular Lighting option (SceneLighting::specular)
     const std::vector<tr::PlacedLight>& mapLights() const { return mapLights_; }
     const std::vector<tr::AudioEmitter>& audioEmitters() const { return audioEmitters_; }
     const std::string& audioEmittersError() const { return audioEmittersError_; }

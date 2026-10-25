@@ -680,6 +680,7 @@ int SceneView::shadowCacheEntry(ShadowCache& cache, const tr::PlacedLight& light
 
 SceneLighting SceneView::lighting() const {
     SceneLighting l = fixedLighting ? *fixedLighting : skyLightingAt();
+    l.specular = specularLighting;
     l.showLight = showLightBuffer;
     l.debugView = debugView;
     l.cameraForward = camera_.forward();
@@ -745,7 +746,8 @@ SceneLighting SceneView::lighting() const {
         const bool visible = infinite || inView(centre, reach);
         // Shadow candidates (see the selection below): in view by that sphere and shown by the PVS (FUN_007cfc10).
         const bool spotShadow = light.kind == tr::PlacedLight::Kind::Spot && light.penumbraAngle > 0.5f && light.penumbraAngle < 179.0f;
-        if (light.castsShadows && light.range > 0.6f && (spotShadow || light.kind != tr::PlacedLight::Kind::Spot) && visible) {
+        if (light.castsShadows && light.range > 0.6f && (spotShadow || light.kind != tr::PlacedLight::Kind::Spot) && visible &&
+            (light.isStatic ? staticLightShadows : dynamicLightShadows)) {
             const tr::Vec3 e{reach, reach, reach};
             if (infinite || map_.vis.nodes.empty() || tr::pvsBoxVisible(map_.vis, camera_.position, tr::Bounds{subtract(centre, e), add(centre, e)}))
                 shadowPool.push_back(ShadowCandidate{infinite ? 0.0f : std::max(0.0f, length(subtract(light.position, camera_.position)) - reach),

@@ -115,7 +115,7 @@ LightingUniforms lightingUniforms(const SceneLighting& l, const Vec4f& cameraPos
     u.fogColour = Vec4f{l.fogColour.x, l.fogColour.y, l.fogColour.z, l.fog ? 1.0f : 0.0f};
     u.fogRange = Vec4f{l.fogStart, l.fogDensity, l.showLight ? 1.0f : 0.0f, float(l.debugView)};
     u.cameraPosition = cameraPosition;
-    u.localCount = Vec4f{float(l.localCount), 0, 0, 0};
+    u.localCount = Vec4f{float(l.localCount), l.specular ? 0.0f : 1.0f, 0, 0};
     for (int i = 0; i < SceneLighting::maxLocalLights; ++i) {
         u.localPosition[i] = l.localPosition[i];
         u.localColour[i] = l.localColour[i];

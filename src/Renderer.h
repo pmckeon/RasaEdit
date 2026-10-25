@@ -169,6 +169,10 @@ struct SceneLighting {
     // intensity + fade share; spot direction + cos(outer half angle) (-2 = point); x = cos(inner half angle).
     static constexpr int maxLocalLights = 32;
     int localCount = 0;
+    // The game's Specular Lighting option (client.cfg Client.Graphics.SpecularLighting, render settings bit 24): off, the light passes
+    // bind only the light buffer, not the specular one (tabula_rasa.exe FUN_00807640: render target count = specular flag + 1), so no
+    // specular reaches the composite. scene.hlsl then adds no deferred specular (sun, sky, extra directional, placed lights).
+    bool specular = true;
     Vec4f localPosition[maxLocalLights] = {};
     Vec4f localColour[maxLocalLights] = {};
     Vec4f localSpot[maxLocalLights] = {};
