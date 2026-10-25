@@ -1842,7 +1842,9 @@ void SceneView::loadModel(const std::string& name, Model& model) {
                 v.binormalX = binormal.x; v.binormalY = binormal.y; v.binormalZ = binormal.z;
                 v.colour = refraction ? packColour(255, 255, 255, uint8_t(gv.colour >> 24))    // TRRefract uses the vertex alpha only
                          : vertexColour || palDeferred ? packColour(uint8_t(gv.colour >> 16), uint8_t(gv.colour >> 8), uint8_t(gv.colour),     // ARGB
-                                                     additive || translucent || trDesc.kind1 == 1 || effect.rfind("tremissive", 0) == 0 ? uint8_t(gv.colour >> 24) : 255)
+                                                     additive || translucent || trDesc.kind1 == 1 || effect.rfind("tremissive", 0) == 0 ||
+                                                         effect.rfind("trdiffmapvertcolorwave", 0) == 0     // vsWave*: alpha = the sway rate's weight
+                                                     ? uint8_t(gv.colour >> 24) : 255)
                                         : packColour(255, 255, 255, 255);
                 v.texU = gv.uv.x;
                 v.texV = gv.uv.y;
