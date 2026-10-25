@@ -189,6 +189,7 @@ private:
         int32_t w = 0, h = 0;
         float sx = 1, sy = 1;
         uint8_t colour[4] = {255, 255, 255, 255};
+        const tr::XmlNode* frame = nullptr;   // the widget is a Frame: its pieces are laid out from its size (framePiece)
     };
     Placed place(const tr::XmlNode& widget, const Placed& parent) const;
     Placed placedAt(const std::vector<int32_t>& path) const;   // the widget at path (the <Widgets> root for an empty path)

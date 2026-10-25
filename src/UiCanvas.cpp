@@ -523,8 +523,67 @@ bool UiCanvas::sampleAnimation(const std::string& name, bool bitmap, AnimFrame& 
 // (integer halves towards 0); its translation adds (trunc(tx), trunc(ty)). With a parent: left = parent left + trunc((anchor position +
 // offset) x S), width trunc(w' x S), S = the parent's scale (slot 107: its own animation scale x its parent's, so children shrink with
 // it); the anchor position (FUN_008b6fb0) uses the unscaled sizes. Without animations this is the plain anchor layout.
+// A Frame's pieces (tabula_rasa.exe Frame::vftable slot 74 SetSize FUN_008d61c0 -> FUN_008d62c0, run on every SetSize; the
+// pieces' fields from the loader FUN_008d59a0: + 0xc0 Center, + 0xc4 TopLeftHoriz ... + 0x100 Bottom): each is placed (SetAnchorOffset,
+// slot 82) and the edges / centre sized (SetSize, slot 74) from the frame's size W x H and the pieces' own sizes - corners at the
+// frame's corners, the Horiz / Vert pieces beside them, Top / Bottom between the corners (and their Horiz pieces when those are
+// visible), Left / Right between the corners (and their Vert pieces when visible), Center (only while visible) inside Left / Right /
+// Top / Bottom; stretched sizes clamped at 0. So a frame widened by resizeToParent keeps its border at its edges. Checked: the rule
+// gives the stored offsets and sizes of every piece of 292 of the export's 294 frames; the other two differ only in a hidden Center.
+// False when the widget is not a laid-out piece (then its own attributes stand).
+static bool framePiece(const tr::XmlNode& frame, int32_t W, int32_t H, const tr::XmlNode& piece, int32_t& x, int32_t& y, int32_t& w,
+                       int32_t& h) {
+    auto find = [&](const char* tag) -> const tr::XmlNode* {
+        for (const tr::XmlNode& c : frame.children)
+            if (c.tag == tag) return &c;
+        return nullptr;
+    };
+    auto pw = [&](const char* tag) { const tr::XmlNode* n = find(tag); return n ? intAttribute(*n, "sizeW") : 0; };
+    auto ph = [&](const char* tag) { const tr::XmlNode* n = find(tag); return n ? intAttribute(*n, "sizeH") : 0; };
+    auto shown = [&](const char* tag) { const tr::XmlNode* n = find(tag); return !n || n->attribute("visible") != "false"; };
+    const std::string& t = piece.tag;
+    w = intAttribute(piece, "sizeW");
+    h = intAttribute(piece, "sizeH");
+    if (t == "TopLeft") { x = 0; y = 0; }
+    else if (t == "TopLeftHoriz") { x = pw("TopLeft"); y = 0; }
+    else if (t == "TopLeftVert") { x = 0; y = ph("TopLeft"); }
+    else if (t == "TopRight") { x = W - w; y = 0; }
+    else if (t == "TopRightHoriz") { x = W - pw("TopRight") - w; y = 0; }
+    else if (t == "TopRightVert") { x = W - w; y = ph("TopRight"); }
+    else if (t == "BottomLeft") { x = 0; y = H - h; }
+    else if (t == "BottomLeftHoriz") { x = pw("BottomLeft"); y = H - h; }
+    else if (t == "BottomLeftVert") { x = 0; y = H - ph("BottomLeft") - h; }
+    else if (t == "BottomRight") { x = W - w; y = H - h; }
+    else if (t == "BottomRightHoriz") { x = W - pw("BottomRight") - w; y = H - h; }
+    else if (t == "BottomRightVert") { x = W - w; y = H - ph("BottomRight") - h; }
+    else if (t == "Top" || t == "Bottom") {
+        const bool top = t == "Top";
+        const int32_t left = pw(top ? "TopLeft" : "BottomLeft") + (shown(top ? "TopLeftHoriz" : "BottomLeftHoriz") ? pw(top ? "TopLeftHoriz" : "BottomLeftHoriz") : 0);
+        const int32_t right = pw(top ? "TopRight" : "BottomRight") + (shown(top ? "TopRightHoriz" : "BottomRightHoriz") ? pw(top ? "TopRightHoriz" : "BottomRightHoriz") : 0);
+        x = left;
+        y = top ? 0 : H - h;
+        w = std::max(0, W - right - left);
+    } else if (t == "Left" || t == "Right") {
+        const bool left = t == "Left";
+        const int32_t top = ph(left ? "TopLeft" : "TopRight") + (shown(left ? "TopLeftVert" : "TopRightVert") ? ph(left ? "TopLeftVert" : "TopRightVert") : 0);
+        const int32_t bottom = ph(left ? "BottomLeft" : "BottomRight") + (shown(left ? "BottomLeftVert" : "BottomRightVert") ? ph(left ? "BottomLeftVert" : "BottomRightVert") : 0);
+        x = left ? 0 : W - w;
+        y = top;
+        h = std::max(0, H - bottom - top);
+    } else if (t == "Center" && piece.attribute("visible") != "false") {
+        x = pw("Left");
+        y = ph("Top");
+        w = std::max(0, W - pw("Right") - pw("Left"));
+        h = std::max(0, H - ph("Top") - ph("Bottom"));
+    } else
+        return false;
+    return true;
+}
+
 UiCanvas::Placed UiCanvas::place(const tr::XmlNode& widget, const Placed& parent) const {
     int32_t w = intAttribute(widget, "sizeW"), h = intAttribute(widget, "sizeH");
+    int32_t pieceX = 0, pieceY = 0;
+    const bool piece = parent.frame && framePiece(*parent.frame, parent.w, parent.h, widget, pieceX, pieceY, w, h);
     if (attributeIsTrue(widget, "resizeToParent")) {
         w = parent.w;
         h = parent.h;
@@ -542,7 +601,7 @@ UiCanvas::Placed UiCanvas::place(const tr::XmlNode& widget, const Placed& parent
     int32_t px = 0, py = 0, cx = 0, cy = 0;
     anchorPoint(intAttribute(widget, "parentAnchor"), parent.w, parent.h, px, py);
     anchorPoint(intAttribute(widget, "childAnchor"), w, h, cx, cy);
-    int32_t offsetX = intAttribute(widget, "anchorOffsetX"), offsetY = intAttribute(widget, "anchorOffsetY");
+    int32_t offsetX = piece ? pieceX : intAttribute(widget, "anchorOffsetX"), offsetY = piece ? pieceY : intAttribute(widget, "anchorOffsetY");
     if (&widget == options_.dragNode) {
         offsetX += options_.dragX;
         offsetY += options_.dragY;
@@ -556,6 +615,7 @@ UiCanvas::Placed UiCanvas::place(const tr::XmlNode& widget, const Placed& parent
     Placed out;
     out.w = w;
     out.h = h;
+    if (widget.tag == "Frame") out.frame = &widget;
     out.sx = parent.sx;
     out.sy = parent.sy;
     AnimFrame frame;
