@@ -334,6 +334,8 @@ int main(int argc, char** argv) {
                 regionEnvironmentMaps.emplace_back(r.regionId, r.environmentMap > 0 ? data.stringById(r.environmentMap) : std::string());
             scene.setRegionEnvironmentMaps(regionEnvironmentMaps);
             scene.setClassHues([&](int32_t classId, tr::HueColour& hue1, tr::HueColour& hue2) { return data.classHue(classId, hue1, hue2); });
+            // RASA_ALLCAST=1: every body casts shadows (the editor's rule before the vizsetting flag).
+            if (!envValue("RASA_ALLCAST")) scene.setClassShadowCasting([&](int32_t classId) { return data.classCastsShadow(classId); });
             scene.setUsableStatePackages([&](int32_t classId, int32_t stateId) { return data.usableStatePackage(classId, stateId); });
             scene.setStringLookup([&](int32_t stringId) { return data.stringById(stringId); });
             scene.setUsableStateAnimations([&](int32_t classId, int32_t stateId) { return data.usableStateAnimation(classId, stateId); });
@@ -1750,6 +1752,29 @@ int main(int argc, char** argv) {
                             e.location.z);
             }
         }
+        // RASA_SHADOWFLAGS=<radius>: map entities within the radius of the eye (argv 7-9; 0 = all) by their class's vizsetting
+        // castsShadowFlag (GameData::classCastsShadow), with the meshes of each kind and how many entities use them.
+        if (const char* flags = envValue("RASA_SHADOWFLAGS")) {
+            const float radius = float(std::atof(flags));
+            const tr::Vec3 eye{float(std::atof(argv[7])), float(std::atof(argv[8])), float(std::atof(argv[9]))};
+            std::map<std::string, int> meshes[2];
+            std::map<std::string, tr::Vec3> where[2];
+            int counts[2] = {0, 0};
+            for (const tr::MapEntity& e : map.map.entities) {
+                if (radius > 0 && length(subtract(e.location, eye)) > radius) continue;
+                const int k = data.classCastsShadow(e.classId) ? 1 : 0;
+                ++counts[k];
+                ++meshes[k][data.classMeshName(e.classId)];
+                where[k].emplace(data.classMeshName(e.classId), e.location);
+            }
+            for (int k = 1; k >= 0; --k) {
+                std::printf("shadow flags: %s %d entities\n", k ? "casts" : "does not cast", counts[k]);
+                for (const auto& [mesh, n] : meshes[k]) {
+                    const tr::Vec3 at = where[k][mesh];
+                    std::printf("  %4d %s (e.g. %.1f %.1f %.1f)\n", n, mesh.c_str(), at.x, at.y, at.z);
+                }
+            }
+        }
         // RASA_FINDFEATURES=1: map entities whose models use material features worth checking in game - TR texture transforms
         // with an offset in the third row, TR environment reflection (MatSpecular.z > 0), modifier blending, decals on UV
         // set 2, TRHair, Pal*Dec* decal maps. One line per (feature, model) with the nearest-to-first entity position and the entity count.
@@ -2622,6 +2647,9 @@ int main(int argc, char** argv) {
             size_t layer6 = 0;
             for (size_t k = 0; k < map.map.entities.size(); ++k) layer6 += scene.entityCullingLayer(k) == 6 ? 1 : 0;
             std::printf("entities on culling layer 6 (never drawn): %zu\n", layer6);
+            size_t noCast = 0;
+            for (size_t k = 0; k < map.map.entities.size(); ++k) noCast += scene.entityCastsShadow(k) ? 0 : 1;
+            std::printf("entities whose class casts no shadow (vizsetting castsShadowFlag 0): %zu\n", noCast);
         }
         std::printf("models: %zu loaded, %zu failed, %zu total; textures %zu\n", scene.modelsLoaded(), scene.modelsFailed(), scene.modelsTotal(), scene.texturesLoaded());
         ViewCamera& cam = scene.camera();

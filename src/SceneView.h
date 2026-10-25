@@ -73,6 +73,7 @@ public:
     size_t terrainChunksAtFullDetail() const { return terrainFullDetail_; }
     // The culling layer an entity ends up on (see above).
     int32_t entityCullingLayer(size_t entityIndex) const { return entityIndex < placements_.size() ? placements_[entityIndex].cullingLayer : 0; }
+    bool entityCastsShadow(size_t entityIndex) const { return entityIndex < placements_.size() && placements_[entityIndex].castsShadow; }
     ~SceneView();
     SceneView(const SceneView&) = delete;
     SceneView& operator=(const SceneView&) = delete;
@@ -316,6 +317,12 @@ public:
     // it differs from (0, 0, 0, 255) (DAT_00d08b38), as SetHue (Hue and Hue2 of every piece, bytes / 255, FUN_00408ae0).
     // Otherwise each piece keeps its material's stored Hue. classHue gives the table row (false: none).
     void setClassHues(const std::function<bool(int32_t, tr::HueColour&, tr::HueColour&)>& classHue);
+    // Which classes' bodies cast shadows: physicalentity.py calls body.SetCastsShadow(vizsetting castsShadowFlag) on every body, map
+    // entities included (0x004FEC10: the SceneBody's render-data flag + 0x14 bit 0x20, set by its constructor FUN_00815e90), and the sun
+    // (FUN_008092a0), spot / plane (FUN_00809bf0) and point (FUN_00809690) shadow passes gather casters with DropNonShadowCasterObjs
+    // (FUN_007ff450: that bit) - so a body whose class says 0 casts no shadow (glowstick poles, tunnel supports, holo signs, vista
+    // trees, water, VFX sheets). Unset: every body casts. Call before setServerContent (server objects take it when placed).
+    void setClassShadowCasting(std::function<bool(int32_t)> castsShadow);
     // Special-FX packages of usable classes per use state (GameData::usableStatePackage); call before setServerContent.
     // Server teleporters show their USE_TS_STATE_1 (56) package - Rasa.NET puts world teleporters in that state
     // (DynamicObjectManager) - as accessory models (`ACCY` events, tr::readSfxPackage), e.g. the waypoint's beam.
@@ -717,6 +724,7 @@ private:
         bool hasBounds = false;
         int32_t cullingLayer = 3;   // map cullLayer, else the class's vizsetting layer
         bool neverDrawn = false;    // culling layer 6
+        bool castsShadow = true;    // the class's vizsetting castsShadowFlag (see setClassShadowCasting)
         Vec4f hue = Vec4f{0, 0, 0, 0};   // the entity's hue1 / 255 when it is set (w = 1), else the materials keep theirs
         // A usable the .map places, in the use state the server sends it (setMapUsableStates; -1 = none, as the client draws it
         // without one): the state's special-FX accessories, particle attaches and lights, as server objects carry theirs.
@@ -742,6 +750,7 @@ private:
     struct ServerPlacement {
         Selection selection;
         int32_t cullingLayer = 0;       // the class's vizsetting culling layer (creature / teleporter / object class; 0 = no limit)
+        bool castsShadow = true;        // the class's vizsetting castsShadowFlag (script bodies: their SetCastsShadow)
         tr::Vec3 position;
         Mat4 world;                     // position + yaw (unit scale)
         Model* model = nullptr;         // the base suit for avatars
@@ -822,6 +831,7 @@ private:
     std::function<bool(int32_t)> classKnown_;
     Placement makePlacement(const tr::MapEntity& e);
     std::function<bool(int32_t, tr::HueColour&, tr::HueColour&)> classHue_;
+    std::function<bool(int32_t)> castsShadowForClass_;
     Model* objectModelFor(const std::string& mesh, const std::string& packageAnimation = "");
     std::unordered_map<std::string, std::string> objectAnimations_;   // mesh -> its object animation ("" = none)
     // Creature idles: animations by name (null = failed to read), bone -> track per (model, animation), and the palettes of the

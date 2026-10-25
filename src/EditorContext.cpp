@@ -220,6 +220,9 @@ bool EditorContext::openMap(const std::string& name) {
                 scene->setClassHues([this](int32_t classId, tr::HueColour& hue1, tr::HueColour& hue2) {
                     try { return gameData->classHue(classId, hue1, hue2); } catch (const std::exception&) { return false; }
                 });
+                scene->setClassShadowCasting([this](int32_t classId) {
+                    try { return gameData->classCastsShadow(classId); } catch (const std::exception&) { return true; }
+                });
                 scene->setUsableStatePackages([this](int32_t classId, int32_t stateId) { return gameData->usableStatePackage(classId, stateId); });
                 scene->setStringLookup([this](int32_t stringId) { return gameData->stringById(stringId); });
                 scene->setUsableStateAnimations([this](int32_t classId, int32_t stateId) { return gameData->usableStateAnimation(classId, stateId); });

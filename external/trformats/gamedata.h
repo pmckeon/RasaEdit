@@ -241,6 +241,11 @@ public:
     // Layer 6 is never drawn: TRasa::World::AddToWorld (FUN_00543940) skips registering the body with the graphics
     // scene (PalantirApp + 0x240, FUN_007fd5e0) when the body's culling layer is 6.
     int32_t classCullingLayer(int32_t classId);
+    // generated.client.vizsetting [5] (castsShadowFlag; 0 when the class has no row, as client/classmanager.py). physicalentity.py
+    // passes it to body.SetCastsShadow (0x004FEC10: SceneBody render data + 0x14 bit 0x20, which the SceneBody constructor
+    // FUN_00815e90 sets); every shadow pass - sun (FUN_008092a0), spot / plane (FUN_00809bf0), point (FUN_00809690) - gathers its
+    // casters with DropNonShadowCasterObjs (FUN_007ff450: that bit), so only such bodies cast.
+    bool classCastsShadow(int32_t classId);
     // generated.client.physicalentityclasshue: (r, g, b, a, r2, g2, b2, a2) bytes; client/gamemap.py uses it in place of the
     // map entity's own hues when the class has a row. false when it has none.
     bool classHue(int32_t classId, HueColour& hue1, HueColour& hue2);

@@ -1495,6 +1495,11 @@ int32_t GameData::classCullingLayer(int32_t classId) {
     return py::isInt(layer) ? int32_t(py::asInt(layer)) : 3;
 }
 
+bool GameData::classCastsShadow(int32_t classId) {
+    const py::Object* flag = py::item(py::dictGet(global("generated.client.vizsetting", "lookup"), classId), 5);
+    return py::isInt(flag) && py::asInt(flag) != 0;
+}
+
 bool GameData::classHue(int32_t classId, HueColour& hue1, HueColour& hue2) {
     const py::Object* row = py::dictGet(global("generated.client.physicalentityclasshue", "lookup"), classId);
     if (py::length(row) < 8) return false;

@@ -402,6 +402,13 @@ SceneView::SceneView(Renderer& renderer, const tr::AssetLibrary& assets, const t
     timeOfDay = startTimeOfDay_;
 }
 
+void SceneView::setClassShadowCasting(std::function<bool(int32_t)> castsShadow) {
+    castsShadowForClass_ = std::move(castsShadow);
+    for (size_t k = 0; k < placements_.size() && k < map_.map.entities.size(); ++k)
+        placements_[k].castsShadow = !castsShadowForClass_ || castsShadowForClass_(map_.map.entities[k].classId);
+    invalidateShadowMaps();
+}
+
 void SceneView::setClassHues(const std::function<bool(int32_t, tr::HueColour&, tr::HueColour&)>& classHue) {
     classHue_ = classHue;
     for (size_t k = 0; k < placements_.size() && k < map_.map.entities.size(); ++k) {
@@ -3902,6 +3909,11 @@ void SceneView::queueDraws(const Selection& selection) {
             if (!visible(p.centre, p.radius)) continue;
             ++drawnEntities_;
             const bool selected = int(k) == selectedEntity;
+            renderer_->setShadowCasting(p.castsShadow);      // the sun's map takes only casting bodies (see setClassShadowCasting)
+            struct CastScope {
+                Renderer& renderer;
+                ~CastScope() { renderer.setShadowCasting(true); }
+            } castScope{*renderer_};
             // Its state package's opacity products (AOPC) multiply the distance fade, as the body's alpha does (FUN_00816590).
             const float opacity = bodyOpacity(p.player, lightTime);
             const float fade = (gameDistances ? entityDistanceAlpha(p) : 1.0f) * opacity;
@@ -3990,7 +4002,7 @@ void SceneView::queueDraws(const Selection& selection) {
         if (showEntities)
             for (size_t k = 0; k < placements_.size(); ++k) {
                 const Placement& p = placements_[k];
-                if (p.neverDrawn || !p.model || !p.model->loaded || !p.model->hasSolid) continue;
+                if (p.neverDrawn || !p.castsShadow || !p.model || !p.model->loaded || !p.model->hasSolid) continue;
                 const uint32_t mask = maskFor(p.centre, p.radius);
                 if (mask == 0) continue;
                 struct IdleScope {
@@ -4014,7 +4026,7 @@ void SceneView::queueDraws(const Selection& selection) {
         // as drawn; an avatar as assembled (base suit minus the swap sets its loaded parts replace, the parts, its body accessories).
         if (showServer)
             for (const ServerPlacement& s : serverPlacements_) {
-                if (s.area || !serverPlacementShown(s) || garrisonSuspended(s)) continue;
+                if (s.area || !s.castsShadow || !serverPlacementShown(s) || garrisonSuspended(s)) continue;
                 const bool actor = s.selection.kind == SelectionKind::SpawnPool || !s.avatarParts.empty() || s.skinHue.w > 0.5f;
                 if ((actor && actorLights == 0) || !s.model || !s.model->loaded || !s.model->hasSolid || serverModelCulled(s)) continue;
                 const tr::Vec3 centre = transformPoint(s.world, scaled(add(s.model->bounds.min, s.model->bounds.max), 0.5f));
@@ -4171,6 +4183,11 @@ void SceneView::queueDraws(const Selection& selection) {
         const SelectionKind kind = s.selection.kind;
         if (kind == SelectionKind::Region ? !showRegions : kind == SelectionKind::MissionArea ? !showMissionAreas : !showServer) continue;
         const bool selected = !s.scriptBody && sameSelection(s.selection, selection);
+        renderer_->setShadowCasting(s.castsShadow);          // the sun's map takes only casting bodies (see setClassShadowCasting)
+        struct CastScope {
+            Renderer& renderer;
+            ~CastScope() { renderer.setShadowCasting(true); }
+        } castScope{*renderer_};
         if (!selected && garrisonSuspended(s)) continue;     // the side not shown at its point: nothing drawn
         const Vec4f colour = selected ? highlight : s.colour;
         if (s.area) {
@@ -4888,6 +4905,7 @@ SceneView::Placement SceneView::makePlacement(const tr::MapEntity& e) {
     p.classKnown = classKnown_ ? classKnown_(e.classId) : true;
     p.cullingLayer = e.cullLayer != 0 ? e.cullLayer : cullingLayerForClass_ ? cullingLayerForClass_(e.classId) : 3;
     p.neverDrawn = p.cullingLayer == 6;
+    p.castsShadow = !castsShadowForClass_ || castsShadowForClass_(e.classId);
     const std::string mesh = p.neverDrawn || !meshForClass_ ? std::string() : meshForClass_(e.classId);
     // With the model's own animation, played on the light clock (without it the hologram's skinned pieces collapse into a column).
     p.model = objectModelFor(mesh);      // unordered_map nodes are stable
@@ -5781,8 +5799,10 @@ void SceneView::setServerContent(const WorldContent* content, const WorldDatabas
     };
     // A creature's figure: its class mesh, or the assembled avatar with its idles and accessories.
     auto layerOf = [&](int32_t classId) { return cullingLayerForClass_ ? cullingLayerForClass_(classId) : 3; };
+    auto castsOf = [&](int32_t classId) { return !castsShadowForClass_ || castsShadowForClass_(classId); };
     auto dressCreature = [&](ServerPlacement& s, const Creature* creature) {
         if (creature) s.cullingLayer = layerOf(creature->classId);
+        if (creature) s.castsShadow = castsOf(creature->classId);
         s.model = creature ? modelFor(meshForClass(creature->classId)) : nullptr;
         if (!creature || !avatarFor) return;
         const AvatarLook look = avatarFor(*creature);
@@ -5881,6 +5901,7 @@ void SceneView::setServerContent(const WorldContent* content, const WorldDatabas
         ServerPlacement s;
         s.selection = Selection{SelectionKind::Teleporter, k};
         s.cullingLayer = layerOf(t.classId);
+        s.castsShadow = castsOf(t.classId);
         s.position = t.position;
         s.world = yawPlacement(t.position, t.rotation);
         s.model = objectModelFor(meshForClass(t.classId));
@@ -5895,6 +5916,7 @@ void SceneView::setServerContent(const WorldContent* content, const WorldDatabas
         ServerPlacement s;
         s.selection = Selection{SelectionKind::Object, k};
         s.cullingLayer = layerOf(o.classId);
+        s.castsShadow = castsOf(o.classId);
         s.position = o.position;
         s.world = yawPlacement(o.position, o.rotation);
         s.model = objectModelFor(meshForClass(o.classId));
