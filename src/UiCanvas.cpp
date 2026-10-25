@@ -760,6 +760,12 @@ void widgetColour(const tr::XmlNode& w, float c[4]) {
 void UiCanvas::drawTexture(const tr::XmlNode& widget, const Rect& rect, const Rect& clip, Target& target) {
     const auto o = buttonOverrides_.find(&widget);
     const tr::UiTextureDef* def = ui_->texture(o != buttonOverrides_.end() && o->second.texture ? o->second.textureDef : widget.attribute("textureDef"));
+    // A texture file set by name (Bitmap.SetTexture, OpenRasa's "textureFile"): the whole texture, stretched.
+    tr::UiTextureDef fileDef;
+    if (const std::string file = widget.attribute("textureFile"); !file.empty()) {
+        fileDef.name = file;
+        def = &fileDef;
+    }
     if (!def) return;
     const std::string effect = lower(widget.attribute("effect"));
     Target::Blend blend = Target::Blend::Alpha;
@@ -780,9 +786,25 @@ void UiCanvas::drawTexture(const tr::XmlNode& widget, const Rect& rect, const Re
     const Image* img = image(def->name);
     if (!img || img->width <= 0 || img->height <= 0) return;
     const Image* mask = nullptr;
-    if (effect == "paluimultitex.fx" || effect == "paluimultitexadd.fx" || effect == "truiradarmask.fx") {
+    if (effect == "paluimultitex.fx" || effect == "paluimultitexadd.fx") {
         const std::string maskName = widget.attribute("maskTextureName");
         if (!maskName.empty()) mask = image(maskName);
+    }
+    // TRUIRadarMask (the radar's map tiles; TRUIRadarMaskSP_2.fxc UIRadarMaskDefault, disassembled 2026-10-25): rgba = texture x
+    // UIRadarMaskTexture x colour, SRCALPHA / INVSRCALPHA, alpha test > 0. The mask is the UI manager's (InitRadarMask, 0x00520740 ->
+    // FUN_0051fb30: the radar window loads ui_hud_radar_mask_01.dds, 256 x 256, white with a round alpha), set on each widget by
+    // SetupRadarMaskWidget(widget, (x, y)) (0x00520880 -> FUN_0051fcc0) with the transform Scaling(0.5, -0.5) Translation(0.5, 0.5)
+    // Translation(-x / root width, -y / root height) Scaling(root width / mask width, root height / mask height) Translation(0.5, 0.5):
+    // the mask spans its own size in UI logical units, centred on (x, y) - the map group's centre (radarwindow.py _SetupRadarMaskImages),
+    // so all nine tiles share one round window. Centre: OpenRasa's "radarMaskX" / "radarMaskY" (what the script passed), else the
+    // parent's centre (the map group, as the script computes it). Out of the mask: clamped (its border is alpha 0).
+    const Image* radarMask = nullptr;
+    float radarX = 0, radarY = 0;
+    if (effect == "truiradarmask.fx") {
+        const std::string maskName = widget.attribute("radarMask").empty() ? widget.attribute("maskTextureName") : widget.attribute("radarMask");
+        if (!maskName.empty()) radarMask = image(maskName);
+        radarX = widget.hasAttribute("radarMaskX") ? float(intAttribute(widget, "radarMaskX")) : float(parentRect_.x0 + parentRect_.x1) / 2.0f;
+        radarY = widget.hasAttribute("radarMaskY") ? float(intAttribute(widget, "radarMaskY")) : float(parentRect_.y0 + parentRect_.y1) / 2.0f;
     }
     float colour[4];
     colourOf(widget, colour);
@@ -845,6 +867,14 @@ void UiCanvas::drawTexture(const tr::XmlNode& widget, const Rect& rect, const Re
             if (mask) {
                 float m[4];
                 sample(mask->rgba, mask->width, mask->height, dx / w * float(mask->width), dy / h * float(mask->height), m);
+                for (int c = 0; c < 4; ++c) t[c] *= m[c];
+            }
+            if (radarMask) {
+                const float mu = ((float(x) + 0.5f) / target.sx - radarX) / float(radarMask->width) + 0.5f;
+                const float mv = ((float(y) + 0.5f) / target.sy - radarY) / float(radarMask->height) + 0.5f;
+                float m[4];
+                sample(radarMask->rgba, radarMask->width, radarMask->height, std::clamp(mu, 0.0f, 1.0f) * float(radarMask->width),
+                       std::clamp(mv, 0.0f, 1.0f) * float(radarMask->height), m);
                 for (int c = 0; c < 4; ++c) t[c] *= m[c];
             }
             if (mouseMask) {
@@ -1237,8 +1267,9 @@ void UiCanvas::drawWidget(const tr::XmlNode& widget, std::vector<int32_t>& path,
     const Placed placed = place(widget, parent);
     const Rect rect = placed.rect;
     std::copy(parent.colour, parent.colour + 4, context_);
+    parentRect_ = parent.rect;
     bool visual = false;
-    if (widget.hasAttribute("textureDef")) {
+    if (widget.hasAttribute("textureDef") || !widget.attribute("textureFile").empty()) {
         drawTexture(widget, rect, clip, target);
         visual = true;
     } else if (widget.tag == "ColoredRect") {

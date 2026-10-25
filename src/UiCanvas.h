@@ -202,6 +202,7 @@ private:
     // Edit boxes (drawEditText): drawText measures without drawing (measureOnly_), keeps the end of a text too long for the box
     // (scrollTail_, instead of "..."), and reports the width / em of the line it laid out (pixels).
     bool measureOnly_ = false, scrollTail_ = false;
+    Rect parentRect_;                       // drawWidget: the drawn widget's parent (logical), for the radar mask's default centre
     int32_t measuredWidth_ = 0, measuredEm_ = 0;
     std::map<const tr::XmlNode*, std::string> textOverrides_;
     bool editText(const tr::XmlNode& box, std::string& text) const;
