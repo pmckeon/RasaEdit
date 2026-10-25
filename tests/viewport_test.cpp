@@ -490,12 +490,13 @@ int main(int argc, char** argv) {
                     opacities += p.opacities.size();
                     transporters += p.transporters.size();
                     sounds += p.sounds.size();
-                    // RASA_PKGSCAN=transporters: packages with a TRN2 overlay or an AOPC opacity event.
+                    // RASA_PKGSCAN=transporters: packages with a TRN2 / TRNS overlay or an AOPC opacity event.
                     if (std::string(envValue("RASA_PKGSCAN")) == "transporters" && (!p.transporters.empty() || !p.opacities.empty())) {
                         std::printf("overlay package %s:", name.c_str());
                         for (const tr::SfxTransporter& t : p.transporters)
-                            std::printf(" [TRN2 marker %u %u ms %s / %s proj %u / %u cp %u]", t.marker, t.durationMs, t.diffuse.texture.c_str(),
-                                        t.detail.texture.c_str(), t.diffuse.projection, t.detail.projection, t.connectionPoint);
+                            std::printf(" [%s v%u marker %u %u ms %s / %s / %s proj %u / %u / %u cp %u]", t.two ? "TRN2" : "TRNS", t.version, t.marker,
+                                        t.durationMs, t.diffuse.texture.c_str(), t.detail.texture.c_str(), t.decal.texture.c_str(),
+                                        t.diffuse.projection, t.detail.projection, t.decal.projection, t.connectionPoint);
                         for (const tr::SfxOpacity& o : p.opacities) std::printf(" [AOPC marker %u target %u %u ms]", o.marker, o.target, o.durationMs);
                         std::printf("\n");
                     }

@@ -384,8 +384,19 @@ struct SfxTimer {
 // (FUN_00776ea0; for projection <= 2 the scale is max(scale, 1e-4) / the body's bounds extent along the projection's axes: 0 x, y,
 // 1 z, y, 2 x, z), TransporterColor = the colour curves, Anchor = the body's position. Each curve runs on its own clock (ms of frame
 // time x 0.001), wrapped at its last key whatever its loop byte; the colour curves share one. All 172 shipped events are v1 and
-// parse exactly (viewport_test RASA_PKGSCAN; =transporters lists them). The older TRNS (SfxTransporterVFXEvent, TRTransporter.fx, three
-// layers, 146 events) is not read.
+// parse exactly (viewport_test RASA_PKGSCAN; =transporters lists them).
+// `TRNS` transporter overlay v1-4 (TRasa::SfxTransporterVFXEvent, unserializer FUN_0075dde0 -> v1 FUN_0075dec0, v2 FUN_0075e560, v3
+// FUN_0075eb40, v4 FUN_0075ebb0; product SfxTransporterVFXProduct: constructor FUN_007737e0, update FUN_00773e40, apply FUN_007741a0;
+// read 2026-10-25): u8 marker, u8 location, u32 durationMs, then three layers - diffuse (+ 0x18), detail (+ 0x24), decal (+ 0x30) - each
+// v4: asset texture, u32 projection, f32 rotation, f32 x2 scale, curves u / v scroll; v2 / v3: asset texture, u32 projection, f32 u
+// offset, f32 v offset, f32 rotation, f32 x2 scale, two curves that are read and dropped (the scroll curves become the constant offsets:
+// FUN_00848dd0 clears, FUN_00848b90 adds the key (0, offset)); v3 / v4 then u8 connection point (+ 0x10). No blend mode, no colour.
+// TRTransporter.fx (its Phase parameter "Additive": SRCALPHA / ONE): rgb = lerp(diffuse + detail - 0.5, decal.rgb, decal.a), alpha 1;
+// ProjectionType = diffuse x 9 + detail x 3 + decal (each projection mod 3; the vertex shader table's elements, disassembled). Shipped:
+// 145 v4 and 1 v2 (creature_pet_shell_bot_resolve.pkg), all parse exactly. v1 (three layers of scale / offset pairs and one projection
+// type for all) is not read - none ships.
+// Both effects' vertex shader tables (TRTransporterSP_2.fxc / TRTransporter2SP_2.fxc vsTableSimple / vsTableSkinned, disassembled
+// 2026-10-25) project layer n from the world position minus Anchor: projection 0 (x, y), 1 (z, y), 2 (x, z).
 struct SfxTransporterLayer {
     std::string texture;
     uint32_t projection = 0;
@@ -394,10 +405,11 @@ struct SfxTransporterLayer {
     SfxCurve scrollU, scrollV;
 };
 struct SfxTransporter {
+    bool two = true;                             // TRN2 (TRTransporter2.fx); false: TRNS (TRTransporter.fx, with the decal layer)
     uint32_t version = 0;
     uint32_t marker = 0, location = 0;
     uint32_t durationMs = 0, blendMode = 0;
-    SfxTransporterLayer diffuse, detail;
+    SfxTransporterLayer diffuse, detail, decal;
     SfxCurve colourR, colourG, colourB, colourA;
     uint32_t connectionPoint = 0;
 };

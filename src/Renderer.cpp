@@ -169,7 +169,7 @@ Renderer::Renderer(SDL_GPUDevice* device) : device_(device) {
     refractFragment_ = createShader(refractFragmentDxil, sizeof refractFragmentDxil, refractFragmentSpirv, sizeof refractFragmentSpirv, "psRefract",
                                     SDL_GPU_SHADERSTAGE_FRAGMENT, 5);
     transporterFragment_ = createShader(transporterFragmentDxil, sizeof transporterFragmentDxil, transporterFragmentSpirv,
-                                        sizeof transporterFragmentSpirv, "psMain", SDL_GPU_SHADERSTAGE_FRAGMENT, 2);
+                                        sizeof transporterFragmentSpirv, "psMain", SDL_GPU_SHADERSTAGE_FRAGMENT, 3);
     if (!SDL_GPUTextureSupportsFormat(device_, depthFormat_, SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET))
         depthFormat_ = SDL_GPU_TEXTUREFORMAT_D24_UNORM;
     trianglePipeline_ = createPipeline(sceneVertex_, sceneFragment_, SDL_GPU_PRIMITIVETYPE_TRIANGLELIST);
@@ -333,6 +333,8 @@ Renderer::Renderer(SDL_GPUDevice* device) : device_(device) {
     black_ = uploadRgbaTexture(device_, &black, 1, 1);
     const uint32_t grey = 0xFF808080;
     grey_ = uploadRgbaTexture(device_, &grey, 1, 1);
+    const uint32_t clear = 0x00000000;
+    clear_ = uploadRgbaTexture(device_, &clear, 1, 1);
     {
         SDL_GPUTextureCreateInfo t = {};
         t.type = SDL_GPU_TEXTURETYPE_3D;
@@ -372,6 +374,7 @@ Renderer::~Renderer() {
     if (white_) SDL_ReleaseGPUTexture(device_, white_);
     if (black_) SDL_ReleaseGPUTexture(device_, black_);
     if (grey_) SDL_ReleaseGPUTexture(device_, grey_);
+    if (clear_) SDL_ReleaseGPUTexture(device_, clear_);
     if (blackCube_) SDL_ReleaseGPUTexture(device_, blackCube_);
     if (whiteVolume_) SDL_ReleaseGPUTexture(device_, whiteVolume_);
     if (linearSampler_) SDL_ReleaseGPUSampler(device_, linearSampler_);
@@ -1158,7 +1161,7 @@ void Renderer::record(SDL_GPUCommandBuffer* /*caller's command buffer: the scene
     }
     for (const DrawItem& item : translucentDraws_) recordItem(commands, pass, item, bound);     // after all opaque geometry
     for (const TransporterItem& item : transporterDraws_) {                                     // TRN2 overlays over their bodies
-        if (reserveDescriptors(commands, pass, 2, 2)) bound = nullptr;
+        if (reserveDescriptors(commands, pass, 3, 2)) bound = nullptr;
         SDL_GPUGraphicsPipeline* pipeline = cullBackFaces && item.cullBack ? culledTransporterPipeline_ : transporterPipeline_;
         if (pipeline != bound) {
             SDL_BindGPUGraphicsPipeline(pass, pipeline);
@@ -1171,11 +1174,13 @@ void Renderer::record(SDL_GPUCommandBuffer* /*caller's command buffer: the scene
         VertexUniforms vertexUniforms{viewProjection_, item.model, item.skinVertices ? 1u : 0u, item.boneBase, item.skinNormals ? 1u : 0u, 0};
         SDL_PushGPUVertexUniformData(commands, 0, &vertexUniforms, sizeof vertexUniforms);
         bindSkin(pass, item.skinVertices);
-        const SDL_GPUTextureSamplerBinding samplers[2] = {{item.overlay.diffuse ? item.overlay.diffuse : black_, linearSampler_},
-                                                          {item.overlay.detail ? item.overlay.detail : grey_, linearSampler_}};
-        SDL_BindGPUFragmentSamplers(pass, 0, samplers, 2);
+        // A missing decal is transparent (black_ has alpha 1, so the TRNS lerp would take it): the grey 0.5 detail is neutral.
+        const SDL_GPUTextureSamplerBinding samplers[3] = {{item.overlay.diffuse ? item.overlay.diffuse : black_, linearSampler_},
+                                                          {item.overlay.detail ? item.overlay.detail : grey_, linearSampler_},
+                                                          {item.overlay.decal ? item.overlay.decal : clear_, linearSampler_}};
+        SDL_BindGPUFragmentSamplers(pass, 0, samplers, 3);
         const TransporterOverlay& o = item.overlay;
-        const Vec4f u[7] = {o.diffuseU, o.diffuseV, o.detailU, o.detailV, o.anchor, o.projection, o.colour};
+        const Vec4f u[9] = {o.diffuseU, o.diffuseV, o.detailU, o.detailV, o.decalU, o.decalV, o.anchor, o.projection, o.colour};
         SDL_PushGPUFragmentUniformData(commands, 0, u, sizeof u);
         SDL_DrawGPUIndexedPrimitives(pass, item.mesh->indexCount, 1, 0, 0, 0);
     }

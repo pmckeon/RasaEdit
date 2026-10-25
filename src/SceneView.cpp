@@ -5079,9 +5079,10 @@ float SceneView::bodyOpacity(const PackagePlayer& player, float time) {
     return opacity;
 }
 
-// SfxTransporter2VFXProduct (see tr::SfxTransporter): while elapsed < durationMs (or for ever when 0), each layer's texture matrix
-// M = Scaling(s) x translation(u, v curve values) x RotationZ(rotation) (FUN_00776ea0, D3DX row vectors), passed as its first two
-// columns; TransporterColor = the colour curves; Anchor = the body's position. Every curve's clock wraps at its last key.
+// SfxTransporter2VFXProduct / SfxTransporterVFXProduct (see tr::SfxTransporter; update FUN_00777090 / FUN_00773e40, apply FUN_00777380 /
+// FUN_007741a0): while elapsed < durationMs (or for ever when 0), each layer's texture matrix M = Scaling(s) x translation(u, v curve values)
+// x RotationZ(rotation) (FUN_00776ea0 / FUN_00773c50, D3DX row vectors), passed as its first two columns; TRN2's TransporterColor = the
+// colour curves (TRNS has none); Anchor = the body's position. Every curve's clock wraps at its last key.
 std::vector<Renderer::TransporterOverlay> SceneView::transporterOverlays(const PackagePlayer& player, float time, uint32_t connectionPoint,
                                                                          const tr::Vec3& anchor, const tr::Bounds& bounds) {
     std::vector<Renderer::TransporterOverlay> out;
@@ -5111,10 +5112,12 @@ std::vector<Renderer::TransporterOverlay> SceneView::transporterOverlays(const P
         };
         columns(e.diffuse, o.diffuseU, o.diffuseV);
         columns(e.detail, o.detailU, o.detailV);
+        if (!e.two) columns(e.decal, o.decalU, o.decalV);
         o.diffuse = e.diffuse.texture.empty() ? nullptr : texture(e.diffuse.texture);
         o.detail = e.detail.texture.empty() ? nullptr : texture(e.detail.texture);
+        o.decal = e.two || e.decal.texture.empty() ? nullptr : texture(e.decal.texture);
         o.anchor = Vec4f{anchor.x, anchor.y, anchor.z, 0};
-        o.projection = Vec4f{float(e.diffuse.projection % 3), float(e.detail.projection % 3), 0, 0};
+        o.projection = Vec4f{float(e.diffuse.projection % 3), float(e.detail.projection % 3), float(e.decal.projection % 3), e.two ? 0.0f : 1.0f};
         o.colour = Vec4f{value(e.colourR, t), value(e.colourG, t), value(e.colourB, t), value(e.colourA, t)};
         out.push_back(o);
     }

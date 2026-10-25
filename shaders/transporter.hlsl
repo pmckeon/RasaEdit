@@ -1,11 +1,12 @@
-// transporter.hlsl - the game's TRTransporter2.fx overlay (SfxTransporter2VFXEvent, TRN2), drawn over a body's pieces with the scene
-// vertex shader (scene.hlsl vsMain; VertexOutput below must stay identical to its output).
-//
-// Verified 2026-10-25 against the effect bound in tabula_rasa.10.trace (character select, call 16741913): vs_2_x - the skinned WORLD
-// position, p = (x - Anchor.x, y - Anchor.y, 1, 1), oT0 = (p . DiffMapUVTransform column 0, column 1), oT1 the same with
-// DetMapUVTransform; ps_2_x - rgb = (diffuse(t0) + detail(t1) - 0.5) x TransporterColor.rgb, alpha = TransporterColor.a; blended
-// SRCALPHA / ONE without depth writes or fog. That variant is ProjectionType 0 (x and y for both layers); the other projection types
-// (1: z, y; 2: x, z - from the scale the product divides by the body's extent along those axes, FUN_00776ea0) are UNVERIFIED here.
+// transporter.hlsl - the game's transporter overlays, drawn over a body's pieces with the scene vertex shader (scene.hlsl vsMain;
+// VertexOutput below must stay identical to its output). Two effects, by projection.w:
+//   0 TRTransporter2.fx (SfxTransporter2VFXEvent, TRN2) - verified 2026-10-25 against the effect bound in OpenRasa's tabula_rasa.10.trace
+//     (character select, call 16741913): rgb = (diffuse(t0) + detail(t1) - 0.5) x TransporterColor.rgb, alpha = TransporterColor.a;
+//   1 TRTransporter.fx (SfxTransporterVFXEvent, TRNS) - its PerVertexTransporter pixel shader (TRTransporterSP_2.fxc, disassembled
+//     2026-10-25): rgb = lerp(diffuse + detail - 0.5, decal.rgb, decal.a), alpha 1.
+// Both: texture coordinates from the skinned WORLD position minus Anchor, (x, y), (z, y) or (x, z) by the layer's projection (0, 1, 2;
+// the effects' vertex shader tables vsTableSimple / vsTableSkinned), times the layer's UV transform's first two columns; the material's
+// Phase is "Additive" (SRCALPHA / ONE), no depth writes, no fog.
 struct VertexOutput
 {
     float4 position : SV_Position;
@@ -26,15 +27,19 @@ cbuffer TransporterUniforms : register(b0, space3)
     float4 diffuseV;
     float4 detailU;
     float4 detailV;
+    float4 decalU;
+    float4 decalV;
     float4 anchor;          // xyz: the body's position
-    float4 projection;      // x: diffuse layer's projection (0 xy, 1 zy, 2 xz), y: detail layer's
-    float4 colour;          // TransporterColor
+    float4 projection;      // x / y / z: the diffuse / detail / decal layer's projection (0 xy, 1 zy, 2 xz); w: 0 TRN2, 1 TRNS
+    float4 colour;          // TransporterColor (TRN2)
 };
 
 [[vk::combinedImageSampler]] Texture2D diffuseTexture : register(t0, space2);
 [[vk::combinedImageSampler]] SamplerState diffuseSampler : register(s0, space2);
 [[vk::combinedImageSampler]] Texture2D detailTexture : register(t1, space2);
 [[vk::combinedImageSampler]] SamplerState detailSampler : register(s1, space2);
+[[vk::combinedImageSampler]] Texture2D decalTexture : register(t2, space2);
+[[vk::combinedImageSampler]] SamplerState decalSampler : register(s2, space2);
 
 float4 projected(float3 d, float type)
 {
@@ -47,7 +52,21 @@ float4 psMain(VertexOutput input) : SV_Target
     const float4 p0 = projected(d, projection.x), p1 = projected(d, projection.y);
     const float2 t0 = float2(dot(p0, diffuseU), dot(p0, diffuseV));
     const float2 t1 = float2(dot(p1, detailU), dot(p1, detailV));
-    const float3 rgb = saturate((diffuseTexture.Sample(diffuseSampler, t0).rgb + detailTexture.Sample(detailSampler, t1).rgb - 0.5) * colour.rgb);
-    // SRCALPHA / ONE as ONE / ONE with the colour premultiplied; alpha 0 leaves the target's alpha as it is.
-    return float4(rgb * saturate(colour.a), 0);
+    float3 rgb = diffuseTexture.Sample(diffuseSampler, t0).rgb + detailTexture.Sample(detailSampler, t1).rgb - 0.5;
+    float alpha;
+    if (projection.w > 0.5)
+    {
+        const float4 p2 = projected(d, projection.z);
+        const float4 decal = decalTexture.Sample(decalSampler, float2(dot(p2, decalU), dot(p2, decalV)));
+        rgb = lerp(rgb, decal.rgb, decal.a);
+        alpha = 1;
+    }
+    else
+    {
+        rgb *= colour.rgb;
+        alpha = colour.a;
+    }
+    // SRCALPHA / ONE as ONE / ONE with the colour premultiplied (the 8-bit target clamps the shader's output); alpha 0 leaves the
+    // target's alpha as it is.
+    return float4(saturate(rgb) * saturate(alpha), 0);
 }

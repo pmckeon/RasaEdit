@@ -592,7 +592,8 @@ SfxPackage readSfxPackage(const Bytes& data) {
             if (event.version >= 3) o.unknown10 = r.u8();
             finish(r, event);
             package.opacities.push_back(o);
-        } else if (event.tag == fourcc("TRN2") && event.version == 1) {
+        } else if ((event.tag == fourcc("TRN2") && event.version == 1) || (event.tag == fourcc("TRNS") && event.version >= 2 && event.version <= 4)) {
+            const bool two = event.tag == fourcc("TRN2");
             auto curve = [&r]() {
                 SfxCurve c;
                 c.loop = r.u8() != 0;
@@ -605,30 +606,48 @@ SfxPackage readSfxPackage(const Bytes& data) {
                 }
                 return c;
             };
+            const bool offsets = !two && event.version < 4;      // TRNS v2 / v3: constant offsets in place of the scroll curves
             auto layer = [&]() {
                 SfxTransporterLayer l;
                 l.texture = readAsset(r);
                 l.projection = r.u32();
-                l.rotation = r.f32();
-                l.scaleU = r.f32();
-                l.scaleV = r.f32();
-                l.scrollU = curve();
-                l.scrollV = curve();
+                if (offsets) {
+                    const float u = r.f32(), v = r.f32();
+                    l.rotation = r.f32();
+                    l.scaleU = r.f32();
+                    l.scaleV = r.f32();
+                    curve();
+                    curve();
+                    l.scrollU.keys.emplace_back(0.0f, u);
+                    l.scrollV.keys.emplace_back(0.0f, v);
+                } else {
+                    l.rotation = r.f32();
+                    l.scaleU = r.f32();
+                    l.scaleV = r.f32();
+                    l.scrollU = curve();
+                    l.scrollV = curve();
+                }
                 return l;
             };
             SfxTransporter t;
+            t.two = two;
             t.version = event.version;
             t.marker = r.u8();
             t.location = r.u8();
             t.durationMs = r.u32();
-            t.blendMode = r.u32();
+            if (two) t.blendMode = r.u32();
             t.diffuse = layer();
             t.detail = layer();
-            t.colourR = curve();
-            t.colourG = curve();
-            t.colourB = curve();
-            t.colourA = curve();
-            t.connectionPoint = r.u8();
+            if (two) {
+                t.colourR = curve();
+                t.colourG = curve();
+                t.colourB = curve();
+                t.colourA = curve();
+            } else {
+                t.decal = layer();
+                for (SfxCurve* c : {&t.colourR, &t.colourG, &t.colourB, &t.colourA}) c->keys.emplace_back(0.0f, 1.0f);
+            }
+            if (two || event.version >= 3) t.connectionPoint = r.u8();
             finish(r, event);
             package.transporters.push_back(t);
         } else if (event.tag == fourcc("SND ")) {
