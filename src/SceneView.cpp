@@ -2338,8 +2338,9 @@ std::vector<std::string> SceneView::liveParticleList() const {
     for (const LiveParticles& l : liveParticles_) {
         const tr::Vec3 at = l.server ? serverPlacements_[l.placement].position : placements_[l.placement].centre;
         char line[256];
-        std::snprintf(line, sizeof line, "%s %zu at %.1f %.1f %.1f: %zu particles", l.server ? "server" : "entity", l.placement, at.x, at.y,
-                      at.z, l.instance->particleCount());
+        const Mat4& w = l.instance->world();
+        std::snprintf(line, sizeof line, "%s %zu at %.1f %.1f %.1f mount %zu, system at %.2f %.2f %.2f: %zu particles", l.server ? "server" : "entity",
+                      l.placement, at.x, at.y, at.z, l.mount, w.row0.w, w.row1.w, w.row2.w, l.instance->particleCount());
         out.push_back(line);
     }
     return out;
@@ -2579,16 +2580,35 @@ void SceneView::advanceParticles(float dt) {
         if (!l.server && !l.mapState) live[l.placement] = 1;
     for (size_t k = 0; k < placements_.size(); ++k) {
         const Placement& p = placements_[k];
-        if (live[k] || !p.model || !p.model->loaded || p.model->particles.empty()) continue;
+        if (live[k] || !p.model || !p.model->loaded) continue;
+        const size_t own = p.model->particles.size();
+        if (own + p.mapParticles.size() == 0) continue;
         const tr::Vec3 d = subtract(p.centre, camera_.position);
         if (dot(d, d) > particleDistance * particleDistance) continue;
-        for (size_t m = 0; m < p.model->particles.size(); ++m) {
-            const tr::ParticleSystem* system = particleSystem(p.model->particles[m].file);
+        for (size_t m = 0; m < own + p.mapParticles.size(); ++m) {
+            // The model's own psys mounts, then the map's attaches (Placement::mapParticles): cpID -1 = the body, else the contact point
+            // with that id (FUN_00625300 compares contact point + 8).
+            std::string file;
+            Mat4 local = identityMatrix();
+            if (m < own) {
+                file = p.model->particles[m].file;
+                local = p.model->particles[m].local;
+            } else {
+                const Placement::MapParticleMount& mp = p.mapParticles[m - own];
+                file = mp.file;
+                if (mp.contactPoint != -1) {
+                    const auto cp = std::find_if(p.model->contactFrames.begin(), p.model->contactFrames.end(),
+                                                 [&](const Model::ContactFrame& c) { return int64_t(c.id) == int64_t(mp.contactPoint); });
+                    if (cp == p.model->contactFrames.end()) continue;
+                    local = cp->frame;
+                }
+            }
+            const tr::ParticleSystem* system = particleSystem(file);
             if (!system) continue;
             LiveParticles l;
             l.placement = k;
             l.mount = m;
-            l.instance = std::make_unique<ParticleInstance>(*system, multiply(p.world, p.model->particles[m].local), uint32_t(k * 7919u + m * 104729u + 1u));
+            l.instance = std::make_unique<ParticleInstance>(*system, multiply(p.world, local), uint32_t(k * 7919u + m * 104729u + 1u));
             l.instance->setGeoPoints(geoPointSource());
             // Warm-up: 3 s at 30 steps per second, so looping effects are already running (the files' own warm-up
             // fields are not understood).
@@ -4893,6 +4913,24 @@ std::vector<std::pair<std::string, Mat4>> SceneView::debugWorldSkinMatrices(size
     return out;
 }
 
+// The .map's particle attaches (asset = a string table id; gamemap.py skips one the table lacks: KeyError -> "Failed to attach particle
+// (invalid asset ...)". All 27 in the shipped maps name id 0, which stringtable lacks - none is attached in the game).
+std::vector<SceneView::Placement::MapParticleMount> SceneView::mapParticlesFor(const tr::MapEntity& e) const {
+    std::vector<Placement::MapParticleMount> out;
+    if (!stringFor_) return out;
+    for (const tr::MapParticle& mp : e.particles) {
+        std::string file;
+        try { file = stringFor_(mp.assetId); } catch (const std::exception&) {}
+        if (!file.empty()) out.push_back(Placement::MapParticleMount{file, mp.connectionPoint});
+    }
+    return out;
+}
+
+void SceneView::setStringLookup(std::function<std::string(int32_t stringId)> lookup) {
+    stringFor_ = std::move(lookup);
+    for (size_t k = 0; k < placements_.size() && k < map_.map.entities.size(); ++k) placements_[k].mapParticles = mapParticlesFor(map_.map.entities[k]);
+}
+
 SceneView::Placement SceneView::makePlacement(const tr::MapEntity& e) {
     Placement p;
     p.world = placementMatrix(e.location, e.orientation, e.scale);
@@ -4909,6 +4947,7 @@ SceneView::Placement SceneView::makePlacement(const tr::MapEntity& e) {
     const std::string mesh = p.neverDrawn || !meshForClass_ ? std::string() : meshForClass_(e.classId);
     // With the model's own animation, played on the light clock (without it the hologram's skinned pieces collapse into a column).
     p.model = objectModelFor(mesh);      // unordered_map nodes are stable
+    p.mapParticles = mapParticlesFor(e);
     // A usable the map places, in the state the server sends it (Rasa.NET MapUsables; usable.py UsableState.__call__: the state's
     // special-FX package and animation). Without one the client draws it with neither.
     const auto useState = mapUsableStates_.find(e.entityId);

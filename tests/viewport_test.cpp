@@ -280,7 +280,7 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
-        const tr::MapBundle map = tr::loadMap(assets, argv[3]);
+        tr::MapBundle map = tr::loadMap(assets, argv[3]);
         // RASA_GLTFIMPORT with RASA_GLTFPREVIEW=1: the import's files override the archives' before the scene is built (the scene
         // reads each entity's model properties - its animation - when it is created); the comparison below is then skipped.
         if (envValue("RASA_GLTFIMPORT") && envValue("RASA_GLTFPREVIEW")) {
@@ -296,6 +296,25 @@ int main(int argc, char** argv) {
                             result.files.empty() ? "" : result.files[0].name.c_str());
             } catch (const std::exception& e) {
                 std::printf("gltf import FAILED: %s\n", e.what());
+            }
+        }
+        // RASA_MAPPFXADD=<entity index>,<file.pfx>,<cpID>: a .map particle attach added to that entity (no shipped map has a working one -
+        // see SceneView::mapParticlesFor), to see Placement::mapParticles drawn.
+        if (const char* add = envValue("RASA_MAPPFXADD")) {
+            const std::string spec = add;
+            const size_t a = spec.find(','), b = spec.rfind(',');
+            const size_t index = size_t(std::strtoul(spec.substr(0, a).c_str(), nullptr, 10));
+            const std::string file = spec.substr(a + 1, b - a - 1);
+            tr::MapParticle particle;
+            particle.connectionPoint = int32_t(std::strtol(spec.substr(b + 1).c_str(), nullptr, 10));
+            for (const auto& [id, name] : data.stringsWithExtension(".pfx"))
+                if (tr::toLowerAscii(name) == tr::toLowerAscii(file)) particle.assetId = id;
+            if (index < map.map.entities.size() && particle.assetId != 0) {
+                map.map.entities[index].particles.push_back(particle);
+                std::printf("map particle added: entity %zu (%s) %s string %d cp %d\n", index, data.classMeshName(map.map.entities[index].classId).c_str(),
+                            file.c_str(), particle.assetId, particle.connectionPoint);
+            } else {
+                std::printf("map particle NOT added (entity %zu, %s not in the string table?)\n", index, file.c_str());
             }
         }
         SceneView scene(renderer, assets, map, [&](int32_t id) { return data.classMeshName(id); },
@@ -3638,6 +3657,66 @@ int main(int argc, char** argv) {
                 }
             }
             std::printf("map round trip: %zu of %zu maps byte-identical\n", identical, maps);
+        }
+        // RASA_MAPPFXSCAN=1: the .map's particle attaches (gamemap.py StaticBodyAttachParticle) over every map - how many, how their cpID
+        // resolves on the entity's model: as a contact point's own id (what FUN_00625300 compares), as a connection point id, or -1.
+        if (envValue("RASA_MAPPFXSCAN")) {
+            size_t entities = 0, attaches = 0, rootAttaches = 0, byId = 0, byConnection = 0, missing = 0, noModel = 0, badAsset = 0;
+            std::map<std::string, size_t> files;
+            std::map<std::string, tr::GeoModel> geos;
+            std::error_code ec;
+            for (const auto& dir : std::filesystem::directory_iterator(std::filesystem::path(argv[1]) / "data" / "maps", ec)) {
+                for (const auto& file : std::filesystem::directory_iterator(dir.path(), ec)) {
+                    if (tr::toLowerAscii(file.path().extension().string()) != ".map") continue;
+                    tr::MapFile mapFile;
+                    try { mapFile = tr::readMap(tr::readFile(file.path().string())); } catch (const std::exception&) { continue; }
+                    size_t mapAttaches = 0;
+                    for (const tr::MapEntity& e : mapFile.entities) {
+                        if (e.particles.empty()) continue;
+                        ++entities;
+                        std::string mesh;
+                        try { mesh = data.classMeshName(e.classId); } catch (const std::exception&) {}
+                        const tr::GeoModel* geo = nullptr;
+                        if (!mesh.empty()) {
+                            auto it = geos.find(mesh);
+                            if (it == geos.end()) {
+                                tr::GeoModel g;
+                                try { g = tr::readGeo(assets.read(mesh)); } catch (const std::exception&) {}
+                                it = geos.emplace(mesh, std::move(g)).first;
+                            }
+                            geo = &it->second;
+                        }
+                        for (const tr::MapParticle& p : e.particles) {
+                            ++attaches;
+                            ++mapAttaches;
+                            std::string name;
+                            try { name = data.stringById(p.assetId); } catch (const std::exception&) { ++badAsset; continue; }
+                            ++files["'" + name + "' (string " + std::to_string(p.assetId) + ", cp " + std::to_string(p.connectionPoint) + ", type " +
+                                    std::to_string(p.type) + ")"];
+                            if (p.connectionPoint == -1) { ++rootAttaches; continue; }
+                            if (!geo || geo->contactPoints.empty()) { ++noModel; continue; }
+                            bool id = false, connection = false;
+                            for (const tr::GeoContactPoint& cp : geo->contactPoints) {
+                                if (int64_t(cp.id) == int64_t(p.connectionPoint)) id = true;
+                                const tr::ConnectionPointName c = tr::parseConnectionPointName(cp);
+                                if (c.valid && c.usage == 1 && int64_t(c.id) == int64_t(p.connectionPoint)) connection = true;
+                            }
+                            if (id) ++byId;
+                            if (connection) ++byConnection;
+                            if (!id) {
+                                ++missing;
+                                std::printf("map particle cp %d not an id on %s (%s, entity %llu, %s)\n", p.connectionPoint, mesh.c_str(), name.c_str(),
+                                            (unsigned long long)e.entityId, file.path().filename().string().c_str());
+                            }
+                        }
+                    }
+                    if (mapAttaches) std::printf("map particles: %s %zu\n", file.path().filename().string().c_str(), mapAttaches);
+                }
+            }
+            std::printf("map particles: %zu attaches on %zu entities; cpID -1 %zu, a contact point id %zu, a usage-1 connection point %zu, "
+                        "no id match %zu, no model / points %zu, unknown asset %zu; %zu files\n", attaches, entities, rootAttaches, byId, byConnection,
+                        missing, noModel, badAsset, files.size());
+            for (const auto& [name, count] : files) std::printf("  %s %zu\n", name.c_str(), count);
         }
         // RASA_LIGHTSEDITTEST=1: for every map's lights.xml - tr::LightsDocument finds as many lights as readLights; moving light 0,
         // duplicating it (with its modifiers) and removing the copy read back as expected; an untouched document is byte-identical.

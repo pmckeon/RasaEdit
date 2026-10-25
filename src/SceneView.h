@@ -338,7 +338,8 @@ public:
     size_t navMeshTilesDrawn() const { return navTilesDrawn_; }
     int32_t entityUseState(size_t entityIndex) const { return entityIndex < placements_.size() ? placements_[entityIndex].useState : -1; }
     // The client's string table (an FX emitter names its package by string id); call before setServerContent.
-    void setStringLookup(std::function<std::string(int32_t stringId)> lookup) { stringFor_ = std::move(lookup); }
+    // Also resolves the map entities' particle attaches (Placement::mapParticles), which name string table ids.
+    void setStringLookup(std::function<std::string(int32_t stringId)> lookup);
     // A usable class's animation in a state (GameData::usableStateAnimation); ambient figures play theirs (state 44).
     void setUsableStateAnimations(std::function<tr::GameData::UsableAnimation(int32_t classId, int32_t stateId)> animationFor) {
         usableAnimationFor_ = std::move(animationFor);
@@ -725,6 +726,16 @@ private:
         int32_t cullingLayer = 3;   // map cullLayer, else the class's vizsetting layer
         bool neverDrawn = false;    // culling layer 6
         bool castsShadow = true;    // the class's vizsetting castsShadowFlag (see setClassShadowCasting)
+        // Particle systems the .map attaches (gamemap.py StaticBodyAttachParticle(entityId, stringtable[asset], cpID); the static post-load
+        // FUN_00511370 -> AttachParticleByID FUN_004fe7e0 -> FUN_007d8ea0 -> FUN_00867180 / FUN_00625300): the contact point whose own id
+        // (the CPDF id, contact point + 8) is cpID, or the body itself for -1; the system takes the body's scale. A missing point attaches
+        // nothing ("Body missing CPID"). FUN_007d8ea0's gate (SceneBody + 0xe4 > 4.0 or the system's flag 0x40000) always passes: + 0xe4 is
+        // written only by the SceneBody constructor (100.0).
+        struct MapParticleMount {
+            std::string file;
+            int32_t contactPoint = -1;
+        };
+        std::vector<MapParticleMount> mapParticles;
         Vec4f hue = Vec4f{0, 0, 0, 0};   // the entity's hue1 / 255 when it is set (w = 1), else the materials keep theirs
         // A usable the .map places, in the use state the server sends it (setMapUsableStates; -1 = none, as the client draws it
         // without one): the state's special-FX accessories, particle attaches and lights, as server objects carry theirs.
@@ -830,6 +841,7 @@ private:
     std::function<std::string(int32_t)> meshForClass_;
     std::function<bool(int32_t)> classKnown_;
     Placement makePlacement(const tr::MapEntity& e);
+    std::vector<Placement::MapParticleMount> mapParticlesFor(const tr::MapEntity& e) const;
     std::function<bool(int32_t, tr::HueColour&, tr::HueColour&)> classHue_;
     std::function<bool(int32_t)> castsShadowForClass_;
     Model* objectModelFor(const std::string& mesh, const std::string& packageAnimation = "");
