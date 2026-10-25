@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <mutex>
 #include <tuple>
 
 // FreeType (vcpkg "freetype"): hinted glyphs like the game's GDI ones, on every platform.
@@ -233,6 +235,50 @@ std::vector<std::filesystem::path> systemFontDirectories() {
     return dirs;
 }
 
+// The system's fonts by family: every regular (not bold, not italic) face of every .ttf / .ttc / .otf in the system font folders, the
+// first in folder order for each family - the face the old file-by-file search found. Built once per process on its own thread and
+// FreeType library (opening each face from its file reads only its tables), started by the first UiCanvas that needs fonts; reading
+// whole files one after another until one matched took ~0.9 s to reach msgothic.ttc ("MS UI Gothic", the FontRange face of the
+// ranges 592+) - measured on OpenRasa's loading screen, whose hint text uses it.
+struct SystemFontEntry {
+    std::string path;
+    FT_Long index = 0;
+};
+std::shared_future<std::map<std::string, SystemFontEntry>>& systemFontIndexFuture() {
+    static std::shared_future<std::map<std::string, SystemFontEntry>> future;
+    return future;
+}
+void startSystemFontIndex() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        systemFontIndexFuture() = std::async(std::launch::async, [] {
+            std::map<std::string, SystemFontEntry> index;
+            FT_Library library = nullptr;
+            if (FT_Init_FreeType(&library) != 0) return index;
+            for (const auto& dir : systemFontDirectories()) {
+                std::error_code ec;
+                for (auto entry = std::filesystem::recursive_directory_iterator(dir, ec);
+                     !ec && entry != std::filesystem::recursive_directory_iterator(); entry.increment(ec)) {
+                    const std::string ext = lowerAscii(entry->path().extension().string());
+                    if (ext != ".ttf" && ext != ".ttc" && ext != ".otf") continue;
+                    const std::string path = entry->path().string();
+                    FT_Long faces = 1;
+                    for (FT_Long k = 0; k < faces; ++k) {
+                        FT_Face face = nullptr;
+                        if (FT_New_Face(library, path.c_str(), k, &face) != 0) break;
+                        faces = face->num_faces;
+                        if (face->family_name && (face->style_flags & (FT_STYLE_FLAG_BOLD | FT_STYLE_FLAG_ITALIC)) == 0)
+                            index.emplace(lowerAscii(face->family_name), SystemFontEntry{path, k});
+                        FT_Done_Face(face);
+                    }
+                }
+            }
+            FT_Done_FreeType(library);
+            return index;
+        }).share();
+    });
+}
+
 }  // namespace
 
 UiCanvas::Face* UiCanvas::face(const std::string& family) {
@@ -242,7 +288,7 @@ UiCanvas::Face* UiCanvas::face(const std::string& family) {
     if (!fontLibrary_->library) return (faces_[family] = nullptr).get();
     if (!fontFilesListed_) {
         fontFilesListed_ = true;
-        // The game's own fonts first (Definitions/Fonts LoadedFontFile: TrueType files in data\misc), then the system's (read on demand).
+        // The game's own fonts first (Definitions/Fonts LoadedFontFile: TrueType files in data\misc); the system's come from systemFontIndex below.
         if (ui_)
             for (const std::string& file : ui_->loadedFontFiles) {
                 tr::Bytes bytes;
@@ -254,14 +300,6 @@ UiCanvas::Face* UiCanvas::face(const std::string& family) {
                 }
                 if (!data->empty()) fontFiles_.emplace_back(file, data);
             }
-        for (const auto& dir : systemFontDirectories()) {
-            std::error_code ec;
-            for (auto entry = std::filesystem::recursive_directory_iterator(dir, ec); !ec && entry != std::filesystem::recursive_directory_iterator();
-                 entry.increment(ec)) {
-                const std::string ext = lowerAscii(entry->path().extension().string());
-                if (ext == ".ttf" || ext == ".ttc" || ext == ".otf") fontFiles_.emplace_back(entry->path().string(), nullptr);
-            }
-        }
     }
     const std::string wanted = lowerAscii(family);
     std::unique_ptr<Face> found;
@@ -297,6 +335,26 @@ UiCanvas::Face* UiCanvas::face(const std::string& family) {
             break;
         }
     }
+    // Else the system's face of that family (the index above).
+    if (!found) {
+        startSystemFontIndex();
+        const auto& index = systemFontIndexFuture().get();
+        const auto it = index.find(wanted);
+        if (it != index.end()) {
+            auto data = std::make_shared<std::vector<uint8_t>>();
+            std::ifstream in(std::filesystem::u8path(it->second.path), std::ios::binary);
+            if (in) data->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            FT_Face ftFace = nullptr;
+            if (!data->empty() && FT_New_Memory_Face(fontLibrary_->library, data->data(), FT_Long(data->size()), it->second.index, &ftFace) == 0) {
+                found = std::make_unique<Face>();
+                found->face = ftFace;
+                found->data = data;
+                const TT_OS2* os2 = static_cast<const TT_OS2*>(FT_Get_Sfnt_Table(ftFace, FT_SFNT_OS2));
+                found->winAscent = os2 ? float(os2->usWinAscent) : float(ftFace->ascender);
+                found->winDescent = os2 ? float(os2->usWinDescent) : float(-ftFace->descender);
+            }
+        }
+    }
     if (!found) missingFonts_.insert(family);
     return (faces_[family] = std::move(found)).get();
 }
@@ -313,6 +371,7 @@ void UiCanvas::setSources(const tr::UiExport* ui, const tr::AssetLibrary* assets
     assets_ = assets;
     game_ = game;
     gameRoot_ = gameRoot;
+    startSystemFontIndex();
     images_.clear();
     faces_.clear();
     fontFiles_.clear();
