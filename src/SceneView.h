@@ -406,6 +406,7 @@ public:
     // ".vis") and GameClient::LoadVisFile (FUN_004d1c30) opens it with plain fopen (SerializerInFile, FUN_00954080) - a path with "|",
     // which Windows refuses, so "Failed to load BSP" and the BSP is built afresh (FUN_007d15b0, DefaultSplitter) with an empty PVS, whose
     // rows LoadPVS (FUN_00855260) fills with 0xFF: every leaf sees every leaf. The shipped .vis files are never read.
+    // A bug in the original client: a fix (loading the shipped .vis) may come later as an optional extra feature, never the default.
     float viewDistanceOption = 1.0f;
     float rqsViewDistanceScalar = 1.0f;
     float gameFarPlane(bool fog, float fogStart, float fogEnd, float* fogStartOut) const;
