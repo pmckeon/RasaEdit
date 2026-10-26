@@ -150,7 +150,9 @@ std::string toLowerAscii(std::string text);
 //   Sample: u16 word, 4 x { u8 layerIndex, u8 weight }, u8[2] unused.
 //   word: bits 0-8 integer height, bits 9-11 surface category, bits 12-15 fractional height. (The game reads the
 //       word big-endian: 12-bit height + three flags; see terrainFlag. Bit 8 here is flag 0, not height.)
-//   World height: h13 = (integer << 4) | fraction;  y = h13 * 2 * boundsMax.y / 8192 - boundsMax.y
+//   World height: h13 = (integer << 4) | fraction;  y = (h13 & 0xFFF) * (boundsMax.y - boundsMin.y) / 4095 + boundsMin.y, and
+//       boundsMax.y lower when h13's bit 12 (flag 0) is clear (worldHeight; was h13 * 2 * boundsMax.y / 8192 - boundsMax.y until
+//       2026-10-26, up to boundsMax.y / 4096 low)
 //   World position of grid sample (row, column): x = boundsMin.x + column * spacing,
 //                                                z = boundsMin.z + row * spacing
 //   Surface category (meaning inferred from slope statistics over all maps, not from code):

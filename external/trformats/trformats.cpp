@@ -301,8 +301,12 @@ static const GlmEntry* findSuffix(const GlmArchive& glm, const std::string& suff
 // Terrain
 // ------------------------------------------------------------------------------------------
 float worldHeight(const TerrainHeader& header, uint16_t word) {
-    const float half = header.bounds.max.y;
-    return float(heightFixed13(word)) * (2.0f * half) / 8192.0f - half;
+    // The game's: (h & 0xFFF) x (maxY - minY) / 4095 + minY (the scale FUN_0090d0b0, the double 4095 at 0x00c2be38; the cell record
+    // FUN_00565170). A sample without flag 0 (h13's bit 12) is put boundsMax.y lower - the editor's "sunk" convention (callers that
+    // draw holes add it back).
+    const uint32_t h13 = heightFixed13(word);
+    const float y = float(h13 & 0xFFF) * ((header.bounds.max.y - header.bounds.min.y) / 4095.0f) + header.bounds.min.y;
+    return (h13 & 0x1000) ? y : y - header.bounds.max.y;
 }
 
 const LayerBlend& sampleLayer(const TerrainSample& sample, int index) {
