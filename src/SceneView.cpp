@@ -2615,13 +2615,14 @@ void SceneView::advanceParticles(float dt) {
             liveParticles_.push_back(std::move(l));
         }
     }
-    // The ParticleSystemManager's frame (FUN_007d8d90 -> FUN_00867700 per system): a budget of 100 steps a frame (50 for systems with flag
-    // 0x40000 - which systems carry it is not traced; all count against the 100 here). A system whose body was drawn (SceneBody + 0x5c =
+    // The ParticleSystemManager's frame (FUN_007d8d90 -> FUN_00867700 per system): budgets of 100 steps a frame for systems with a finite
+    // duration and 50 for endless ones (flag 0x40000, set by SceneParticle::Load FUN_00866fc0 when the system's duration + 0x1a8 is
+    // 100000; counters DAT_00d44ad8 / DAT_00d44adc). A system whose body was drawn (SceneBody + 0x5c =
     // the frame) and that is within the budget steps once its unstepped time reaches 1/30 s (SceneBody + 0xf0, set by the constructor);
     // any other steps only when 5 s have gathered (0x00bc5998) - so systems off screen, and every system during a loading screen, advance
     // in 5 s steps. A step passes the gathered time to the system update (FUN_00583f50) and costs one from the budget; a system no longer
     // alive is deleted. Other systems (server objects', state packages') keep the editor's per-frame update.
-    int budget = 100;
+    int budgetFinite = 100, budgetEndless = 50;
     for (size_t i = 0; i < liveParticles_.size();) {
         LiveParticles& l = liveParticles_[i];
         if (l.server || l.mapState) {
@@ -2630,6 +2631,7 @@ void SceneView::advanceParticles(float dt) {
             continue;
         }
         const bool drawn = drawFrame_ != 0 && l.placement < drawnFrame_.size() && drawnFrame_[l.placement] == drawFrame_;
+        int& budget = l.instance->duration() == 100000.0f ? budgetEndless : budgetFinite;
         const bool onScreen = drawn && budget > 0;
         l.accumulated += engineDt;
         bool keep = true;
