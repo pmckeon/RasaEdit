@@ -3942,8 +3942,24 @@ void SceneView::queueDraws(const Selection& selection) {
     endSection(0);
     drawnEntities_ = 0;
     fadingForwardPieces_ = 0;
+    // The frame stamp of the bodies whose particle systems run (traced 2026-10-26): the scene render (FUN_007fd9e0) adds 1 to the scene's
+    // frame count (+ 0x48) and walks the main view (FUN_007d0190 -> FUN_007d0390) - nodes the PVS keeps (DropPVSCulledNodes), objects
+    // passing OnlySceneBodyObjs / FrustumCullObjs - calling Compose2Func(CumputeRelevanceFunc, SetNotCulledFunc) on each: SetNotCulledFunc
+    // (FUN_007ff4d0) sets SceneBody + 0x5c to the count. The distance cull (DistanceCullObjs) comes after, so a body hidden by distance still
+    // counts. The particle step (PreRender, before the next render) compares the stamp with the count: passed by the latest render.
+    // Here: the body's bounding sphere in the view frustum (FrustumCullObjs' own test NOT traced) and its box (centre +- radius) seen by the
+    // PVS (tr::pvsBoxVisible = FUN_007cfc10, the body test; the walk's node test DropPVSCulledNodes NOT compared) - only for bodies
+    // with running systems.
     ++drawFrame_;
     if (drawnFrame_.size() != placements_.size()) drawnFrame_.assign(placements_.size(), 0);
+    for (const LiveParticles& l : liveParticles_) {
+        if (l.server || l.mapState || l.placement >= placements_.size() || drawnFrame_[l.placement] == drawFrame_) continue;
+        const Placement& p = placements_[l.placement];
+        if (!visible(p.centre, p.radius)) continue;
+        const tr::Vec3 e{p.radius, p.radius, p.radius};
+        if (!map_.vis.nodes.empty() && !tr::pvsBoxVisible(map_.vis, camera_.position, tr::Bounds{subtract(p.centre, e), add(p.centre, e)})) continue;
+        drawnFrame_[l.placement] = drawFrame_;
+    }
     if (showEntities) {
         const float maxDistance2 = drawDistance * drawDistance;
         for (size_t k = 0; k < placements_.size(); ++k) {
@@ -3955,7 +3971,6 @@ void SceneView::queueDraws(const Selection& selection) {
             if (dot(d, d) > maxDistance2 + p.radius * p.radius * 4 && int(k) != selectedEntity) continue;
             if (!visible(p.centre, p.radius)) continue;
             ++drawnEntities_;
-            drawnFrame_[k] = drawFrame_;
             const bool selected = int(k) == selectedEntity;
             renderer_->setShadowCasting(p.castsShadow);      // the sun's map takes only casting bodies (see setClassShadowCasting)
             struct CastScope {

@@ -1086,8 +1086,8 @@ private:
     size_t modelsLoaded_ = 0;
     size_t modelsFailed_ = 0;
     size_t drawnEntities_ = 0;
-    // The last queueDraws' number and, per map entity, the number of the last one that drew it (the engine's SceneBody + 0x5c frame
-    // stamp, which decides whether its particle systems count as on screen).
+    // The last queueDraws' number and, per map entity, the number of the last one whose view passed it (the engine's SceneBody + 0x5c frame
+    // stamp, which decides whether its particle systems count as on screen; see queueDraws).
     uint32_t drawFrame_ = 0;
     std::vector<uint32_t> drawnFrame_;
     size_t fadingForwardPieces_ = 0;
