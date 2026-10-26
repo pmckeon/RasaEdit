@@ -1057,6 +1057,10 @@ private:
         int body = -1;                          // server: index in serverBodies (its model's mount), -1 = a state particle
         std::unique_ptr<ParticleInstance> instance;
         float accumulated = 0;                  // map entities' systems: time not yet stepped (SceneParticle + 0x28)
+        // The SceneParticle's frozen flag (+ 0xc bit 0x2): set for the model's own psys mounts (SceneBody::AddEmbeddedParticlesFromKVPVec
+        // FUN_00817150 passes 1 to FUN_007d8ea0), not for the .map's attaches (FUN_004fe7e0 passes 0). Off screen such a system is not
+        // stepped and its gathered time is dropped (FUN_00867700), so it carries on from where it was when looked at again.
+        bool frozen = false;
     };
     std::vector<LiveParticles> liveParticles_;
     // Persistent accessory beams (durationMs 0, both targets 0) of server objects' and map usables' use states, made when they come

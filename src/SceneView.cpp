@@ -2667,6 +2667,7 @@ void SceneView::advanceParticles(float dt) {
             l.placement = k;
             l.mount = m;
             l.instance = std::make_unique<ParticleInstance>(*system, multiply(p.world, local), uint32_t(k * 7919u + m * 104729u + 1u));
+            l.frozen = m < own;
             l.instance->setGeoPoints(geoPointSource());
             liveParticles_.push_back(std::move(l));
         }
@@ -2676,7 +2677,8 @@ void SceneView::advanceParticles(float dt) {
     // 100000; counters DAT_00d44ad8 / DAT_00d44adc). A system whose body was drawn (SceneBody + 0x5c =
     // the frame) and that is within the budget steps once its unstepped time reaches 1/30 s (SceneBody + 0xf0, set by the constructor);
     // any other steps only when 5 s have gathered (0x00bc5998) - so systems off screen, and every system during a loading screen, advance
-    // in 5 s steps. A step passes the gathered time to the system update (FUN_00583f50) and costs one from the budget; a system no longer
+    // in 5 s steps - except frozen ones (the model's own mounts), which off screen (or past the budget) drop their gathered time and wait.
+    // A step passes the gathered time to the system update (FUN_00583f50) and costs one from the budget; a system no longer
     // alive is deleted. Other systems (server objects', state packages') keep the editor's per-frame update.
     int budgetFinite = 100, budgetEndless = 50;
     for (size_t i = 0; i < liveParticles_.size();) {
@@ -2689,6 +2691,11 @@ void SceneView::advanceParticles(float dt) {
         const bool drawn = drawFrame_ != 0 && l.placement < drawnFrame_.size() && drawnFrame_[l.placement] == drawFrame_;
         int& budget = l.instance->duration() == 100000.0f ? budgetEndless : budgetFinite;
         const bool onScreen = drawn && budget > 0;
+        if (!onScreen && l.frozen) {
+            l.accumulated = 0;
+            ++i;
+            continue;
+        }
         l.accumulated += engineDt;
         bool keep = true;
         if ((onScreen && l.accumulated >= 1.0f / 30.0f) || l.accumulated >= 5.0f) {
