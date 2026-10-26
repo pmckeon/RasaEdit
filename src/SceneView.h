@@ -571,6 +571,14 @@ private:
         std::vector<uint32_t> triangles;
         std::vector<uint8_t> triangleTwoSided;  // per triangle: hit from either side (two-sided effect)
         tr::Bounds bounds{tr::Vec3{-0.5f, 0, -0.5f}, tr::Vec3{0.5f, 2, 0.5f}};   // from the geometry once loaded
+        // The body's bounding volume as the game builds it (gfxBody slot 21, FUN_005dd5b0 / FUN_005ed4d0, traced 2026-10-26): the
+        // axis-aligned box of every piece's BBOX chunk, its 8 corners placed like the piece (a static piece by its bone's world, a skinned
+        // one as stored), in the body's space; the sphere = its middle and half its diagonal (FUN_005ed560). Billboards and helper
+        // shapes count too (they are gfx pieces); the low-detail pieces the editor leaves out do not (the game's LOD branch - the lowest
+        // detail level's pieces when the body has a LOD object - is NOT traced further). Skinned pieces' boxes are updated by their pose
+        // in the game (slot 0x58, not decoded); the stored box here.
+        tr::Bounds pieceBounds;
+        bool hasPieceBounds = false;
         bool loaded = false;
         bool failed = false;
         bool effectOnly = false;               // every piece is additive (glows, light cones, particle placeholders)

@@ -1695,6 +1695,34 @@ void SceneView::loadModel(const std::string& name, Model& model) {
         const bool skipLowDetail = std::any_of(geo.pieces.begin(), geo.pieces.end(), [&](const tr::GeoPiece& piece) { return !lowDetail(piece); });
         for (const tr::GeoPiece& piece : geo.pieces) {
             if (skipLowDetail && lowDetail(piece)) continue;
+            {
+                Mat4 place = identityMatrix();
+                if (!piece.skinned && !piece.boneName.empty())
+                    for (size_t b = 0; b < geo.bones.size(); ++b) {
+                        if (geo.bones[b].name != piece.boneName) continue;
+                        if (b < staticBoneWorld.size()) {
+                            place = staticBoneWorld[b];
+                        } else {
+                            const tr::GeoBone& gb = geo.bones[b];
+                            place = rotationMatrix(gb.rotation);
+                            place.row0 = {place.row0.x * gb.scale.x, place.row0.y * gb.scale.y, place.row0.z * gb.scale.z, gb.translation.x};
+                            place.row1 = {place.row1.x * gb.scale.x, place.row1.y * gb.scale.y, place.row1.z * gb.scale.z, gb.translation.y};
+                            place.row2 = {place.row2.x * gb.scale.x, place.row2.y * gb.scale.y, place.row2.z * gb.scale.z, gb.translation.z};
+                        }
+                        break;
+                    }
+                for (int corner = 0; corner < 8; ++corner) {
+                    const tr::Vec3 c = transformPoint(place, tr::Vec3{(corner & 1) ? piece.bounds.max.x : piece.bounds.min.x,
+                                                                     (corner & 2) ? piece.bounds.max.y : piece.bounds.min.y,
+                                                                     (corner & 4) ? piece.bounds.max.z : piece.bounds.min.z});
+                    if (!model.hasPieceBounds) {
+                        model.pieceBounds = tr::Bounds{c, c};
+                        model.hasPieceBounds = true;
+                    }
+                    model.pieceBounds.min = tr::Vec3{std::min(model.pieceBounds.min.x, c.x), std::min(model.pieceBounds.min.y, c.y), std::min(model.pieceBounds.min.z, c.z)};
+                    model.pieceBounds.max = tr::Vec3{std::max(model.pieceBounds.max.x, c.x), std::max(model.pieceBounds.max.y, c.y), std::max(model.pieceBounds.max.z, c.z)};
+                }
+            }
             // Additive pieces (TRAdditive* effects: glows, holograms, light cones, mist planes) are drawn additively when
             // Effects are shown; they are not pickable and do not count towards the bounds. A model made only of them is
             // an effect (also shown as a cyan box with Placeholders on).
@@ -3981,7 +4009,7 @@ void SceneView::queueDraws(const Selection& selection) {
     // slot 14 FUN_00624f10) = the volume's centre through the body's world matrix, the radius x the node's largest |scale|
     // (FUN_005ec740), against the view's six planes (FUN_005e6960: outside when a plane's distance is below -radius). The volume (gfxBody
     // slot 21 FUN_005dd5b0) = the axis-aligned box of the pieces' boxes in the body's space, centre its middle, radius half its diagonal
-    // (FUN_005ed560) - here the loaded model's vertex bounds. Planes: the four sides and near 0.2 / far = gameFarPlane. No PVS: the game
+    // (FUN_005ed560) - here Model::pieceBounds. Planes: the four sides and near 0.2 / far = gameFarPlane. No PVS: the game
     // never loads a .vis (LoadVisFile fails, see SceneView.h), so DropPVSCulledNodes keeps every node. Only for bodies with running systems.
     ++drawFrame_;
     if (drawnFrame_.size() != placements_.size()) drawnFrame_.assign(placements_.size(), 0);
@@ -3992,7 +4020,7 @@ void SceneView::queueDraws(const Selection& selection) {
         tr::Vec3 centre = p.centre;
         float radius = p.radius;
         if (p.model && p.model->loaded) {
-            const tr::Bounds& b = p.model->bounds;
+            const tr::Bounds& b = p.model->hasPieceBounds ? p.model->pieceBounds : p.model->bounds;
             const float scale = l.placement < map_.map.entities.size() ? std::fabs(map_.map.entities[l.placement].scale) : 1.0f;
             centre = transformPoint(p.world, scaled(add(b.min, b.max), 0.5f));
             radius = length(subtract(b.max, b.min)) * 0.5f * scale;
