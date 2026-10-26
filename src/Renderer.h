@@ -140,6 +140,7 @@ struct SceneLighting {
     Vec4f fogColour{0.55f, 0.66f, 0.78f, 1};
     float fogStart = 0;
     float fogDensity = 0;                        // exp-squared fog, see shaders/lighting.hlsli
+    float viewFar = 500.0f;                      // the game's main view far plane (SceneView::gameFarPlane)
     bool showLight = false;                      // debug view like the game's /dl_showlight: 0.2 x light, no albedo
     int debugView = 0;                           // 2: G-buffer normals (N x 0.5 + 0.5, /dl_shownormals), 3: specular intensity
                                                  // (/dl_showspecintensity), 4: albedo (/dl_showdiffuse)

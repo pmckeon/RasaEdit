@@ -399,6 +399,16 @@ public:
     bool spotCookies = true;                // spot lights' 2D globe maps (diagnostic switch)
     // The game's limits on placed-light shadows (client.cfg, each / 100 clamped to 0..1, tabula_rasa.exe FUN_007bfcb0 / FUN_007bfc50):
     // Client.Graphics.ShadowMaxSimultaneous (render settings + 0x34) and Client.Graphics.ShadowDistance (+ 0x30).
+    // The main view's far plane and the fog's limits (tabula_rasa.exe, the scene render FUN_007fd9e0, traced 2026-10-26): see
+    // gameFarPlane. viewDistanceOption = Client.Graphics.ViewDistance / 100 (render settings + 0x24); rqsViewDistanceScalar = the
+    // real-time quality scaling item "View Distance Scalar" (TRRQS + 0x58 = render settings + 0x138; normal 1, degraded 0).
+    // No PVS in the game (traced 2026-10-26): gamemap.py builds the .vis name from [Paths] Maps ("data/maps/|.map" + map + "/" + map +
+    // ".vis") and GameClient::LoadVisFile (FUN_004d1c30) opens it with plain fopen (SerializerInFile, FUN_00954080) - a path with "|",
+    // which Windows refuses, so "Failed to load BSP" and the BSP is built afresh (FUN_007d15b0, DefaultSplitter) with an empty PVS, whose
+    // rows LoadPVS (FUN_00855260) fills with 0xFF: every leaf sees every leaf. The shipped .vis files are never read.
+    float viewDistanceOption = 1.0f;
+    float rqsViewDistanceScalar = 1.0f;
+    float gameFarPlane(bool fog, float fogStart, float fogEnd, float* fogStartOut) const;
     float shadowMaxSimultaneous = 1.0f;
     float shadowDistance = 1.0f;
     // The real-time quality scaling option "Shadow Distance" (TRRQS + 0x84, on at full quality; tabula_rasa.exe FUN_00846c..: the RQS

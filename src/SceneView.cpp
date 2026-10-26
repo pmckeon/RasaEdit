@@ -751,13 +751,12 @@ SceneLighting SceneView::lighting() const {
             else centre = add(light.position, scaled(normalized(light.direction()), reach));
         }
         const bool visible = infinite || inView(centre, reach);
-        // Shadow candidates (see the selection below): in view by that sphere and shown by the PVS (FUN_007cfc10).
+        // Shadow candidates (see the selection below): in view by that sphere. The PVS test (FUN_007cfc10) passes every light in the game:
+        // no .vis is ever loaded (see SceneView.h, LoadVisFile).
         const bool spotShadow = light.kind == tr::PlacedLight::Kind::Spot && light.penumbraAngle > 0.5f && light.penumbraAngle < 179.0f;
         if (light.castsShadows && light.range > 0.6f && (spotShadow || light.kind != tr::PlacedLight::Kind::Spot) && visible &&
             (light.isStatic ? staticLightShadows : dynamicLightShadows)) {
-            const tr::Vec3 e{reach, reach, reach};
-            if (infinite || map_.vis.nodes.empty() || tr::pvsBoxVisible(map_.vis, camera_.position, tr::Bounds{subtract(centre, e), add(centre, e)}))
-                shadowPool.push_back(ShadowCandidate{infinite ? 0.0f : std::max(0.0f, length(subtract(light.position, camera_.position)) - reach),
+            shadowPool.push_back(ShadowCandidate{infinite ? 0.0f : std::max(0.0f, length(subtract(light.position, camera_.position)) - reach),
                                                      light.position, light.range});
         }
         if (!visible) return;
@@ -1147,8 +1146,35 @@ tr::PlacedLight SceneView::modifiedLight(const tr::PlacedLight& light) const {
     return out;
 }
 
+// The main view's far plane, as the scene render sets it each frame (tabula_rasa.exe FUN_007fd9e0, traced 2026-10-26): the scene's
+// distance (+ 0x40: the attached view's far when it was attached, FUN_007fd4a0 - 10000, the gfxView constructor's default 0x00c2b530),
+// lowered to the terrain visualizer's distance (scene + 0x1c = TRasa::TerrainVisualizerClient + 8, set by gamemap.py
+// SetTerrainVisSettings(detail, algorithm, maxDist, fadeDist) from the .map - FUN_00546530: 350 / 300 (0x00c2b560 / 0x00c2b598) when
+// either is negative, else maxDist - FUN_00739810), clamped to 100 .. 500 (0x00c2b528 / 0x00c2bf00; the scene's + 0x44, set by its
+// constructor FUN_007fd0e0 - the UI's SceneView widgets, FUN_0055fcb0, clear it), then 100 + (far - 100) x s when s = the RQS View
+// Distance Scalar x ViewDistance / 100 is below 1, then with fog on (a sky fog whose end is beyond its start) limited to the fog end;
+// the fog start is then at most far - 50 (0x00c2b6d0) and the density 2.354074 / (far - start) (FUN_00803780). The view's near plane is
+// 0.2 (0x00bc5438), also set there; the frustum's six planes are built from both (gfxView FUN_005e7360, FUN_005e7a00).
+float SceneView::gameFarPlane(bool fog, float fogStart, float fogEnd, float* fogStartOut) const {
+    float far = 10000.0f;
+    const tr::MapTerrainVisSettings& vis = map_.map.terrainVis;
+    const float terrain = vis.maxDistance < 0.0f || vis.fadeDistance < 0.0f ? 350.0f : vis.maxDistance;
+    if (terrain < far) far = terrain;
+    far = std::min(std::max(far, 100.0f), 500.0f);
+    const float s = rqsViewDistanceScalar * viewDistanceOption;
+    if (s < 1.0f) far = (far - 100.0f) * s + 100.0f;
+    float start = fogStart;
+    if (fog && fogEnd > fogStart) {
+        if (fogEnd < far) far = fogEnd;
+        if (far - 50.0f < start) start = far - 50.0f;
+    }
+    if (fogStartOut) *fogStartOut = start;
+    return far;
+}
+
 SceneLighting SceneView::skyLightingAt() const {
     SceneLighting l;                                   // plain editor lighting
+    l.viewFar = gameFarPlane(false, 0.0f, 0.0f, nullptr);
     const std::vector<SkyWeight> weights = skyWeights();
     if (!skyLighting || weights.empty()) return l;
     const tr::Sky& sky = skies_[weights.back().index].sky;   // fog and colours: the sky being shown (fog switches at once)
@@ -1251,12 +1277,14 @@ SceneLighting SceneView::skyLightingAt() const {
         l.clearColour = SDL_FColor{fog.colour.x, fog.colour.y, fog.colour.z, 1.0f};
         l.fogColour = vec4(fog.colour);
         l.fog = showFog && fog.endDistance > fog.startDistance;
-        l.fogStart = fog.startDistance;
         // The game's composite pass fogs with density: visibility = exp(-(density * max(d - start, 0))^2)
         // (trhdrcomposite). tabula_rasa.exe FUN_00803780: density = 2.354074 / (end - start), i.e. exp(-2.354^2) =
-        // 1/256 at the end distance (else 0.0023541). Not reproduced: the engine also clamps the fog end by the view
-        // distance option (100..500 m) and keeps start <= end - 50 (FUN_007fd9e0; read from decompiled code).
-        l.fogDensity = fog.endDistance > fog.startDistance ? 2.354074f / (fog.endDistance - fog.startDistance) : 0.0023541f;
+        // 1/256 at the end distance (else 0.0023541) - with the end limited to the view's far plane and the start to 50 m before it
+        // (gameFarPlane).
+        float start = fog.startDistance;
+        l.viewFar = gameFarPlane(true, fog.startDistance, fog.endDistance, &start);
+        l.fogStart = start;
+        l.fogDensity = fog.endDistance > fog.startDistance ? 2.354074f / (l.viewFar - start) : 0.0023541f;
     }
     return l;
 }
@@ -3949,17 +3977,29 @@ void SceneView::queueDraws(const Selection& selection) {
     // passing OnlySceneBodyObjs / FrustumCullObjs - calling Compose2Func(CumputeRelevanceFunc, SetNotCulledFunc) on each: SetNotCulledFunc
     // (FUN_007ff4d0) sets SceneBody + 0x5c to the count. The distance cull (DistanceCullObjs) comes after, so a body hidden by distance still
     // counts. The particle step (PreRender, before the next render) compares the stamp with the count: passed by the latest render.
-    // Here: the body's bounding sphere in the view frustum (FrustumCullObjs' own test NOT traced) and its box (centre +- radius) seen by the
-    // PVS (tr::pvsBoxVisible = FUN_007cfc10, the body test; the walk's node test DropPVSCulledNodes NOT compared) - only for bodies
-    // with running systems.
+    // FrustumCullObjs (slot 1 FUN_007cff40, traced 2026-10-26): the body's bounding volume must have a radius above 0; its test (gfxBody
+    // slot 14 FUN_00624f10) = the volume's centre through the body's world matrix, the radius x the node's largest |scale|
+    // (FUN_005ec740), against the view's six planes (FUN_005e6960: outside when a plane's distance is below -radius). The volume (gfxBody
+    // slot 21 FUN_005dd5b0) = the axis-aligned box of the pieces' boxes in the body's space, centre its middle, radius half its diagonal
+    // (FUN_005ed560) - here the loaded model's vertex bounds. Planes: the four sides and near 0.2 / far = gameFarPlane. No PVS: the game
+    // never loads a .vis (LoadVisFile fails, see SceneView.h), so DropPVSCulledNodes keeps every node. Only for bodies with running systems.
     ++drawFrame_;
     if (drawnFrame_.size() != placements_.size()) drawnFrame_.assign(placements_.size(), 0);
+    const tr::Vec3 eye = camera_.position, ahead = camera_.forward();
     for (const LiveParticles& l : liveParticles_) {
         if (l.server || l.mapState || l.placement >= placements_.size() || drawnFrame_[l.placement] == drawFrame_) continue;
         const Placement& p = placements_[l.placement];
-        if (!visible(p.centre, p.radius)) continue;
-        const tr::Vec3 e{p.radius, p.radius, p.radius};
-        if (!map_.vis.nodes.empty() && !tr::pvsBoxVisible(map_.vis, camera_.position, tr::Bounds{subtract(p.centre, e), add(p.centre, e)})) continue;
+        tr::Vec3 centre = p.centre;
+        float radius = p.radius;
+        if (p.model && p.model->loaded) {
+            const tr::Bounds& b = p.model->bounds;
+            const float scale = l.placement < map_.map.entities.size() ? std::fabs(map_.map.entities[l.placement].scale) : 1.0f;
+            centre = transformPoint(p.world, scaled(add(b.min, b.max), 0.5f));
+            radius = length(subtract(b.max, b.min)) * 0.5f * scale;
+        }
+        if (radius <= 0.0f || !visible(centre, radius)) continue;
+        const float depth = dot(subtract(centre, eye), ahead);
+        if (depth < 0.2f - radius || depth > frameLighting_.viewFar + radius) continue;
         drawnFrame_[l.placement] = drawFrame_;
     }
     if (showEntities) {

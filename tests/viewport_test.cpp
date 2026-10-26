@@ -375,6 +375,7 @@ int main(int argc, char** argv) {
             // The game's placed-light shadow limits: client.cfg, or RASA_SHADOWMAX / RASA_SHADOWDISTANCE (the settings' 0..100 values).
             scene.shadowMaxSimultaneous = clientConfigValue(argv[1], "Client.Graphics.ShadowMaxSimultaneous", 100.0f) / 100.0f;
             scene.shadowDistance = clientConfigValue(argv[1], "Client.Graphics.ShadowDistance", 100.0f) / 100.0f;
+            scene.viewDistanceOption = clientConfigValue(argv[1], "Client.Graphics.ViewDistance", 100.0f) / 100.0f;
             if (const char* v = envValue("RASA_SHADOWMAX")) scene.shadowMaxSimultaneous = float(std::atof(v)) / 100.0f;
             if (const char* v = envValue("RASA_SHADOWDISTANCE")) scene.shadowDistance = float(std::atof(v)) / 100.0f;
             if (const char* v = envValue("RASA_RQSSHADOWDISTANCE")) scene.rqsShadowDistance = std::atoi(v) != 0;
@@ -411,9 +412,10 @@ int main(int argc, char** argv) {
                             c.loaded ? "" : " - not usable: ", c.error.c_str());
             }
             const SceneLighting l = scene.lighting();
-            std::printf("time %.3f: hemi top %.2f %.2f %.2f bottom %.2f %.2f %.2f, sun %.2f %.2f %.2f towards %.2f %.2f %.2f, fog %s from %.0f m density %.4f, %d placed lights in use\n",
+            std::printf("time %.3f: hemi top %.2f %.2f %.2f bottom %.2f %.2f %.2f, sun %.2f %.2f %.2f towards %.2f %.2f %.2f, fog %s from %.0f m density %.4f, view far %.1f m (terrain vis %.0f / %.0f), %d placed lights in use\n",
                         scene.timeOfDay, l.hemiTop.x, l.hemiTop.y, l.hemiTop.z, l.hemiBottom.x, l.hemiBottom.y, l.hemiBottom.z, l.sunFront.x,
-                        l.sunFront.y, l.sunFront.z, l.towardsLight.x, l.towardsLight.y, l.towardsLight.z, l.fog ? "on" : "off", l.fogStart, l.fogDensity, l.localCount);
+                        l.sunFront.y, l.sunFront.z, l.towardsLight.x, l.towardsLight.y, l.towardsLight.z, l.fog ? "on" : "off", l.fogStart, l.fogDensity, l.viewFar,
+                        map.map.terrainVis.maxDistance, map.map.terrainVis.fadeDistance, l.localCount);
         }
         // RASA_GEOINFO=<model.geo>: per piece its vertex elements, vertex colour range (ARGB bytes) and material parameters.
         if (const char* geoName = envValue("RASA_GEOINFO")) {

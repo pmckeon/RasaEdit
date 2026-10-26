@@ -199,6 +199,7 @@ bool EditorContext::openMap(const std::string& name) {
             // default is NOT traced).
             scene->shadowMaxSimultaneous = clientConfigValue(gameRoot, "Client.Graphics.ShadowMaxSimultaneous", 100.0f) / 100.0f;
             scene->shadowDistance = clientConfigValue(gameRoot, "Client.Graphics.ShadowDistance", 100.0f) / 100.0f;
+            scene->viewDistanceOption = clientConfigValue(gameRoot, "Client.Graphics.ViewDistance", 100.0f) / 100.0f;
             // Region skies: MapRegion.sky is a string-table id of a .sky file (-1 / 0 = none).
             std::vector<std::pair<int32_t, std::string>> regionSkies;
             if (gameData)
