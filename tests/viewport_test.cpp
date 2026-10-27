@@ -492,6 +492,8 @@ int main(int argc, char** argv) {
             std::map<uint32_t, size_t> tracerTargets, towardsTargets;   // tracers by target; towards by source x 100 + target
             std::map<uint32_t, size_t> timerFires;
             size_t timersAtOnce = 0;   // tag -> first byte (the marker) -> events
+            size_t targetBeams = 0;
+            std::map<uint32_t, size_t> targetBeamVersions;   // BEAM: version x 10 + chain
             for (const std::string& name : assets.namesWithExtension(".pkg")) {
                 ++packages;
                 try {
@@ -510,6 +512,8 @@ int main(int argc, char** argv) {
                     particles += p.particles.size();
                     lights += p.lights.size();
                     beams += p.beams.size();
+                    targetBeams += p.targetBeams.size();
+                    for (const tr::SfxTargetBeam& t : p.targetBeams) ++targetBeamVersions[t.beam.version * 10 + (t.chain ? 1 : 0)];
                     opacities += p.opacities.size();
                     transporters += p.transporters.size();
                     sounds += p.sounds.size();
@@ -523,6 +527,11 @@ int main(int argc, char** argv) {
                         for (const tr::SfxOpacity& o : p.opacities) std::printf(" [AOPC marker %u target %u %u ms]", o.marker, o.target, o.durationMs);
                         std::printf("\n");
                     }
+                    // RASA_PKGSCAN=accessories: every ACCY with its connection point, target mode and accessory selector.
+                    if (std::string(envValue("RASA_PKGSCAN")) == "accessories")
+                        for (const tr::SfxAccessory& a : p.accessories)
+                            std::printf("accessory %s: %s v%u marker %u cp %u target %u accessory %u\n", name.c_str(), a.mesh.c_str(), a.version,
+                                        a.marker, a.contactPoint, a.target, a.accessory);
                     // RASA_PKGSCAN=tracers: packages with an accessory tracer or a particles-towards event, with their assets.
                     if (std::string(envValue("RASA_PKGSCAN")) == "tracers") {
                         for (const tr::SfxTracer& t : p.tracers)
@@ -558,6 +567,9 @@ int main(int argc, char** argv) {
             std::printf("pkg scan: %zu packages, %zu failed; %zu accessories, %zu particle attaches, %zu lights, %zu beams, %zu opacities, %zu "
                         "transporter overlays, %zu sounds\n",
                         packages, failed, accessories, particles, lights, beams, opacities, transporters, sounds);
+            std::printf("pkg BEAM events: %zu (version x10 + chain:", targetBeams);
+            for (const auto& [v, n] : targetBeamVersions) std::printf(" %u x%zu", v, n);
+            std::printf(")\n");
             std::printf("pkg parsed: %zu tracers (targets", tracers);
             for (const auto& [t, n] : tracerTargets) std::printf(" %u x%zu", t, n);
             std::printf("), %zu particles-towards (source,target", towards);
@@ -1112,7 +1124,7 @@ int main(int argc, char** argv) {
                     std::printf("pkg %s accessory mesh %s anim %s package %s\n", pkg, a.mesh.c_str(), a.animation.c_str(), a.package.c_str());
                 for (const tr::SfxParticleAttach& a : p.particles)
                     std::printf("pkg %s particles %s target %u contact point %u (v%u, marker %u, unknown2 %u, flag %d)\n", pkg, a.file.c_str(), a.target,
-                                a.contactPoint, a.version, a.marker, a.unknown2, int(a.flag));
+                                a.contactPoint, a.version, a.marker, a.accessory, int(a.flag));
                 for (const tr::SfxTracer& t : p.tracers)
                     std::printf("pkg %s tracer %s target %u points %u -> %u, %u ms, + 0x28 %u (v%u, marker %u)\n", pkg, t.asset.c_str(), t.target,
                                 t.contactPoint1, t.contactPoint2, t.durationMs, t.value28, t.version, t.marker);

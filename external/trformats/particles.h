@@ -200,11 +200,19 @@ ParticleSystem readParticleSystem(const Bytes& data);
 // event is decoded: `ACCY` v1-8 (SfxAccessoryEvent unserializer FUN_0075fdd0; all 859 in the shipped packages parse
 // exactly): u8, asset mesh, asset animation, u8, [v2+: asset, asset, u8], [v3+: u8 bool, asset (a nested package)],
 // [v4+: asset x3], [v5+: u8], [v7+: u8 bool], [v8+: f32]; an asset is an ISTR (name), INON (none) or ITNI (id) chunk.
-// What the unnamed fields do (attachment point, looping, timing) is NOT decoded. `PFXA` and `SLIT` are decoded too (below).
+// Traced 2026-10-28 (trigger FUN_0075f1c0, product TRasa::SfxAccessoryProduct FUN_007745b0): the u8 after the animation (+ 0x1c) is the
+// connection point the accessory hangs on (type 1, usage 1, FUN_00924880; 0 = the body's root), the v2+ u8 (+ 0xc) the target mode the
+// trigger walks (FUN_007552e0, as SfxParticleAttach's target), the v5+ u8 (+ 0x20) the ComputeGfxBody selector (FUN_007554c0: the
+// accessory of that body it hangs on). The accessory is connected with a gfxConnection (FUN_00626610 / FUN_005e2b80). The other
+// unnamed fields (v2 asset after the animation, v4 assets, v7 bool, v8 f32: compared with the body's relevance) are NOT decoded.
+// `PFXA` and `SLIT` are decoded too (below).
 struct SfxAccessory {
     uint32_t marker = 0;         // the first u8 (+ 8): the marker that fires it (see SfxPackage)
     std::string mesh;            // e.g. arch_hum_outpost_waypoint_fx.geo
     std::string animation;       // played on it (e.g. arch_hum_outpost_waypoint.anm)
+    uint32_t contactPoint = 0;   // + 0x1c
+    uint32_t target = 0;         // + 0xc (v2+)
+    uint32_t accessory = 0;      // + 0x20 (v5+)
     std::string animation2;      // the v2+ asset after it (often the same animation)
     std::string package;         // v3+ nested package (e.g. a light), "" if none
     uint32_t version = 0;
@@ -214,13 +222,18 @@ struct SfxAccessory {
 // bodies chosen by `target` (FUN_007552e0 / FUN_00755a40 with that selector; which body each value means is NOT decoded,
 // 0 is by far the most common) and attaches the system to the contact point whose connection point (type 1, usage 1,
 // id `contactPoint`; see tr::ConnectionPointName) matches (FUN_00924880; 0 = the body itself, a missing one skips it).
+// Targets (FUN_007552e0, traced 2026-10-28): 0 the package's own body; 1 every body of the package's target list, 2 its hits, 3 its
+// misses (the list AttachFXPackage / ChangeTargets fill: hits flagged 1, misses 0). `accessory` (+ 0x20) is TRasa::SfxPackage::
+// ComputeGfxBody's selector (FUN_007554c0): 0 the body itself, else the accessory attached to the body's connection point with that id
+// (type 1, usage 1; e.g. 11 HPS_Right_Hand = the weapon in the hand) - the contact point is then looked up on that accessory; a missing
+// socket logs "object=<%s> is missing hardpoint=%s" and uses the body.
 struct SfxParticleAttach {
     uint32_t version = 0;
     uint32_t marker = 0;                         // + 8: the marker that fires it (see SfxPackage)
     std::string file;
     uint32_t target = 0;
     uint32_t contactPoint = 0;
-    uint32_t unknown2 = 0;
+    uint32_t accessory = 0;                      // + 0x20 (see above)
     bool flag = false;                           // v2 (+ 0x25): the trigger then calls FUN_008003e0 on the body (NOT decoded)
 };
 // One keyed track of an `SLIT` light event (FUN_00759c80): u8 loop, f32 uiMax, u32 n, n x (f32 seconds, f32 value).
@@ -243,7 +256,8 @@ float sfxCurveValue(const SfxCurve& curve, float seconds);   // loop applied, th
 // = 5, Intensity = 6, PenumbraAngle = 7, ConeAngle = 8 every frame from the elapsed milliseconds.
 struct SfxLight {
     uint32_t version = 0;
-    uint32_t marker = 0, target = 0, contactPoint = 0, unknown3 = 0;   // marker: + 8 (see SfxPackage)
+    uint32_t marker = 0, target = 0, contactPoint = 0;   // marker: + 8 (see SfxPackage); target + 0xc as SfxParticleAttach's
+    uint32_t accessory = 0;                      // + 0x14: the ComputeGfxBody selector (FUN_007711f0 -> FUN_007554c0), as SfxParticleAttach's
     uint32_t durationMs = 0;
     float priority = 1;
     bool castsShadows = false;
@@ -277,6 +291,22 @@ struct SfxBeam {
     uint32_t tileOncePerSegment = 0;
     uint32_t maxSubdivisions = 6;
     float branchChance = 0, branchLength = 0, branchDecay = 0, branchPull = 0;
+};
+// `BEAM` beam v1-7 (TRasa::SfxBeamEvent, unserializer FUN_0076ffd0, trigger FUN_0076f100, product TRasa::SfxBeamProduct; traced
+// 2026-10-28): u8 marker (+ 8), asset texture (+ 0xc), u32 durationMs (+ 0x18), [v2+: u8 accessory (+ 0x1c, the source end's
+// ComputeGfxBody selector)], u8 sourceContactPoint (+ 0x20), u8 targetContactPoint (+ 0x24), [v4+: f32 TileRate, AnimRate (+ 0x28 /
+// + 0x2c)], f32 noise speed, noise amplitude, width (+ 0x30 / + 0x34 / + 0x38), [v3+: u8 branchChance / 100 (+ 0x3c)], [v5+: u32
+// tileOncePerSegment (+ 0x40), u32 maxSubdivisions (+ 0x44)], [v6+: u8 x3 / 100 branchLength, branchDecay, branchPull (+ 0x48 ..
+// + 0x50)], [v7: u8 chain (+ 0x54)]. The trigger walks the package's target list with sub-mode 2 (FUN_007552e0 case 0: the body
+// paired with every target, hits and misses): a bolt from the source end (the body or its accessory, at sourceContactPoint) to the
+// target's targetContactPoint - for a miss (flag 0) a random point within the target's bounds radius r around it ((2u - 1) r, u r,
+// (2u - 1) r with FUN_007880d0 randoms) -, built by FUN_0076ea10 as the accessory beam's segments; with `chain` each later bolt starts
+// at the previous target's point (chain lightning). All bolts of one firing become one beam (FUN_007f0f20 with the texture, duration /
+// 1000, TileRate, AnimRate, noise speed, amplitude, width, tileOncePerSegment). The fields mean what SfxBeam's do (see Beams.h).
+struct SfxTargetBeam {
+    SfxBeam beam;                                // contactPoint1 = sourceContactPoint, contactPoint2 = targetContactPoint
+    uint32_t accessory = 0;
+    bool chain = false;
 };
 // `AOPC` animate opacity v1-3 (TRasa::SfxAnimateOpacityEvent, factory FUN_00753920, constructor FUN_00766df0, unserializer
 // FUN_00767550, trigger FUN_00766ec0; all 253 shipped events parse exactly): u8 (+ 8), u8 target (+ 0xc), u8 loop (+ 0x2c, a
@@ -420,6 +450,7 @@ struct SfxPackage {
     std::vector<SfxParticleAttach> particles;
     std::vector<SfxLight> lights;
     std::vector<SfxBeam> beams;
+    std::vector<SfxTargetBeam> targetBeams;      // `BEAM`
     std::vector<SfxOpacity> opacities;
     std::vector<SfxTransporter> transporters;
     std::vector<SfxSound> sounds;

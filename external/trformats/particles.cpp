@@ -474,18 +474,18 @@ SfxPackage readSfxPackage(const Bytes& data) {
             a.marker = r.u8();
             a.mesh = readAsset(r);
             a.animation = readAsset(r);
-            r.u8();
+            a.contactPoint = r.u8();
             if (event.version > 1) {
                 a.animation2 = readAsset(r);
                 readAsset(r);
-                r.u8();
+                a.target = r.u8();
             }
             if (event.version > 2) {
                 r.u8();
                 a.package = readAsset(r);
             }
             if (event.version > 3) for (int k = 0; k < 3; ++k) readAsset(r);
-            if (event.version > 4) r.u8();
+            if (event.version > 4) a.accessory = r.u8();
             if (event.version > 6) r.u8();
             if (event.version > 7) r.f32();
             finish(r, event);
@@ -497,7 +497,7 @@ SfxPackage readSfxPackage(const Bytes& data) {
             p.file = readAsset(r);
             p.target = r.u8();
             p.contactPoint = r.u8();
-            p.unknown2 = r.u8();
+            p.accessory = r.u8();
             if (event.version == 2) p.flag = r.u8() != 0;
             finish(r, event);
             package.particles.push_back(p);
@@ -507,7 +507,7 @@ SfxPackage readSfxPackage(const Bytes& data) {
             l.marker = r.u8();
             l.target = r.u8();
             l.contactPoint = r.u8();
-            l.unknown3 = r.u8();
+            l.accessory = r.u8();
             l.durationMs = r.u32();
             l.priority = r.f32();
             l.castsShadows = r.u8() != 0;
@@ -576,6 +576,36 @@ SfxPackage readSfxPackage(const Bytes& data) {
             }
             finish(r, event);
             package.beams.push_back(b);
+        } else if (event.tag == fourcc("BEAM") && event.version >= 1 && event.version <= 7) {
+            SfxTargetBeam t;
+            SfxBeam& b = t.beam;
+            b.version = event.version;
+            b.marker = r.u8();
+            b.texture = readAsset(r);
+            b.durationMs = r.u32();
+            if (event.version > 1) t.accessory = r.u8();
+            b.contactPoint1 = r.u8();
+            b.contactPoint2 = r.u8();
+            if (event.version > 3) {
+                b.tileRate = r.f32();
+                b.animRate = r.f32();
+            }
+            b.noiseSpeed = r.f32();
+            b.noiseAmplitude = r.f32();
+            b.width = r.f32();
+            if (event.version > 2) b.branchChance = float(r.u8()) / 100.0f;
+            if (event.version > 4) {
+                b.tileOncePerSegment = r.u32();
+                b.maxSubdivisions = r.u32();
+            }
+            if (event.version > 5) {
+                b.branchLength = float(r.u8()) / 100.0f;
+                b.branchDecay = float(r.u8()) / 100.0f;
+                b.branchPull = float(r.u8()) / 100.0f;
+            }
+            if (event.version > 6) t.chain = r.u8() != 0;
+            finish(r, event);
+            package.targetBeams.push_back(t);
         } else if (event.tag == fourcc("AOPC")) {
             SfxOpacity o;
             o.version = event.version;
