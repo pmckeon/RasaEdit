@@ -139,6 +139,9 @@ void NavMeshWorkspace::onMapLoaded() {
     build_.reset();                                    // joins a running build (it reads the old map's terrain)
     result_.reset();
     builtQuery_.reset();
+    serverQuery_.reset();
+    serverQueryPath_.clear();
+    serverQueryError_.clear();
     input_.reset();
     saveMessage_.clear();
     selection_ = Selection{};
@@ -402,8 +405,30 @@ void NavMeshWorkspace::handleShortcuts() {
         redoStroke();
 }
 
+const NavQuery* NavMeshWorkspace::serverQuery() {
+    const std::string path = ctx_.scene ? ctx_.scene->navMeshPath() : std::string();
+    if (path != serverQueryPath_) {
+        serverQuery_.reset();
+        serverQueryError_.clear();
+        serverQueryPath_ = path;
+        std::error_code ec;
+        if (path.empty()) serverQueryError_ = "the Rasa.NET navmesh folder was not found (setting navMeshFolder)";
+        else if (!fs::is_regular_file(fs::u8path(path), ec)) serverQueryError_ = "no server navmesh for this map (" + path + ")";
+        else {
+            try {
+                serverQuery_ = std::make_unique<NavQuery>(tr::readNavMeshFile(path));
+                if (!serverQuery_->valid()) serverQueryError_ = serverQuery_->error();
+            } catch (const std::exception& e) {
+                serverQueryError_ = std::string("could not read ") + path + ": " + e.what();
+            }
+        }
+    }
+    return serverQuery_ && serverQuery_->valid() ? serverQuery_.get() : nullptr;
+}
+
 void NavMeshWorkspace::clearPaths() {
     builtPath = PathResult{};
+    serverPath = PathResult{};
     if (ctx_.scene) ctx_.scene->setNavPaths({}, {});
 }
 
@@ -493,10 +518,10 @@ bool NavMeshWorkspace::save(const std::string& folder, std::string& message) {
 
 void NavMeshWorkspace::runPaths() {
     const tr::Vec3 a{pathStart[0], pathStart[1], pathStart[2]}, b{pathEnd[0], pathEnd[1], pathEnd[2]};
-    auto run = [&](const NavQuery* q, PathResult& out) {
+    auto run = [&](const NavQuery* q, PathResult& out, const char* missing) {
         out = PathResult{};
         if (!q || !q->valid()) {
-            out.text = "build a navmesh first";
+            out.text = missing;
             return;
         }
         if (!q->findPath(a, b, out.corners, out.complete, out.polygons)) {
@@ -514,8 +539,14 @@ void NavMeshWorkspace::runPaths() {
                       out.polygons, out.corners.size(), out.length, e.x, e.y, e.z);
         out.text = text;
     };
-    run(builtQuery_.get(), builtPath);
-    if (ctx_.scene) ctx_.scene->setNavPaths({builtPath.corners}, {kPath});
+    run(builtQuery_.get(), builtPath, "build a navmesh first");
+    if (compareServer) {
+        const NavQuery* server = serverQuery();
+        run(server, serverPath, server ? "" : serverQueryError_.c_str());
+    } else {
+        serverPath = PathResult{};
+    }
+    if (ctx_.scene) ctx_.scene->setNavPaths({builtPath.corners, serverPath.corners}, {kPath, markerColour::navPathCompare});
 }
 
 void NavMeshWorkspace::drawPanels() {
@@ -556,6 +587,7 @@ void NavMeshWorkspace::drawPanels() {
                     addStroke(st);
                 }
             }
+            if (const char* compare = std::getenv("RASAEDIT_NAVCOMPARE"); compare && *compare == '1') compareServer = true;
             runPaths();
             viewport_.goTo(ctx_, tr::Vec3{pathStart[0], pathStart[1], pathStart[2]}, 30.0f);
             stage = 2;
@@ -577,9 +609,15 @@ void NavMeshWorkspace::renderViewport(SDL_GPUCommandBuffer* commands) {
     if (!ctx_.scene) return;
     ctx_.scene->showBuiltNavMesh = showBuilt_;
     ctx_.scene->navExcludedEntities = showExclusionMarks_ ? &excludedIndices_ : nullptr;
+    viewport_.showServerNavMesh = compareServer;       // Rasa.NET's navmesh, in the comparison colours
+    ctx_.scene->navMeshGround = markerColour::navMeshCompare;
+    ctx_.scene->navMeshUnderground = markerColour::navMeshCompareUnderground;
     viewport_.render(ctx_, commands, selection_);
     ctx_.scene->showBuiltNavMesh = false;              // the other workspaces share the scene
     ctx_.scene->navExcludedEntities = nullptr;
+    ctx_.scene->showNavMesh = false;
+    ctx_.scene->navMeshGround = markerColour::navMesh;
+    ctx_.scene->navMeshUnderground = markerColour::navMeshUnderground;
 }
 
 void NavMeshWorkspace::drawBuildPanel() {
@@ -690,6 +728,19 @@ void NavMeshWorkspace::drawResultPanel() {
     ImGui::TextColored(colour(markerColour::navMesh), "ground");
     ImGui::SameLine();
     ImGui::TextColored(colour(markerColour::navMeshUnderground), "underground");
+    if (ImGui::Checkbox("Compare with the server's navmesh", &compareServer)) {
+        if (compareServer && ctx_.scene) ctx_.scene->loadNavMesh();
+        if (builtPath.found || serverPath.found) runPaths();
+    }
+    ImGui::SetItemTooltip("Draws Rasa.NET's own navmesh for this map (<Rasa.NET>/navmesh/<map>.nav, or the folder in the setting\n"
+                          "navMeshFolder) over the built one, and runs the path test on both.");
+    if (compareServer) {
+        ImGui::SameLine();
+        ImGui::TextColored(colour(markerColour::navMeshCompare), "ground");
+        ImGui::SameLine();
+        ImGui::TextColored(colour(markerColour::navMeshCompareUnderground), "underground");
+        if (ctx_.scene) ImGui::TextDisabled("Server: %s", ctx_.scene->navMeshStatus().c_str());
+    }
     ImGui::SeparatorText("Built");
     if (!result_) ImGui::TextDisabled("Nothing built for this map yet.");
     else if (!result_->ok) ImGui::TextColored(ImVec4(1, 0.45f, 0.4f, 1), "Failed: %s", result_->error.c_str());
@@ -886,6 +937,13 @@ void NavMeshWorkspace::drawPathPanel() {
     ImGui::TextColored(colour(kPath), "Path:");
     ImGui::SameLine();
     ImGui::TextWrapped("%s", builtPath.text.empty() ? "-" : builtPath.text.c_str());
+    if (compareServer) {
+        ImGui::TextColored(colour(markerColour::navPathCompare), "Server:");
+        ImGui::SameLine();
+        ImGui::TextWrapped("%s", serverPath.text.empty() ? "-" : serverPath.text.c_str());
+    } else {
+        ImGui::TextDisabled("Turn on \"Compare with the server's navmesh\" (Result) to run it on Rasa.NET's navmesh too.");
+    }
     ImGui::TextDisabled("Paths are drawn while the built navmesh is shown.");
     ImGui::End();
 }

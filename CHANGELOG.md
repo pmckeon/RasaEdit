@@ -7,6 +7,12 @@ gives the commit (`-dirty` when the build had uncommitted changes); packages are
 - MINOR: new workspaces, panels or editable data.
 - PATCH: fixes and rendering corrections without new editing features.
 
+## 0.2.1 - 2026-10-29
+
+- The Navmesh workspace moved to the SERVER group (the navmesh is a server file). It still reads no World database data.
+- Navmesh comparison (off by default): Result > "Compare with the server's navmesh" draws Rasa.NET's own .nav for the map in blue / amber
+  over the built one and runs the path test on it too (orange path, "Server:" line).
+
 ## 0.2.0 - 2026-10-29
 
 - Navmesh workspace: builds a map's server navmesh (.nav) and cover (.cover) from the client's collision with Recast / Detour,

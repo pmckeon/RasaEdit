@@ -13,7 +13,7 @@ if (CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND NOT DEFINED VCPKG_TARGET_TRIPLET
     set(VCPKG_OVERLAY_TRIPLETS "${CMAKE_CURRENT_SOURCE_DIR}/triplets" CACHE STRING "vcpkg triplet overlays")
 endif()
 
-project ("RasaEdit" VERSION 0.2.0)       # bump with every release build; see CHANGELOG.md
+project ("RasaEdit" VERSION 0.2.1)       # bump with every release build; see CHANGELOG.md
 
 # Find the dependencies from vcpkg
 find_package(SDL3 CONFIG REQUIRED)

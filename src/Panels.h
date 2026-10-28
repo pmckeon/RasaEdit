@@ -98,6 +98,7 @@ public:
     explicit ViewportPanel(bool serverControls) : serverControls_(serverControls) {}
     ViewportOptions options;
     ViewportBrush* brush = nullptr;                  // a brush tool (nullptr: none)
+    bool showServerNavMesh = false;                  // draw Rasa.NET's navmesh whatever the Layers toggle (the Navmesh workspace's comparison)
     // Draws the panel. pickEntities / pickServer choose what a click selects; hooks may be nullptr.
     void draw(EditorContext& ctx, const char* title, Selection& selection, bool pickEntities, bool pickServer, ViewportEditHooks* hooks);
     // Records the scene into the frame's command buffer if the panel was drawn this frame.

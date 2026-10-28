@@ -2,6 +2,7 @@
 
 #include "Avatar.h"
 #include "Beams.h"
+#include "MarkerColours.h"
 #include "ParticleSim.h"
 #include "Renderer.h"
 #include "assetlibrary.h"
@@ -270,6 +271,7 @@ public:
     // The server's navmesh (setNavMeshFile): its polygons' surfaces (detail triangles) and outlines, green for ground, violet for
     // polygons flagged underground; the mesh's outer edges brighter. Depth-tested, off by default.
     bool showNavMesh = false;
+    Vec4f navMeshGround = markerColour::navMesh, navMeshUnderground = markerColour::navMeshUnderground;   // its colours (the Navmesh workspace compares in others)
     // The point the viewport's Go to jumped to, marked with a small white box and a 3 m pole until cleared.
     std::optional<tr::Vec3> gotoMarker;
     bool showSoundMarkers = false;          // the map's audioemitters.xml emitters as small boxes (selectable); the selected one shows its distances
@@ -336,6 +338,7 @@ public:
     // The file is read the first time the layer is shown. navMeshStatus says what was loaded or why not.
     void setNavMeshFile(const std::string& path);
     const std::string& navMeshStatus() const { return navMeshStatus_; }
+    const std::string& navMeshPath() const { return navMeshPath_; }
     // Loads the navmesh now if it is not loaded yet (the first draw with showNavMesh does this too).
     void loadNavMesh();
     size_t navMeshTilesDrawn() const { return navTilesDrawn_; }

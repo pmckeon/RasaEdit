@@ -4633,7 +4633,7 @@ void SceneView::queueDraws(const Selection& selection) {
     navTilesDrawn_ = 0;
     if (showNavMesh) {
         loadNavMesh();
-        drawNavTiles(navTiles_, markerColour::navMesh, markerColour::navMeshUnderground, maxDistance2, navTilesDrawn_, visible);
+        drawNavTiles(navTiles_, navMeshGround, navMeshUnderground, maxDistance2, navTilesDrawn_, visible);
     }
     if (navExcludedEntities)
         for (size_t k : *navExcludedEntities) {

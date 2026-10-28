@@ -140,13 +140,13 @@ void Editor::drawMenuBar() {
         draw->ChannelsMerge();
     };
     group("CLIENT", "The game client's files: maps (.map, lights.xml, sounds, .vis), the UI layout, the text tables in game.zip and every\n"
-                    "file in the archives (Assets). Changes reach players through their game files. Navmesh builds the server's\n"
-                    "navmesh and cover files from the client's collision.",
-          ImVec4(0.45f, 0.75f, 1.0f, 1.0f), {client_.get(), navmesh_.get(), ui_.get(), text_.get(), assets_.get()});
+                    "file in the archives (Assets). Changes reach players through their game files.",
+          ImVec4(0.45f, 0.75f, 1.0f, 1.0f), {client_.get(), ui_.get(), text_.get(), assets_.get()});
     ImGui::Dummy(ImVec2(6.0f, 0.0f));
-    group("SERVER", "The Rasa.NET World database (SQLite or MySQL): spawns, objects, missions, creatures, loot, crafting.\n"
-                    "Changes take effect when the server restarts.",
-          ImVec4(1.0f, 0.68f, 0.35f, 1.0f), {server_.get()});
+    group("SERVER", "The Rasa.NET server: the World database (SQLite or MySQL) - spawns, objects, missions, creatures, loot, crafting -\n"
+                    "and the navmesh and cover files (Navmesh, built from the client's collision). Changes take effect when the server\n"
+                    "restarts.",
+          ImVec4(1.0f, 0.68f, 0.35f, 1.0f), {server_.get(), navmesh_.get()});
     ImGui::Separator();
     if (ImGui::BeginMenu("File")) {
         if (ImGui::MenuItem("Open Game Folder...")) context_->showGameFolderDialog();

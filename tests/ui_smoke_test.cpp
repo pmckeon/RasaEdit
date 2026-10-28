@@ -2067,6 +2067,15 @@ int main() {
             std::copy(end, end + 3, nav.pathEnd);
             nav.runPaths();
             check(nav.builtPath.found && nav.builtPath.complete, "a path across Alia Das on the built navmesh");
+            // Comparison with Rasa.NET's own navmesh (the settings' navMeshFolder): drawn and the path run on it too.
+            nav.compareServer = true;
+            nav.runPaths();
+            frames(editor, device, 2);
+            check(nav.serverPath.found && ctx.scene->navMeshStatus().find("polygons") != std::string::npos,
+                  "the path test runs on the server's navmesh too");
+            std::printf("      server path: %s\n", nav.serverPath.text.c_str());
+            nav.compareServer = false;
+            nav.runPaths();
             // A brush stroke: erase across the path's middle - only its tiles are built again, the path goes round; undo / redo.
             {
                 const size_t polygons = nav.result()->polygons;

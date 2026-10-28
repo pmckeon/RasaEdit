@@ -12,7 +12,9 @@
 
 // Navmesh (client group): builds the open map's navmesh (<map>.nav) and cover (<map>.cover) from the client's own collision with
 // recastnavigation (NavMeshBuild.h), shows it over the map with a path test, and writes both files to a folder of the user's choice
-// (setting navMeshOutputFolder; default <Documents>/RasaEdit/NavMesh). Client side: it reads no server data (user, 2026-10-27).
+// (setting navMeshOutputFolder; default <Documents>/RasaEdit/NavMesh). In the SERVER group (user, 2026-10-29: the navmesh is a server
+// file), but it reads no World database content: the only server data it shows is Rasa.NET's own <map>.nav, drawn for comparison
+// in other colours, with the path test run on it too (compareServer).
 // Map entities picked in the viewport can be excluded: their collision goes in as obstacles creatures path around, not over
 // (NavInput::obstacle); the exclusions are saved with the navmesh as <map>.navexclude.json and read back when the map opens.
 // The Brush panel paints or erases the navmesh in the viewport (NavBrushStroke): each finished stroke rebuilds only the tiles it
@@ -49,6 +51,8 @@ public:
         std::string text;
     };
     PathResult builtPath;
+    bool compareServer = false;                        // show Rasa.NET's navmesh for this map and run the path test on it
+    PathResult serverPath;
     // Exclusions, by entity id (public for the smoke test).
     std::set<uint64_t> excluded;
     void setExcluded(size_t entityIndex, bool on);
@@ -112,6 +116,9 @@ private:
     };
     BrushHook brushHook_{*this};
     std::unique_ptr<NavQuery> builtQuery_;
+    std::unique_ptr<NavQuery> serverQuery_;            // Rasa.NET's <map>.nav, read when the comparison first needs it
+    std::string serverQueryPath_, serverQueryError_;
+    const NavQuery* serverQuery();
     std::string saveMessage_;
     bool saveError_ = false;
     bool showBuilt_ = true;

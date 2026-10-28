@@ -39,6 +39,9 @@ inline const Vec4f collisionIgnored{0.6f, 0.6f, 0.6f, 1};      // box / sphere v
 inline const Vec4f navMesh{0.35f, 1.0f, 0.3f, 1};              // navmesh walkable polygons (the server layer and the Navmesh workspace)
 inline const Vec4f navExcluded{1.0f, 0.35f, 0.2f, 1};          // map entities excluded from the navmesh (Navmesh workspace): NPCs go around them
 inline const Vec4f navMeshUnderground{0.75f, 0.35f, 1.0f, 1};  // navmesh polygons flagged underground (caves, tunnels)
+inline const Vec4f navMeshCompare{0.3f, 0.6f, 1.0f, 1};        // the server's navmesh shown for comparison in the Navmesh workspace
+inline const Vec4f navMeshCompareUnderground{1.0f, 0.75f, 0.25f, 1};  // ... its underground polygons
+inline const Vec4f navPathCompare{1.0f, 0.5f, 0.15f, 1};       // the path test on the server's navmesh (Navmesh workspace)
 inline const Vec4f gotoPoint{1.0f, 1.0f, 1.0f, 1};              // the point the viewport's Go to jumped to
 inline const Vec4f entityModel{0.92f, 0.92f, 0.92f, 0.8f};     // overview: map entity with a model
 inline const Vec4f entityNoMesh{0.47f, 0.63f, 1.0f, 0.86f};    // overview: map entity whose class has no mesh

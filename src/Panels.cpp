@@ -498,7 +498,7 @@ void ViewportPanel::applyOptions(const ViewSettings& view, SceneView& scene) con
     scene.showLightMarkers = view.lightMarkers && !serverControls_;      // selectable only where map entities are
     scene.showSoundMarkers = view.soundMarkers && !serverControls_;
     scene.showCollision = view.collision;
-    scene.showNavMesh = view.navMesh && serverControls_;           // server data: the Server workspace only
+    scene.showNavMesh = (view.navMesh && serverControls_) || showServerNavMesh;   // server data: the Server workspace, or the Navmesh workspace's comparison
     scene.showServer = options.showServer;
     scene.showMissionAreas = options.showMissionAreas;
     scene.showRegions = options.showRegions;
