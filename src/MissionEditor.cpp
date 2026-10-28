@@ -56,7 +56,8 @@ const EnumList kTrigger = {{1, "conversation"}, {2, "progress event"}, {3, "obje
 const EnumList kEvent = {{0, "waypoint acquired"},  {1, "logos acquired"},        {2, "creature killed"},  {3, "mission completed"},
                          {4, "item acquired"},      {5, "item consumed"},         {6, "interaction used"}, {7, "area entered"},
                          {8, "item equipped"},      {9, "ability hit"},           {10, "scenario event"},  {11, "deadline elapsed"},
-                         {12, "objective state reached"}, {13, "object hit"},     {14, "creature flag killed"}, {15, "creature class killed"}};
+                         {12, "objective state reached"}, {13, "object hit"},     {14, "creature flag killed"}, {15, "creature class killed"},
+                         {16, "object destroyed"}};
 const EnumList kAction = {{1, "reveal objective"},  {2, "activate objective"},    {3, "complete objective"},   {4, "grant reward"},
                           {5, "start scenario"},    {6, "activate spawn group"},  {7, "show indicator"},       {8, "set player flag"},
                           {9, "show ambient conversation"}, {10, "issue mission item"}, {11, "consume mission item"},
@@ -1083,7 +1084,7 @@ bool MissionEditor::drawRowFields(EditorContext& ctx, const WorldDatabase& datab
                         case 1: source = lookup::constants(ctx, "generated.client.logosstone"); break;   // logos id
                         case 2: source = lookup::creature(ctx, database); break;                         // creature row
                         case 3: source = local("required_mission_id"); break;                            // the completed mission
-                        case 4: case 5: case 6: case 8: case 13: case 15:                                // item / interaction / object / creature class
+                        case 4: case 5: case 6: case 8: case 13: case 15: case 16:                       // item / interaction / object / creature class
                             source = lookup::entityClass(ctx); break;
                         case 7: source = local("area_id"); break;                                        // this mission's area
                         case 9: source = lookup::constants(ctx, "generated.client.actiondata"); break;   // action id

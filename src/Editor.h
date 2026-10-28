@@ -2,6 +2,7 @@
 
 #include "AssetsWorkspace.h"
 #include "ClientWorkspace.h"
+#include "NavMeshWorkspace.h"
 #include "EditorContext.h"
 #include "ServerWorkspace.h"
 #include "TextWorkspace.h"
@@ -48,6 +49,7 @@ private:
     std::unique_ptr<TextWorkspace> text_;
     std::unique_ptr<ServerWorkspace> server_;
     std::unique_ptr<AssetsWorkspace> assets_;
+    std::unique_ptr<NavMeshWorkspace> navmesh_;
     Workspace* active_ = nullptr;
 
     PromptAction promptAction_ = PromptAction::None;

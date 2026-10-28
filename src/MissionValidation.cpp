@@ -27,15 +27,16 @@ using Opt = std::optional<int64_t>;
 // MissionProgressEventKind
 enum Event : int64_t {
     WaypointAcquired = 0, LogosAcquired, CreatureKilled, MissionCompleted, ItemAcquired, ItemConsumed, InteractionUsed, AreaEntered, ItemEquipped,
-    AbilityHit, ScenarioEvent, DeadlineElapsed, ObjectiveStateReached, ObjectHit, CreatureFlagKilled, CreatureClassKilled
+    AbilityHit, ScenarioEvent, DeadlineElapsed, ObjectiveStateReached, ObjectHit, CreatureFlagKilled, CreatureClassKilled, ObjectDestroyed
 };
 const char* eventName(int64_t k) {
     static const char* names[] = {"WaypointAcquired", "LogosAcquired",       "CreatureKilled",  "MissionCompleted", "ItemAcquired",  "ItemConsumed",
                                   "InteractionUsed",  "AreaEntered",         "ItemEquipped",    "AbilityHit",       "ScenarioEvent", "DeadlineElapsed",
-                                  "ObjectiveStateReached", "ObjectHit",      "CreatureFlagKilled", "CreatureClassKilled"};
-    return k >= 0 && k <= 15 ? names[k] : "?";
+                                  "ObjectiveStateReached", "ObjectHit",      "CreatureFlagKilled", "CreatureClassKilled",
+                                  "ObjectDestroyed"};
+    return k >= 0 && k <= 16 ? names[k] : "?";
 }
-bool isKill(int64_t k) { return k == CreatureKilled || k == CreatureFlagKilled || k == CreatureClassKilled; }
+bool isKill(int64_t k) { return k == CreatureKilled || k == CreatureFlagKilled || k == CreatureClassKilled || k == ObjectDestroyed; }
 const char* actionName(int64_t k) {
     static const char* names[] = {"", "RevealObjective", "ActivateObjective", "CompleteObjective", "GrantReward", "StartScenario", "ActivateSpawnGroup",
                                   "ShowIndicator", "SetPlayerFlag", "ShowAmbientConversation", "IssueMissionItem", "ConsumeMissionItem",
@@ -88,7 +89,7 @@ struct Trigger {
     int64_t id = 0, kind = 0;
     Opt eventKind, subject, counter, initial, target, area, duration, npc, flag, relatedObjective, relatedState;
     std::optional<bool> sourceSpawnResolved;
-    bool hasEventKind() const { return eventKind && *eventKind >= 0 && *eventKind <= 15; }
+    bool hasEventKind() const { return eventKind && *eventKind >= 0 && *eventKind <= 16; }
 };
 struct Action {
     int64_t id = 0, kind = 0;
@@ -844,6 +845,7 @@ void validateProgressReferences(Context& c) {
                 case ItemConsumed:
                 case InteractionUsed:
                 case ObjectHit:
+                case ObjectDestroyed:
                     if (!c.refs.entityClassIds.count(subject))
                         c.add("missing-entity-class", "progress rule references missing entity class " + std::to_string(subject) + ".", oid);
                     break;
@@ -1366,7 +1368,7 @@ bool scriptRegistered(const std::string& key, int64_t version) {
         "bootcamp.bomb-retry", "example.escort", "wilderness.solis-escort", "wilderness.alia-branch", "wilderness.corman-finale",
         "wilderness.daghdas-rangers", "wilderness.daghdas-herbs", "wilderness.corman-first-batch", "wilderness.corman-replacement",
         "wilderness.eloh-pinhole-survey", "wilderness.escape-velocity", "wilderness.walking-wounded", "wilderness.ranja-egg-clusters",
-        "wilderness.supply-delivery", "wilderness.smuggler-deliveries.v1"};
+        "wilderness.supply-delivery", "wilderness.smuggler-deliveries.v1", "minos.cave-extraction"};
     return version == 1 && scripts.count(key) != 0;
 }
 
@@ -1518,6 +1520,15 @@ std::string validateScene(int64_t missionId, const JsonValue& scene, const std::
             bad = bad || num(&title.second) == 0 || !objective || !objectiveIds.count(*objective);
         }
         if (bad) return mission + ": a title must name a title id and one of this mission's objectives.";
+    }
+    if (const JsonValue* required = mem(&scene, "itemsRequired"); present(required)) {
+        std::set<int64_t> seen;
+        bool bad = missionId == 0 || elements(required).empty();
+        for (const JsonValue& v : elements(required)) {
+            const int64_t id = num(&v);
+            bad = bad || id == 0 || id > INT32_MAX || !seen.insert(id).second;
+        }
+        if (bad) return mission + ": the items required must be a mission's, item classes, and each once.";
     }
     const JsonValue* category = mem(&scene, "category");
     if ((present(category) && num(category) == 0) || (present(category) && missionId == 0)) return mission + ": a category must be a mission's, and not zero.";

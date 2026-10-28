@@ -306,6 +306,7 @@ int main() {
         // World container (world_container / world_container_item, Rasa.NET development b22b4a4d): add one, give it a cipher level and
         // two items, draw its inspector, save, read back (the id given as the table's largest + 1), delete, save.
         if (server.database_->hasTable("world_container")) {
+            const size_t itemRowsBefore = server.database_->loadTable("world_container_item").rows.size();   // other maps' (ec5d1916 ships some)
             server.addServerObject(SelectionKind::Object, ObjectKind::WorldContainer);
             const size_t index = server.selection_.index;
             PlacedObject& o = server.serverContent_.objects[index];
@@ -329,8 +330,65 @@ int main() {
             server.beginEdit();
             server.deleteSelected();
             check(server.saveChanges() && server.database_->loadMap(server.serverContent_.mapContextId).objects.size() == server.serverContent_.objects.size() &&
-                      server.database_->loadTable("world_container_item").rows.empty(),
+                      server.database_->loadTable("world_container_item").rows.size() == itemRowsBefore,
                   "world container and its items deleted again");
+            server.selection_ = Selection{SelectionKind::SpawnPool, 0};
+        }
+
+        // NPC squads (Rasa.NET development ec5d1916): through the editor's own Add - a type, a path of two points, a spawn sending the
+        // type along the path - draw each inspector, save, read back (ids given as the tables' largest + 1), then delete all and save.
+        if (server.database_->hasTable("npc_squad_spawn")) {
+            const size_t typesBefore = server.serverContent_.squadTypes.size(), spawnsBefore = server.serverContent_.squadSpawns.size();
+            const int64_t largestType = server.database_->largestId("npc_squad_type");
+            server.addServerObject(SelectionKind::SquadType, ObjectKind::Footlocker);
+            const int64_t typeId = server.serverContent_.squadTypes.back().id;
+            check(server.selection_.kind == SelectionKind::SquadType && typeId == largestType + 1 && server.serverContent_.squadTypes.back().members.size() == 1,
+                  "a new squad type gets the next id and one member line");
+            server.serverContent_.squadTypes.back().name = "smoke test squad";
+            server.serverContent_.squadTypes.back().members.front().maxCount = 3;
+            frames(editor, device, 2);
+            server.addServerObject(SelectionKind::SquadPath, ObjectKind::Footlocker);
+            const int64_t pathId = server.serverContent_.squadPaths.back().id;
+            check(server.selection_.kind == SelectionKind::SquadPoint, "a new squad path selects its first point");
+            server.addServerObject(SelectionKind::SquadPoint, ObjectKind::Footlocker);       // after the selected point
+            frames(editor, device, 2);
+            for (size_t k = 0; k < server.serverContent_.squadTypes.size(); ++k)
+                if (server.serverContent_.squadTypes[k].id == typeId) server.selection_ = Selection{SelectionKind::SquadType, k};
+            server.addServerObject(SelectionKind::SquadSpawn, ObjectKind::Footlocker);       // sends the selected type
+            SquadSpawn& spawn = server.serverContent_.squadSpawns.back();
+            check(spawn.typeId == typeId, "a new squad spawn sends the selected type");
+            spawn.pathId = pathId;
+            spawn.comment = "smoke test squad";
+            server.contentChanged();
+            frames(editor, device, 3);
+            check(ctx.scene->serverFigurePositions(Selection{SelectionKind::SquadSpawn, server.serverContent_.squadSpawns.size() - 1}).size() == 3,
+                  "the squad spawn draws its three members");
+            check(server.saveChanges(), "squad type, path and spawn save");
+            const WorldContent reloaded = server.database_->loadMap(server.serverContent_.mapContextId);
+            int points = 0;
+            for (const SquadPathPoint& q : reloaded.squadPoints) if (q.pathId == pathId) ++points;
+            bool spawnBack = false;
+            for (const SquadSpawn& p : reloaded.squadSpawns) spawnBack = spawnBack || (p.comment == "smoke test squad" && p.typeId == typeId && p.pathId == pathId);
+            check(reloaded.squadTypes.size() == typesBefore + 1 && points == 2 && spawnBack, "squads read back (type, two points, spawn)");
+            // Delete: the type and path are refused while the spawn uses them; the spawn first, then the path (with its points), then the type.
+            auto select = [&](SelectionKind kind, auto& rows, int64_t id) {
+                for (size_t k = 0; k < rows.size(); ++k) if (rows[k].id == id) server.selection_ = Selection{kind, k};
+            };
+            select(SelectionKind::SquadType, server.serverContent_.squadTypes, typeId);
+            server.deleteSelected();
+            check(server.serverContent_.squadTypes.size() == typesBefore + 1, "a squad type a spawn sends is not deleted");
+            for (size_t k = 0; k < server.serverContent_.squadSpawns.size(); ++k)
+                if (server.serverContent_.squadSpawns[k].comment == "smoke test squad") server.selection_ = Selection{SelectionKind::SquadSpawn, k};
+            server.deleteSelected();
+            select(SelectionKind::SquadPath, server.serverContent_.squadPaths, pathId);
+            frames(editor, device, 2);
+            server.deleteSelected();
+            select(SelectionKind::SquadType, server.serverContent_.squadTypes, typeId);
+            server.deleteSelected();
+            const WorldContent after = server.saveChanges() ? server.database_->loadMap(server.serverContent_.mapContextId) : WorldContent{};
+            int left = 0;
+            for (const SquadPathPoint& q : after.squadPoints) if (q.pathId == pathId) ++left;
+            check(after.squadTypes.size() == typesBefore && after.squadSpawns.size() == spawnsBefore && left == 0, "squads deleted again");
             server.selection_ = Selection{SelectionKind::SpawnPool, 0};
         }
 
@@ -1981,6 +2039,84 @@ int main() {
                     text.revertChanges();
                 }
             }
+        }
+
+        // Navmesh workspace: build Concordia's navmesh with Rasa.NavMesh's defaults, run the path test at Alia Das on the built and the
+        // server mesh, save .nav / .cover into the output folder and read the .nav back.
+        {
+            NavMeshWorkspace& nav = *editor.navmesh_;
+            editor.setActive(&nav);
+            frames(editor, device, 3);
+            nav.settings = rasaNavMeshDefaults();
+            // Exclude the 20 map objects nearest the Alia Das waypoint (they go in as obstacles).
+            std::vector<std::pair<float, size_t>> near;
+            for (size_t k = 0; k < ctx.map->map.entities.size(); ++k) {
+                const tr::Vec3& p = ctx.map->map.entities[k].location;
+                near.push_back({(p.x - 807.0f) * (p.x - 807.0f) + (p.z - 391.0f) * (p.z - 391.0f), k});
+            }
+            std::sort(near.begin(), near.end());
+            for (size_t k = 0; k < 20 && k < near.size(); ++k) nav.setExcluded(near[k].second, true);
+            check(nav.excluded.size() == 20 && nav.isExcluded(near[0].second), "20 map objects excluded");
+            frames(editor, device, 2);
+            nav.startBuild();
+            check(nav.building(), "navmesh build starts");
+            for (int k = 0; k < 6000 && nav.building(); ++k) frames(editor, device, 1);
+            check(nav.hasResult() && nav.result()->polygons > 1000 && nav.result()->failedTiles == 0, "Concordia navmesh built");
+            const float start[3] = {807.2f, 294.6f, 391.2f}, end[3] = {768.0f, 296.0f, 378.0f};
+            std::copy(start, start + 3, nav.pathStart);
+            std::copy(end, end + 3, nav.pathEnd);
+            nav.runPaths();
+            check(nav.builtPath.found && nav.builtPath.complete, "a path across Alia Das on the built navmesh");
+            // A brush stroke: erase across the path's middle - only its tiles are built again, the path goes round; undo / redo.
+            {
+                const size_t polygons = nav.result()->polygons;
+                const float length = nav.builtPath.length;
+                auto settle = [&]() { for (int k = 0; k < 3000 && (nav.building() || nav.patchPending()); ++k) frames(editor, device, 1); };
+                NavBrushStroke erase;
+                erase.erase = true;
+                erase.radius = 5.0f;
+                erase.height = 3.0f;
+                erase.dabs = {tr::Vec3{787.6f, 295.3f, 384.6f}};
+                nav.addStroke(erase);
+                settle();
+                check(nav.hasResult() && nav.result()->tilesRebuilt > 0 && nav.result()->tilesRebuilt < 10 && nav.result()->polygons != polygons,
+                      "an erase stroke rebuilds only its tiles");
+                nav.runPaths();
+                check(nav.builtPath.found && nav.builtPath.length > length + 0.5f, "the path goes round the erased circle");
+                nav.undoStroke();
+                settle();
+                check(nav.strokes.empty() && nav.hasResult() && nav.result()->polygons == polygons, "undo puts the navmesh back");
+                nav.redoStroke();
+                settle();
+                check(nav.strokes.size() == 1 && nav.hasResult() && nav.result()->polygons != polygons, "redo erases again");
+                nav.runPaths();
+            }
+            frames(editor, device, 3);
+            const std::string folder = outputPath("navmesh");
+            std::string message;
+            check(nav.save(folder, message), "navmesh saved");
+            try {
+                const tr::NavMesh back = tr::readNavMeshFile(folder + "/adv_foreas_concordia_wilderness.nav");
+                check(back.polyCount() == nav.result()->polygons, "saved .nav reads back with every polygon");
+            } catch (const std::exception&) {
+                check(false, "saved .nav reads back with every polygon");
+            }
+            std::ifstream cover(folder + "/adv_foreas_concordia_wilderness.cover", std::ios::binary);
+            unsigned char magic[2] = {};
+            cover.read(reinterpret_cast<char*>(magic), 2);
+            check(magic[0] == 0x1f && magic[1] == 0x8b, "saved .cover is gzip");
+            check(nav.input_ && nav.input_->excludedEntities == 20 && nav.input_->obstacleTriangles > 0, "excluded objects fed as obstacles");
+            const std::set<uint64_t> before = nav.excluded;
+            nav.excluded.clear();
+            std::string loaded;
+            check(nav.loadExclusions(nav.exclusionsFile(folder), loaded) && nav.excluded == before, "navexclude.json reads back the exclusions");
+            nav.exclusionsChanged();
+            nav.strokes.clear();
+            check(nav.loadStrokes(nav.strokesFile(folder), loaded) && nav.strokes.size() == 1 && nav.strokes[0].erase &&
+                      nav.strokes[0].dabs.size() == 1 && std::fabs(nav.strokes[0].dabs[0].x - 787.6f) < 1e-3f,
+                  "navpaint.json reads back the brush strokes");
+            nav.clearStrokes();
+            for (int k = 0; k < 3000 && (nav.building() || nav.patchPending()); ++k) frames(editor, device, 1);
         }
 
         // Back to server: its selection and options survive the switch.

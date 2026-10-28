@@ -57,16 +57,28 @@ struct NavOffMeshConnection {
     uint32_t userId = 0;
 };
 
+// A bounding-volume tree node: quantized bounds (in the tile's bvQuantFactor units from its bmin), i = the polygon index for a
+// leaf, minus the escape index for an inner node. Held as int32 (the 0x8809 tiles' width; older tiles store u16).
+struct NavBvNode {
+    int32_t bmin[3] = {}, bmax[3] = {};
+    int32_t i = 0;
+};
+
 struct NavTile {
     uint64_t ref = 0;
     int32_t x = 0, y = 0, layer = 0;
+    int32_t userId = 0;
+    int32_t maxLinkCount = 0;                  // Detour's link pool size for the tile (header field; links themselves are runtime)
+    int32_t offMeshBase = 0;                   // index of the first off-mesh connection polygon
     float walkableHeight = 0, walkableRadius = 0, walkableClimb = 0;
+    float bvQuantFactor = 0;
     Bounds bounds;
     std::vector<Vec3> verts;
     std::vector<NavPoly> polys;
     std::vector<NavDetailMesh> detailMeshes;
     std::vector<Vec3> detailVerts;
     std::vector<uint8_t> detailTris;           // 4 per triangle: three vertex indices and edge flags
+    std::vector<NavBvNode> bvNodes;
     std::vector<NavOffMeshConnection> offMeshConnections;
 };
 
@@ -82,6 +94,14 @@ struct NavMesh {
 // Reads a .nav file; throws std::runtime_error on anything it cannot read.
 NavMesh readNavMesh(const std::vector<uint8_t>& bytes);
 NavMesh readNavMeshFile(const std::string& path);
+
+// Writes a navmesh set as DotRecast 2026.3.1's DtMeshSetWriter does for Rasa.NavMesh (little-endian, set version 0x8802 with
+// maxVertsPerPoly, every tile as version 0x8809: no firstLink, no links, int32 bv nodes; a tile's dataSize = the bytes written for
+// it). Reading a shipped Rasa.NET .nav and writing it back gives the same bytes (viewport_test RASA_NAVROUNDTRIP).
+std::vector<uint8_t> writeNavMesh(const NavMesh& mesh);
+// The tile ref DotRecast's DtNavMesh gives the tile in slot `index` of a freshly made mesh (salt 1, 64-bit refs: salt << 48 |
+// index << 20), as written in every shipped .nav.
+uint64_t navTileRef(uint32_t index);
 
 // The triangles of a polygon's detail mesh, as world positions (three per triangle).
 void navPolyTriangles(const NavTile& tile, size_t polyIndex, std::vector<Vec3>& out);

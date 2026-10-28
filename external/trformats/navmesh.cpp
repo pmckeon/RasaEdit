@@ -56,22 +56,23 @@ NavTile readTile(Reader& in, int32_t maxVertsPerPoly) {
     t.x = in.i32();
     t.y = in.i32();
     t.layer = in.i32();
-    in.i32();                                            // userId
+    t.userId = in.i32();
     const uint32_t polyCount = count(in.i32(), "polygon");
     const uint32_t vertCount = count(in.i32(), "vertex");
     const uint32_t maxLinkCount = count(in.i32(), "link");
+    t.maxLinkCount = int32_t(maxLinkCount);
     const uint32_t detailMeshCount = count(in.i32(), "detail mesh");
     const uint32_t detailVertCount = count(in.i32(), "detail vertex");
     const uint32_t detailTriCount = count(in.i32(), "detail triangle");
     const uint32_t bvNodeCount = count(in.i32(), "bv node");
     const uint32_t offMeshConCount = count(in.i32(), "off-mesh connection");
-    in.i32();                                            // offMeshBase
+    t.offMeshBase = in.i32();
     t.walkableHeight = in.f32();
     t.walkableRadius = in.f32();
     t.walkableClimb = in.f32();
     t.bounds.min = in.vec3();
     t.bounds.max = in.vec3();
-    in.f32();                                            // bvQuantFactor
+    t.bvQuantFactor = in.f32();
     t.verts.resize(vertCount);
     for (Vec3& v : t.verts) v = in.vec3();
     t.polys.resize(polyCount);
@@ -105,7 +106,17 @@ NavTile readTile(Reader& in, int32_t maxVertsPerPoly) {
     for (Vec3& v : t.detailVerts) v = in.vec3();
     t.detailTris.resize(size_t(detailTriCount) * 4);
     for (uint8_t& b : t.detailTris) b = in.get<uint8_t>();
-    in.skip(size_t(bvNodeCount) * (version < kTileVersion32BitBvTree ? 6 * 2 + 4 : 6 * 4 + 4));
+    t.bvNodes.resize(bvNodeCount);
+    for (NavBvNode& n : t.bvNodes) {
+        if (version < kTileVersion32BitBvTree) {
+            for (int32_t& v : n.bmin) v = in.get<uint16_t>();
+            for (int32_t& v : n.bmax) v = in.get<uint16_t>();
+        } else {
+            for (int32_t& v : n.bmin) v = in.i32();
+            for (int32_t& v : n.bmax) v = in.i32();
+        }
+        n.i = in.i32();
+    }
     t.offMeshConnections.resize(offMeshConCount);
     for (NavOffMeshConnection& c : t.offMeshConnections) {
         c.start = in.vec3();
@@ -163,6 +174,100 @@ NavMesh readNavMeshFile(const std::string& path) {
     if (!file) throw FormatError("cannot open " + path);
     const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     return readNavMesh(bytes);
+}
+
+uint64_t navTileRef(uint32_t index) { return (uint64_t(1) << 48) | (uint64_t(index) << 20); }
+
+namespace {
+class Writer {
+public:
+    std::vector<uint8_t> bytes;
+    template <typename T> void put(T v) {
+        const size_t at = bytes.size();
+        bytes.resize(at + sizeof(T));
+        std::memcpy(bytes.data() + at, &v, sizeof(T));
+    }
+    void i32(int32_t v) { put(v); }
+    void f32(float v) { put(v); }
+    void vec3(const Vec3& v) { f32(v.x); f32(v.y); f32(v.z); }
+};
+
+void writeTile(Writer& w, const NavTile& t, int32_t maxVertsPerPoly) {
+    w.i32(kTileMagic);
+    w.i32(kTileVersion32BitBvTree);
+    w.i32(t.x);
+    w.i32(t.y);
+    w.i32(t.layer);
+    w.i32(t.userId);
+    w.i32(int32_t(t.polys.size()));
+    w.i32(int32_t(t.verts.size()));
+    w.i32(t.maxLinkCount);
+    w.i32(int32_t(t.detailMeshes.size()));
+    w.i32(int32_t(t.detailVerts.size()));
+    w.i32(int32_t(t.detailTris.size() / 4));
+    w.i32(int32_t(t.bvNodes.size()));
+    w.i32(int32_t(t.offMeshConnections.size()));
+    w.i32(t.offMeshBase);
+    w.f32(t.walkableHeight);
+    w.f32(t.walkableRadius);
+    w.f32(t.walkableClimb);
+    w.vec3(t.bounds.min);
+    w.vec3(t.bounds.max);
+    w.f32(t.bvQuantFactor);
+    for (const Vec3& v : t.verts) w.vec3(v);
+    for (const NavPoly& p : t.polys) {
+        for (int32_t j = 0; j < maxVertsPerPoly; ++j) w.put<uint16_t>(j < 6 ? p.verts[j] : 0);
+        for (int32_t j = 0; j < maxVertsPerPoly; ++j) w.put<uint16_t>(j < 6 ? p.neighbours[j] : 0);
+        w.put<uint16_t>(p.flags);
+        w.put<uint8_t>(p.vertCount);
+        w.put<uint8_t>(p.areaAndType);
+    }
+    for (const NavDetailMesh& d : t.detailMeshes) {
+        w.i32(int32_t(d.vertBase));
+        w.i32(int32_t(d.triBase));
+        w.put<uint8_t>(d.vertCount);
+        w.put<uint8_t>(d.triCount);
+    }
+    for (const Vec3& v : t.detailVerts) w.vec3(v);
+    for (uint8_t b : t.detailTris) w.put<uint8_t>(b);
+    for (const NavBvNode& n : t.bvNodes) {
+        for (int32_t v : n.bmin) w.i32(v);
+        for (int32_t v : n.bmax) w.i32(v);
+        w.i32(n.i);
+    }
+    for (const NavOffMeshConnection& c : t.offMeshConnections) {
+        w.vec3(c.start);
+        w.vec3(c.end);
+        w.f32(c.radius);
+        w.put<uint16_t>(c.poly);
+        w.put<uint8_t>(c.flags);
+        w.put<uint8_t>(c.side);
+        w.i32(int32_t(c.userId));
+    }
+}
+}  // namespace
+
+std::vector<uint8_t> writeNavMesh(const NavMesh& mesh) {
+    Writer w;
+    w.i32(kSetMagic);
+    w.i32(kSetVersionRecast4j);
+    w.i32(int32_t(mesh.tiles.size()));
+    w.vec3(mesh.origin);
+    w.f32(mesh.tileWidth);
+    w.f32(mesh.tileHeight);
+    w.i32(mesh.maxTiles);
+    w.i32(mesh.maxPolys);
+    w.i32(mesh.maxVertsPerPoly);
+    for (const NavTile& t : mesh.tiles) {
+        w.put<uint64_t>(t.ref);
+        const size_t sizeAt = w.bytes.size();
+        w.i32(0);
+        const size_t start = w.bytes.size();
+        writeTile(w, t, mesh.maxVertsPerPoly);
+        const int32_t size = int32_t(w.bytes.size() - start);
+        std::memcpy(w.bytes.data() + sizeAt, &size, sizeof size);
+    }
+    return std::move(w.bytes);
 }
 
 void navPolyTriangles(const NavTile& tile, size_t polyIndex, std::vector<Vec3>& out) {

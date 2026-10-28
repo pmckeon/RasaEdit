@@ -48,7 +48,7 @@ struct SpawnPool {
     int64_t id = 0;
     int32_t mode = 0;
     int32_t animType = 0;
-    int32_t respawnTime = 0;
+    int32_t respawnTime = 0;           // spawnpool.respown_time: TENTHS of a second (Rasa.NET SpawnPoolManager x 100 ms)
     tr::Vec3 position;
     float rotation = 0;
     int32_t mapContextId = 0;
@@ -104,6 +104,60 @@ struct PoolDraw {
     int64_t poolId = 0;
     int32_t count = 0;
 };
+// NPC squads (Rasa.NET upstream Managers/NpcSquads + NpcSquadEntries, ec5d1916): squads that walk a route in formation.
+//  - npc_squad_type + npc_squad_member: what a squad is made of - lines of creature rows, each drawn min..max each time it is sent,
+//    in slot order (the first creature of the first line leads), at most 12 in all (NpcSquads.MaxMembers); how it stands (formation 0
+//    wedge, 1 column, 2 line abreast; spacing in metres, 0 = 3); how far its members look for a fight (0 = each creature's own range).
+//    Not per map: every type is loaded with each map (like wormhole locks).
+//  - npc_squad_path + npc_squad_path_point: a route on one map - points the leader goes to in step order across the navmesh, each
+//    with a stand (pause_ms), a run flag and its own engage range (0 = the type's); mode 0 round again from the first, 1 back the way
+//    it came, 2 stop at the end and hold.
+//  - npc_squad_spawn: a squad of a type at a place, facing a way (yaw radians), walking a path (0 = holding the place), sent again
+//    respawn_seconds (at least 10) after the last of it falls; arrival 0 there at once, 1 teleporting in one after another; enabled.
+// Ids are given by whoever makes the row (the editor: the largest + 1), not the database. Points / members are keyed (path, step) /
+// (type, slot). The server leaves out a member of a missing type and a point of a missing path (logged).
+struct SquadMember {
+    int32_t slot = 0;
+    int32_t creatureId = 0;
+    int32_t minCount = 1, maxCount = 1;   // bytes
+};
+struct SquadType {
+    int64_t id = 0;
+    std::string name;                     // varchar(64)
+    int32_t formation = 0;                // 0 wedge, 1 column, 2 line
+    double spacing = 3;                   // metres; 0 = 3 (NpcSquads.DefaultSpacing)
+    double engageRange = 0;               // metres; 0 = each creature's own aggro range
+    std::vector<SquadMember> members;     // sorted by slot
+};
+struct SquadPath {
+    int64_t id = 0;
+    std::string name;                     // varchar(64)
+    int32_t mode = 0;                     // 0 loop, 1 back, 2 once (stop and hold)
+};
+struct SquadPathPoint {
+    int64_t pathId = 0;
+    int32_t step = 0;
+    tr::Vec3 position;
+    int32_t pauseMs = 0;
+    bool run = false;                     // npc_squad_path_point.run (later migration; false without the column)
+    double engageRange = 0;               // engage_range (later migration); 0 = the type's
+};
+struct SquadSpawn {
+    int64_t id = 0;
+    int64_t typeId = 0;
+    int64_t pathId = 0;                   // 0 = holds the place
+    tr::Vec3 position;
+    float rotation = 0;
+    int32_t respawnSeconds = 120;         // NpcSquads.DefaultRespawnSeconds; the server waits at least 10
+    int32_t arrival = 0;                  // 0 there at once, 1 teleports in (npc_squad_spawn.arrival, later migration)
+    bool enabled = true;
+    std::string comment;                  // varchar(64)
+};
+const char* squadFormationName(int32_t formation);
+const char* squadPathModeName(int32_t mode);
+// The place's offset from the leader (NpcSquads.Offset): x across (to his right), y ahead, in metres. Place 0 is the leader.
+void squadPlaceOffset(int32_t formation, float spacing, int place, float& across, float& ahead);
+
 // local_teleporter_link (Rasa.NET upstream LocalTeleporterLinkEntry / DynamicObjectManager.LoadLocalTeleporterLinks): where a local
 // teleporter (a teleporter row of type 1) sends whoever steps within 2 m of it - another local teleporter on the same map, arriving
 // 1 m above it with its rotation. One row a way (key: from). The server drops a row that is not from one local teleporter to a
@@ -125,6 +179,9 @@ struct Creature {
     int32_t walkSpeed = 0;
     // creature.action1..action8: creature_action ids (0 = none).
     int32_t action1 = 0, action2 = 0, action3 = 0, action4 = 0, action5 = 0, action6 = 0, action7 = 0, action8 = 0;
+    // creature_scale (Rasa.NET upstream CreatureScaleEntry, ec5d1916): the size of its body as a factor of its model's; the client
+    // sizes the model with it (Recv_BodyAttributes scale, body.SetScale) and plays its walk at 1 / scale of its speed. 1 without a row.
+    float scale = 1.0f;
 };
 int32_t creatureAction(const Creature& creature, int index);   // index 0-7
 int32_t& creatureAction(Creature& creature, int index);
@@ -357,6 +414,10 @@ struct CreatureDefinition {
     // (generated.client.bark / barklanguage) this creature row says now and then - one of them, all alike, at a time drawn within
     // 10 minutes on half the draws and 10 - 30 minutes on the other, to everyone around. None: it never barks. Key (creature, bark).
     std::vector<int32_t> barks;                      // bark ids, ascending
+    // creature_scale (ec5d1916): its own row, scale above 0; none = 1.0 (the model's own size). A table rather than a creature column
+    // (Rasa.NET: earlier migrations' preloaders insert creature by its entity's columns).
+    bool hasScale = false;
+    double scale = 1.0;
 };
 
 struct ItemTemplateInfo {                            // itemtemplate + itemtemplate_itemclass (read-only)
@@ -370,7 +431,8 @@ bool sameCreatureDefinition(const CreatureDefinition& a, const CreatureDefinitio
 // a control point; the key is all three columns. kind 1: object = a spawn pool of the Bane garrison (stands there while they hold
 // it), 2: a spawn pool of the AFS garrison (medic, banker, vendors, soldiers), 3: the teleporter row of its hospital, 4: of its
 // waypoint, 5: a creature row that counts as a boss of its garrison, 6: the footlocker row of its clan lockbox (one a point; on the
-// point's map). The server finds a pool / teleporter by one point (the last link wins). Shipped: hospitals are type-5
+// point's map), 7 (2026-10-27, upstream ec5d1916): an AFS service NPC pool (vendors, trainers ...) that appears only while the AFS hold
+// the point - overriding the server's nearest-point rule (ControlPoints.ServicePointOf). The server finds a pool / teleporter by one point (the last link wins). Shipped: hospitals are type-5
 // teleporters, waypoints type 2.
 struct ControlPointLink {
     int64_t controlPointId = 0;
@@ -410,6 +472,12 @@ struct WorldContent {
     std::vector<ControlPointLink> controlPointLinks;   // of this map's control points (empty on worlds without the table)
     std::vector<MapMarkerBinding> mapMarkers;          // map_marker rows of this map (empty on worlds without the table)
     std::vector<LocalTeleporterLink> localTeleporterLinks;   // rows from this map's teleporters (empty on worlds without the table)
+    // NPC squads (empty on worlds without the npc_squad_* tables): every type (not per map), this map's paths and spawns, and the paths'
+    // points sorted by path then step.
+    std::vector<SquadType> squadTypes;
+    std::vector<SquadPath> squadPaths;
+    std::vector<SquadPathPoint> squadPoints;
+    std::vector<SquadSpawn> squadSpawns;
 };
 
 // A database value as SQLite stores it (dynamic typing kept), for tables edited generically (missions).
@@ -539,6 +607,10 @@ public:
     // Schema checks (the Rasa.NET world schema grows with upstream development; newer tables / columns are optional).
     bool hasTable(const std::string& table) const;
     bool hasColumn(const std::string& table, const std::string& column) const;
+    // The table's largest id (0 when empty or absent): for rows whose id the maker gives (npc_squad_*).
+    int64_t largestId(const std::string& table) const;
+    // npc_squad_spawn rows of a squad type on maps other than the given one (types are database-wide; the editor loads one map's spawns).
+    int64_t squadSpawnsElsewhere(int64_t typeId, int32_t mapContextId) const;
 
 private:
     bool requireColumns(const std::string& table, std::initializer_list<const char*> columns);
@@ -577,6 +649,7 @@ private:
     std::unordered_map<int32_t, int32_t> vendorPrices_;
     std::unordered_map<int32_t, std::vector<int32_t>> vendorItems_;
     std::unordered_map<int32_t, std::vector<int32_t>> barks_;               // npc_bark: creature id -> bark ids, ascending
+    std::unordered_map<int32_t, double> scales_;                            // creature_scale: creature id -> scale
     std::unordered_map<int32_t, ItemTemplateInfo> itemTemplates_;
     std::unordered_map<int32_t, int32_t> creatureBattlecries_;              // creature_battlecry scope 2: creature id -> package
     std::map<int32_t, int32_t> classBattlecries_;                            // scope 1: class id -> package

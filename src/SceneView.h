@@ -5,6 +5,7 @@
 #include "ParticleSim.h"
 #include "Renderer.h"
 #include "assetlibrary.h"
+#include "navmesh.h"
 #include "sky.h"
 #include "WorldDatabase.h"
 
@@ -15,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -40,7 +42,8 @@ struct ViewCamera {
 };
 
 // What is selected: a map entity (.map file) or a server object (World database).
-enum class SelectionKind : uint8_t { None, MapEntity, SpawnPool, Teleporter, MapLink, Region, MissionArea, Object, Arrival, PatrolStep, WormholeLock, MapLight, AudioEmitter };
+enum class SelectionKind : uint8_t { None, MapEntity, SpawnPool, Teleporter, MapLink, Region, MissionArea, Object, Arrival, PatrolStep, WormholeLock, MapLight, AudioEmitter,
+                                      SquadSpawn, SquadPoint, SquadPath, SquadType };
 
 struct Selection {
     SelectionKind kind = SelectionKind::None;
@@ -336,6 +339,14 @@ public:
     // Loads the navmesh now if it is not loaded yet (the first draw with showNavMesh does this too).
     void loadNavMesh();
     size_t navMeshTilesDrawn() const { return navTilesDrawn_; }
+    // A navmesh built in the editor (the Navmesh workspace), drawn while showBuiltNavMesh is on, coloured as the server layer. nullptr clears it. Paths (setNavPaths) are drawn with it: each a line through its
+    // corners in its colour, a 0.4 m box at each end.
+    void setBuiltNavMesh(const tr::NavMesh* mesh);
+    bool showBuiltNavMesh = false;
+    void setNavPaths(const std::vector<std::vector<tr::Vec3>>& paths, const std::vector<Vec4f>& colours);
+    // Map entities (indices) excluded from the navmesh (the Navmesh workspace): each drawn as its box outline in
+    // markerColour::navExcluded (depth-tested, unlit). nullptr = none.
+    const std::set<size_t>* navExcludedEntities = nullptr;
     int32_t entityUseState(size_t entityIndex) const { return entityIndex < placements_.size() ? placements_[entityIndex].useState : -1; }
     // The client's string table (an FX emitter names its package by string id); call before setServerContent.
     // Also resolves the map entities' particle attaches (Placement::mapParticles), which name string table ids.
@@ -486,6 +497,8 @@ public:
     double queueSectionMs(int section) const { return section >= 0 && section < 6 ? queueSectionMs_[section] : section == 6 ? queueTerrainMs_ : 0.0; }   // 6: terrain alone (part of 0)   // pieces drawn in the fade band's forward mode this frame
     size_t drawnClutter() const { return drawnClutter_; }
     size_t clutterInstances() const;             // in the cells currently built
+    // The positions of the figures / markers that select this server object (a spawn pool's or squad spawn's figures; tests).
+    std::vector<tr::Vec3> serverFigurePositions(const Selection& selection) const;
 
 private:
     struct Model;
@@ -1105,6 +1118,17 @@ private:
     std::string navMeshStatus_;
     bool navMeshLoaded_ = false;
     std::vector<NavTileMesh> navTiles_;
+    std::vector<NavTileMesh> builtNavTiles_;
+    struct NavPathMesh {
+        GpuMesh line;
+        tr::Vec3 start, end;
+        Vec4f colour;
+    };
+    std::vector<NavPathMesh> navPaths_;
+    // The surface (detail triangles, 5 cm up) and outline meshes of a navmesh's tiles; returns its triangle count.
+    size_t makeNavTileMeshes(const tr::NavMesh& mesh, std::vector<NavTileMesh>& out);
+    void drawNavTiles(const std::vector<NavTileMesh>& tiles, const Vec4f& ground, const Vec4f& underground, float maxDistance2, size_t& drawn,
+                      const std::function<bool(const tr::Vec3&, float)>& visible);
     size_t navTilesDrawn_ = 0;
     size_t modelsLoaded_ = 0;
     size_t modelsFailed_ = 0;

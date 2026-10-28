@@ -38,8 +38,8 @@ def shareable_scripted(c):         # a scripted assignment made shareable withou
     c.execute('update mission_content_definition set shareable=1 where mission_id=1407 and enabled=1')
 
 
-def public_spawn_missing(c):       # the public encounter's spawn pool deleted
-    c.execute('delete from spawnpool where id=630001')
+def public_spawn_missing(c):       # the public encounter's spawn pool deleted (Ranger Milpas, mission 1390; 1407's ranger is a personal actor since ec5d1916)
+    c.execute('delete from spawnpool where id=630010')
 
 
 def dialogue_branch(c):            # a choice topic's transition removed

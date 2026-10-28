@@ -21,6 +21,8 @@ inline const Vec4f emitter{1.0f, 0.45f, 0.55f, 1};             // FX emitters (m
 inline const Vec4f worldContainer{0.95f, 0.7f, 0.25f, 1};       // world containers (world_container): lootable crates, lockers, corpses
 inline const Vec4f arrival{0.8f, 0.15f, 0.2f, 1};              // spawn arrival points (dropship pads, Bane teleporters)
 inline const Vec4f patrol{0.1f, 0.75f, 0.6f, 1};                // spawn pool patrol steps and the circuit between them
+inline const Vec4f squadSpawn{0.95f, 0.35f, 0.1f, 1};          // NPC squad spawns (npc_squad_spawn): the squad's figures in formation
+inline const Vec4f squadPoint{0.3f, 0.55f, 1.0f, 1};           // NPC squad path points and the route between them
 inline const Vec4f mapLink{1.0f, 0.35f, 0.85f, 1};             // map links (enabled)
 inline const Vec4f mapScreenMarker{1.0f, 0.75f, 0.88f, 1};     // the client's map-screen markers (uimapmarker), line to the object bound to it
 inline const Vec4f mapScreenMarkerUnbound{0.6f, 0.5f, 0.56f, 1};   // ... with no object bound (no state sent for it)
@@ -34,7 +36,8 @@ inline const Vec4f sound{1.0f, 0.6f, 0.9f, 1};                 // map sound emit
 inline const Vec4f collision{0.0f, 0.85f, 1.0f, 1};            // collision the game uses (walkable surfaces), Collision toggle
 inline const Vec4f collisionDropped{1.0f, 0.2f, 0.2f, 1};      // a walkable surface the game drops (no WSName / map flag)
 inline const Vec4f collisionIgnored{0.6f, 0.6f, 0.6f, 1};      // box / sphere volumes: not collided with on map objects
-inline const Vec4f navMesh{0.35f, 1.0f, 0.3f, 1};              // the server's navmesh (Navmesh toggle): walkable polygons
+inline const Vec4f navMesh{0.35f, 1.0f, 0.3f, 1};              // navmesh walkable polygons (the server layer and the Navmesh workspace)
+inline const Vec4f navExcluded{1.0f, 0.35f, 0.2f, 1};          // map entities excluded from the navmesh (Navmesh workspace): NPCs go around them
 inline const Vec4f navMeshUnderground{0.75f, 0.35f, 1.0f, 1};  // navmesh polygons flagged underground (caves, tunnels)
 inline const Vec4f gotoPoint{1.0f, 1.0f, 1.0f, 1};              // the point the viewport's Go to jumped to
 inline const Vec4f entityModel{0.92f, 0.92f, 0.92f, 0.8f};     // overview: map entity with a model

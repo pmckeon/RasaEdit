@@ -70,6 +70,21 @@ public:
     virtual bool& snapToGround() = 0;
 };
 
+// A brush tool in the viewport (the Navmesh workspace's paint / erase). While active() the left button paints instead of picking:
+// dab() for each surface point under the cursor while it is held, endStroke() on release; Ctrl+wheel changes the radius. The panel
+// draws the brush's ring on the surface under the cursor, and the current stroke's dabs.
+class ViewportBrush {
+public:
+    virtual ~ViewportBrush() = default;
+    virtual bool active() const = 0;
+    virtual float radius() const = 0;
+    virtual void setRadius(float r) = 0;
+    virtual ImU32 colour() const = 0;
+    virtual void dab(const tr::Vec3& point) = 0;
+    virtual void endStroke() = 0;
+    virtual const std::vector<tr::Vec3>* strokeDabs() const = 0;    // the stroke being drawn (nullptr: none)
+};
+
 // Per-workspace viewport layers; everything else about the view is shared (EditorContext::view).
 struct ViewportOptions {
     bool showServer = false;
@@ -82,6 +97,7 @@ public:
     // serverControls: show the server layer toggles and the snap option in the toolbar.
     explicit ViewportPanel(bool serverControls) : serverControls_(serverControls) {}
     ViewportOptions options;
+    ViewportBrush* brush = nullptr;                  // a brush tool (nullptr: none)
     // Draws the panel. pickEntities / pickServer choose what a click selects; hooks may be nullptr.
     void draw(EditorContext& ctx, const char* title, Selection& selection, bool pickEntities, bool pickServer, ViewportEditHooks* hooks);
     // Records the scene into the frame's command buffer if the panel was drawn this frame.
@@ -102,6 +118,7 @@ private:
     bool raiseWindow_ = false;
     bool dragCandidate_ = false;
     bool dragging_ = false;
+    bool brushing_ = false;
     tr::Vec3 dragOffset_;
     float dragY_ = 0;
 };

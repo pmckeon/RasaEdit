@@ -1301,6 +1301,9 @@ SceneView::~SceneView() {
         for (GpuMesh* m : {&c.second.used, &c.second.usedEdges, &c.second.dropped, &c.second.droppedEdges, &c.second.ignored}) renderer_->destroyMesh(*m);
     for (NavTileMesh& t : navTiles_)
         for (GpuMesh* m : {&t.ground, &t.underground, &t.edges, &t.outerEdges}) renderer_->destroyMesh(*m);
+    for (NavTileMesh& t : builtNavTiles_)
+        for (GpuMesh* m : {&t.ground, &t.underground, &t.edges, &t.outerEdges}) renderer_->destroyMesh(*m);
+    for (NavPathMesh& p : navPaths_) renderer_->destroyMesh(p.line);
     renderer_->destroyMesh(arrow_);
     renderer_->destroyMesh(pole_);
     for (auto& m : models_)
@@ -3757,6 +3760,44 @@ void SceneView::loadNavMesh() {
         navMeshStatus_ = std::string("could not read ") + navMeshPath_ + ": " + e.what();
         return;
     }
+    const size_t triangles = makeNavTileMeshes(mesh, navTiles_);
+    char text[160];
+    std::snprintf(text, sizeof text, "%zu tiles, %zu polygons, %zu triangles", mesh.tiles.size(), mesh.polyCount(), triangles);
+    navMeshStatus_ = navMeshPath_ + ": " + text;
+}
+
+void SceneView::setBuiltNavMesh(const tr::NavMesh* mesh) {
+    for (NavTileMesh& t : builtNavTiles_)
+        for (GpuMesh* m : {&t.ground, &t.underground, &t.edges, &t.outerEdges}) renderer_->destroyMesh(*m);
+    builtNavTiles_.clear();
+    if (mesh) makeNavTileMeshes(*mesh, builtNavTiles_);
+}
+
+void SceneView::setNavPaths(const std::vector<std::vector<tr::Vec3>>& paths, const std::vector<Vec4f>& colours) {
+    for (NavPathMesh& p : navPaths_) renderer_->destroyMesh(p.line);
+    navPaths_.clear();
+    for (size_t i = 0; i < paths.size(); ++i) {
+        const std::vector<tr::Vec3>& path = paths[i];
+        if (path.empty()) continue;
+        NavPathMesh m;
+        m.start = path.front();
+        m.end = path.back();
+        m.colour = i < colours.size() ? colours[i] : Vec4f{1, 1, 1, 1};
+        std::vector<MeshVertex> verts;
+        std::vector<uint32_t> idx;
+        for (const tr::Vec3& p : path) {
+            MeshVertex v;
+            v.positionX = p.x; v.positionY = p.y + 0.15f; v.positionZ = p.z;     // a little above the mesh's own overlay
+            v.normalY = 1;
+            verts.push_back(v);
+        }
+        for (uint32_t k = 1; k < verts.size(); ++k) idx.insert(idx.end(), {k - 1, k});
+        if (!idx.empty()) m.line = renderer_->createMesh(verts, idx, true);
+        navPaths_.push_back(m);
+    }
+}
+
+size_t SceneView::makeNavTileMeshes(const tr::NavMesh& mesh, std::vector<NavTileMesh>& out) {
     // Lifted 5 cm so the overlay does not fight the surface it lies on (the detail mesh follows the ground within Rasa.NavMesh's
     // sample error, a few centimetres either way).
     const float lift = 0.05f;
@@ -3803,11 +3844,26 @@ void SceneView::loadNavMesh() {
         if (!undergroundIdx.empty()) t.underground = renderer_->createMesh(undergroundVerts, undergroundIdx, false);
         if (!edgeIdx.empty()) t.edges = renderer_->createMesh(lineVerts, edgeIdx, true);
         if (!outerIdx.empty()) t.outerEdges = renderer_->createMesh(lineVerts, outerIdx, true);
-        navTiles_.push_back(t);
+        out.push_back(t);
     }
-    char text[160];
-    std::snprintf(text, sizeof text, "%zu tiles, %zu polygons, %zu triangles", mesh.tiles.size(), mesh.polyCount(), triangles);
-    navMeshStatus_ = navMeshPath_ + ": " + text;
+    return triangles;
+}
+
+void SceneView::drawNavTiles(const std::vector<NavTileMesh>& tiles, const Vec4f& ground, const Vec4f& underground, float maxDistance2, size_t& drawn,
+                             const std::function<bool(const tr::Vec3&, float)>& visible) {
+    renderer_->clearSkin();
+    const Mat4 identity = identityMatrix();
+    auto scaledColour = [](const Vec4f& c, float k) { return Vec4f{c.x * k, c.y * k, c.z * k, 1}; };
+    for (const NavTileMesh& t : tiles) {
+        const tr::Vec3 d = subtract(t.centre, camera_.position);
+        const float reach = std::sqrt(maxDistance2) + t.radius;
+        if (dot(d, d) > reach * reach || !visible(t.centre, t.radius)) continue;
+        ++drawn;
+        if (t.ground.indexCount) renderer_->drawAdditive(t.ground, identity, scaledColour(ground, 0.18f), nullptr, false, nullptr, 0, true);
+        if (t.underground.indexCount) renderer_->drawAdditive(t.underground, identity, scaledColour(underground, 0.18f), nullptr, false, nullptr, 0, true);
+        if (t.edges.indexCount) renderer_->draw(t.edges, identity, scaledColour(ground, 0.55f), false);
+        if (t.outerEdges.indexCount) renderer_->draw(t.outerEdges, identity, ground, false);
+    }
 }
 
 void SceneView::queueDraws(const Selection& selection) {
@@ -4577,19 +4633,25 @@ void SceneView::queueDraws(const Selection& selection) {
     navTilesDrawn_ = 0;
     if (showNavMesh) {
         loadNavMesh();
-        renderer_->clearSkin();
-        const Mat4 identity = identityMatrix();
-        auto scaledColour = [](const Vec4f& c, float k) { return Vec4f{c.x * k, c.y * k, c.z * k, 1}; };
-        for (const NavTileMesh& t : navTiles_) {
-            const tr::Vec3 d = subtract(t.centre, camera_.position);
-            const float reach = std::sqrt(maxDistance2) + t.radius;
-            if (dot(d, d) > reach * reach || !visible(t.centre, t.radius)) continue;
-            ++navTilesDrawn_;
-            if (t.ground.indexCount) renderer_->drawAdditive(t.ground, identity, scaledColour(markerColour::navMesh, 0.18f), nullptr, false, nullptr, 0, true);
-            if (t.underground.indexCount)
-                renderer_->drawAdditive(t.underground, identity, scaledColour(markerColour::navMeshUnderground, 0.18f), nullptr, false, nullptr, 0, true);
-            if (t.edges.indexCount) renderer_->draw(t.edges, identity, scaledColour(markerColour::navMesh, 0.55f), false);
-            if (t.outerEdges.indexCount) renderer_->draw(t.outerEdges, identity, markerColour::navMesh, false);
+        drawNavTiles(navTiles_, markerColour::navMesh, markerColour::navMeshUnderground, maxDistance2, navTilesDrawn_, visible);
+    }
+    if (navExcludedEntities)
+        for (size_t k : *navExcludedEntities) {
+            if (k >= placements_.size()) continue;
+            const Placement& p = placements_[k];
+            const Mat4 box = p.hasBounds ? p.boxWorld
+                                         : boxMatrix(tr::Bounds{tr::Vec3{p.centre.x - p.radius, p.centre.y - p.radius, p.centre.z - p.radius},
+                                                                tr::Vec3{p.centre.x + p.radius, p.centre.y + p.radius, p.centre.z + p.radius}});
+            renderer_->draw(unitBoxLines_, box, markerColour::navExcluded, false);
+        }
+    if (showBuiltNavMesh) {
+        size_t drawn = 0;
+        drawNavTiles(builtNavTiles_, markerColour::navMesh, markerColour::navMeshUnderground, maxDistance2, drawn, visible);
+        for (const NavPathMesh& p : navPaths_) {
+            if (p.line.indexCount) renderer_->draw(p.line, identityMatrix(), p.colour, false);
+            for (const tr::Vec3& e : {p.start, p.end})
+                renderer_->draw(unitBoxLines_, boxMatrix(tr::Bounds{tr::Vec3{e.x - 0.2f, e.y, e.z - 0.2f}, tr::Vec3{e.x + 0.2f, e.y + 0.4f, e.z + 0.2f}}),
+                                p.colour, false);
         }
     }
 
@@ -5956,6 +6018,11 @@ void SceneView::setServerContent(const WorldContent* content, const WorldDatabas
     auto yawPlacement = [](const tr::Vec3& position, float rotation) {
         return placementMatrix(position, tr::Quat{0, std::sin(rotation * 0.5f), 0, std::cos(rotation * 0.5f)}, 1.0f);
     };
+    // A creature's body at its creature_scale size (the client's body.SetScale; 1 without a row).
+    auto creaturePlacement = [](const tr::Vec3& position, float rotation, const Creature* creature) {
+        const float scale = creature && creature->scale > 0 ? creature->scale : 1.0f;
+        return placementMatrix(position, tr::Quat{0, std::sin(rotation * 0.5f), 0, std::cos(rotation * 0.5f)}, scale);
+    };
     // A creature's figure: its class mesh, or the assembled avatar with its idles and accessories.
     auto layerOf = [&](int32_t classId) { return cullingLayerForClass_ ? cullingLayerForClass_(classId) : 3; };
     auto castsOf = [&](int32_t classId) { return !castsShadowForClass_ || castsShadowForClass_(classId); };
@@ -6032,7 +6099,7 @@ void SceneView::setServerContent(const WorldContent* content, const WorldDatabas
         ServerPlacement s;
         s.selection = Selection{SelectionKind::SpawnPool, k};
         s.position = pool.position;
-        s.world = yawPlacement(pool.position, pool.rotation);
+        s.world = creaturePlacement(pool.position, pool.rotation, first);
         dressCreature(s, first);
         s.colour = vendor ? markerColour::vendor : npc ? markerColour::npc : markerColour::hostileCreature;
         s.ringRadius = std::max(pool.radius, 1.5f);
@@ -6048,7 +6115,7 @@ void SceneView::setServerContent(const WorldContent* content, const WorldDatabas
             ServerPlacement extra;
             extra.selection = s.selection;
             extra.position = p;
-            extra.world = yawPlacement(p, pool.rotation);
+            extra.world = creaturePlacement(p, pool.rotation, spawned[n]);
             dressCreature(extra, spawned[n]);
             extra.colour = s.colour;
             extra.extraFigure = true;
@@ -6165,7 +6232,7 @@ void SceneView::setServerContent(const WorldContent* content, const WorldDatabas
             }
         if (!point) continue;
         Selection target{};
-        if (link.kind == 1 || link.kind == 2) {
+        if (link.kind == 1 || link.kind == 2 || link.kind == 7) {
             for (size_t k = 0; k < content->spawnPools.size(); ++k)
                 if (content->spawnPools[k].id == link.objectId) target = Selection{SelectionKind::SpawnPool, k};
         } else if (link.kind == 3 || link.kind == 4) {
@@ -6179,10 +6246,12 @@ void SceneView::setServerContent(const WorldContent* content, const WorldDatabas
         bool lineSet = false;
         for (ServerPlacement& s : serverPlacements_) {
             if (s.selection.kind != target.kind || s.selection.index != target.index) continue;
-            if (link.kind == 1 || link.kind == 2) {
+            if (link.kind == 1 || link.kind == 2 || link.kind == 7) {
+                // A service pool (7) stands only while the AFS hold the point (ControlPoints.UpdateServiceState): shown with the AFS side.
+                const int32_t side = link.kind == 7 ? 2 : link.kind;
                 s.garrisonPoint = link.controlPointId;
-                s.garrisonKind = link.kind;
-                poolGarrisons_[target.index] = PoolGarrison{link.controlPointId, link.kind};
+                s.garrisonKind = side;
+                poolGarrisons_[target.index] = PoolGarrison{link.controlPointId, side};
             }
             if (!lineSet && !s.extraFigure) {
                 s.linked = true;
@@ -6229,6 +6298,84 @@ void SceneView::setServerContent(const WorldContent* content, const WorldDatabas
         }
         serverPlacements_.push_back(s);
     }
+    // NPC squads (Rasa.NET NpcSquads). Path points: a line from each to the next of its path, and from the last back to the first
+    // for a looping path (mode 0); back-and-forth (1) and once (2) paths end at their last point.
+    for (size_t k = 0; k < content->squadPoints.size(); ++k) {
+        const SquadPathPoint& p = content->squadPoints[k];
+        ServerPlacement s;
+        s.selection = Selection{SelectionKind::SquadPoint, k};
+        s.position = p.position;
+        s.world = yawPlacement(p.position, 0.0f);
+        s.colour = markerColour::squadPoint;
+        s.ringRadius = 0.5f;
+        size_t next = k + 1;
+        if (next >= content->squadPoints.size() || content->squadPoints[next].pathId != p.pathId) {
+            int32_t mode = 0;
+            for (const SquadPath& path : content->squadPaths)
+                if (path.id == p.pathId) mode = path.mode;
+            next = k;
+            if (mode == 0)
+                while (next > 0 && content->squadPoints[next - 1].pathId == p.pathId) --next;
+        }
+        if (next != k) {
+            s.linked = true;
+            s.linkTarget = content->squadPoints[next].position;
+        }
+        serverPlacements_.push_back(s);
+    }
+    // Squad spawns: the squad in formation (NpcSquads.Send / PlaceOf). The server draws each member line's count from min..max
+    // (12 members at most) and stands them about the leader at the spawn, facing its rotation; the editor shows each line's max
+    // count, the places from NpcSquads.Offset off the stored point (the server: on the navmesh, walkable from the leader) at the
+    // terrain height when within 3 m. Every figure selects the spawn; the first carries the facing arrow and the line to the path.
+    for (size_t k = 0; k < content->squadSpawns.size(); ++k) {
+        const SquadSpawn& spawn = content->squadSpawns[k];
+        const SquadType* type = nullptr;
+        for (const SquadType& t : content->squadTypes)
+            if (t.id == spawn.typeId) type = &t;
+        std::vector<const Creature*> members;
+        if (type) {
+            std::vector<SquadMember> lines = type->members;
+            std::stable_sort(lines.begin(), lines.end(), [](const SquadMember& a, const SquadMember& b) { return a.slot < b.slot; });
+            for (const SquadMember& line : lines)
+                for (int32_t n = 0; n < std::max(line.minCount, line.maxCount) && members.size() < 12; ++n)
+                    members.push_back(database ? database->creature(line.creatureId) : nullptr);
+        }
+        const float spacing = type && type->spacing > 0 ? float(type->spacing) : 3.0f;
+        const float forwardX = -std::sin(spawn.rotation), forwardZ = -std::cos(spawn.rotation);
+        const float rightX = -forwardZ, rightZ = forwardX;
+        const size_t figures = std::max<size_t>(members.size(), 1);
+        for (size_t n = 0; n < figures; ++n) {
+            const Creature* creature = n < members.size() ? members[n] : nullptr;
+            tr::Vec3 p = spawn.position;
+            if (n > 0) {
+                float across = 0, ahead = 0;
+                squadPlaceOffset(type ? type->formation : 0, spacing, int(n), across, ahead);
+                p.x += rightX * across + forwardX * ahead;
+                p.z += rightZ * across + forwardZ * ahead;
+                const float ground = groundHeight(p.x, p.z, p.y);
+                if (std::fabs(ground - p.y) <= 3.0f) p.y = ground;
+            }
+            ServerPlacement s;
+            s.selection = Selection{SelectionKind::SquadSpawn, k};
+            s.position = p;
+            s.world = creaturePlacement(p, spawn.rotation, creature);
+            dressCreature(s, creature);
+            s.colour = markerColour::squadSpawn;
+            if (n == 0) {
+                s.ringRadius = 1.5f;
+                s.facing = true;
+                for (const SquadPathPoint& point : content->squadPoints)
+                    if (point.pathId == spawn.pathId && spawn.pathId != 0) {
+                        s.linked = true;
+                        s.linkTarget = point.position;
+                        break;
+                    }
+            } else {
+                s.extraFigure = true;
+            }
+            serverPlacements_.push_back(s);
+        }
+    }
     for (size_t k = 0; k < content->regions.size(); ++k) {
         ServerPlacement s;
         s.selection = Selection{SelectionKind::Region, k};
@@ -6247,6 +6394,13 @@ void SceneView::setServerContent(const WorldContent* content, const WorldDatabas
         s.colour = markerColour::missionArea;
         serverPlacements_.push_back(s);
     }
+}
+
+std::vector<tr::Vec3> SceneView::serverFigurePositions(const Selection& selection) const {
+    std::vector<tr::Vec3> positions;
+    for (const ServerPlacement& s : serverPlacements_)
+        if (sameSelection(s.selection, selection)) positions.push_back(s.position);
+    return positions;
 }
 
 std::string SceneView::modelStatus(size_t entityIndex) const {

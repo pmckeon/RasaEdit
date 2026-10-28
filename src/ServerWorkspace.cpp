@@ -518,6 +518,13 @@ bool ServerWorkspace::selectionPosition(const Selection& s, tr::Vec3& position) 
         case SelectionKind::Object: if (i < serverContent_.objects.size()) { position = serverContent_.objects[i].position; return true; } break;
         case SelectionKind::Arrival: if (i < serverContent_.arrivals.size()) { position = serverContent_.arrivals[i].position; return true; } break;
         case SelectionKind::PatrolStep: if (i < serverContent_.patrolSteps.size()) { position = serverContent_.patrolSteps[i].position; return true; } break;
+        case SelectionKind::SquadSpawn: if (i < serverContent_.squadSpawns.size()) { position = serverContent_.squadSpawns[i].position; return true; } break;
+        case SelectionKind::SquadPoint: if (i < serverContent_.squadPoints.size()) { position = serverContent_.squadPoints[i].position; return true; } break;
+        case SelectionKind::SquadPath:                 // its first point
+            if (i < serverContent_.squadPaths.size())
+                for (const SquadPathPoint& p : serverContent_.squadPoints)
+                    if (p.pathId == serverContent_.squadPaths[i].id) { position = p.position; return true; }
+            break;
         case SelectionKind::WormholeLock:
             if (i < serverContent_.wormholeLocks.size())
                 for (const Teleporter& t : serverContent_.teleporters)
@@ -582,6 +589,41 @@ std::string ServerWorkspace::serverObjectLabel(const Selection& s) const {
             const PatrolStep& p = serverContent_.patrolSteps[i];
             std::snprintf(text, sizeof text, "Patrol of spawn %lld, step %d%s%s", static_cast<long long>(p.poolId), p.step,
                           p.hasFacing ? ", turns" : "", p.pauseMs > 0 ? ", pauses" : "");
+            return text;
+        }
+        case SelectionKind::SquadType: {
+            if (i >= serverContent_.squadTypes.size()) break;
+            const SquadType& t = serverContent_.squadTypes[i];
+            int members = 0;
+            for (const SquadMember& m : t.members) members += std::max(m.minCount, m.maxCount);
+            std::snprintf(text, sizeof text, "Squad type %lld: %s (%s, up to %d)", static_cast<long long>(t.id), t.name.c_str(),
+                          squadFormationName(t.formation), std::min(members, 12));
+            return text;
+        }
+        case SelectionKind::SquadPath: {
+            if (i >= serverContent_.squadPaths.size()) break;
+            const SquadPath& p = serverContent_.squadPaths[i];
+            int points = 0;
+            for (const SquadPathPoint& q : serverContent_.squadPoints) if (q.pathId == p.id) ++points;
+            std::snprintf(text, sizeof text, "Squad path %lld: %s (%s, %d points)", static_cast<long long>(p.id), p.name.c_str(), squadPathModeName(p.mode),
+                          points);
+            return text;
+        }
+        case SelectionKind::SquadPoint: {
+            if (i >= serverContent_.squadPoints.size()) break;
+            const SquadPathPoint& p = serverContent_.squadPoints[i];
+            std::snprintf(text, sizeof text, "Squad path %lld, point %d%s%s", static_cast<long long>(p.pathId), p.step, p.pauseMs > 0 ? ", pauses" : "",
+                          p.run ? ", runs" : "");
+            return text;
+        }
+        case SelectionKind::SquadSpawn: {
+            if (i >= serverContent_.squadSpawns.size()) break;
+            const SquadSpawn& p = serverContent_.squadSpawns[i];
+            std::string type = "type " + std::to_string(p.typeId);
+            for (const SquadType& t : serverContent_.squadTypes)
+                if (t.id == p.typeId) type = t.name;
+            std::snprintf(text, sizeof text, "Squad spawn %lld: %s%s%s%s", static_cast<long long>(p.id), type.c_str(), p.pathId ? "" : ", holds",
+                          p.enabled ? "" : " (disabled)", p.comment.empty() ? "" : (" - " + p.comment).c_str());
             return text;
         }
         case SelectionKind::WormholeLock: {
@@ -650,6 +692,16 @@ void ServerWorkspace::drawServerPanel() {
                 addServerObject(SelectionKind::Object, ObjectKind::WorldContainer);
             if (database_ && database_->hasTable("wormhole_lock") && ImGui::MenuItem("Wormhole lock"))
                 addServerObject(SelectionKind::WormholeLock, ObjectKind::Footlocker);
+            if (database_ && database_->hasTable("npc_squad_type")) {
+                if (ImGui::MenuItem("NPC squad type")) addServerObject(SelectionKind::SquadType, ObjectKind::Footlocker);
+                if (ImGui::MenuItem("NPC squad spawn", nullptr, false, !serverContent_.squadTypes.empty()))
+                    addServerObject(SelectionKind::SquadSpawn, ObjectKind::Footlocker);
+                if (ImGui::MenuItem("NPC squad path (its first point here)")) addServerObject(SelectionKind::SquadPath, ObjectKind::Footlocker);
+                const bool onPath = (selection_.kind == SelectionKind::SquadPoint && selection_.index < serverContent_.squadPoints.size()) ||
+                                    (selection_.kind == SelectionKind::SquadPath && selection_.index < serverContent_.squadPaths.size());
+                if (ImGui::MenuItem("NPC squad path point (after the selected point / for the selected path)", nullptr, false, onPath))
+                    addServerObject(SelectionKind::SquadPoint, ObjectKind::Footlocker);
+            }
             if (ImGui::MenuItem("Kraftwerk")) addServerObject(SelectionKind::Object, ObjectKind::Kraftwerk);
             if (ImGui::MenuItem("Logos stone")) addServerObject(SelectionKind::Object, ObjectKind::Logos);
             if (controlPointsEditable() && ImGui::MenuItem("Control point")) addServerObject(SelectionKind::Object, ObjectKind::ControlPoint);
@@ -695,6 +747,12 @@ void ServerWorkspace::drawServerPanel() {
         list("Spawn arrivals", SelectionKind::Arrival, serverContent_.arrivals.size());
         list("Patrol steps", SelectionKind::PatrolStep, serverContent_.patrolSteps.size());
         list("Wormhole locks (all maps)", SelectionKind::WormholeLock, serverContent_.wormholeLocks.size());
+        if (database_->hasTable("npc_squad_type")) {
+            list("NPC squad spawns", SelectionKind::SquadSpawn, serverContent_.squadSpawns.size());
+            list("NPC squad paths", SelectionKind::SquadPath, serverContent_.squadPaths.size());
+            list("NPC squad path points", SelectionKind::SquadPoint, serverContent_.squadPoints.size());
+            list("NPC squad types (all maps)", SelectionKind::SquadType, serverContent_.squadTypes.size());
+        }
         list("Teleporters", SelectionKind::Teleporter, serverContent_.teleporters.size());
         list("Objects", SelectionKind::Object, serverContent_.objects.size());
         list("Map links", SelectionKind::MapLink, serverContent_.mapLinks.size());
@@ -732,7 +790,7 @@ void ServerWorkspace::drawInspectorContent() {
             if (i >= serverContent_.spawnPools.size()) break;
             const SpawnPool& p = serverContent_.spawnPools[i];
             placement(p.position, p.rotation);
-            ImGui::Text("Radius %.1f m, respawn %d s", p.radius, p.respawnTime);
+            ImGui::Text("Radius %.1f m, respawn %.1f s", p.radius, p.respawnTime / 10.0);
             ImGui::Text("Mode %s, arrival %s", spawnModeName(p.mode), spawnAnimationName(p.animType));
             ImGui::SeparatorText("Creatures");
             const char* labels[6] = {"1", "2", "3", "4", "5", "6"};
@@ -847,6 +905,10 @@ void ServerWorkspace::validateSelection() {
         case SelectionKind::Arrival: count = serverContent_.arrivals.size(); break;
         case SelectionKind::PatrolStep: count = serverContent_.patrolSteps.size(); break;
         case SelectionKind::WormholeLock: count = serverContent_.wormholeLocks.size(); break;
+        case SelectionKind::SquadSpawn: count = serverContent_.squadSpawns.size(); break;
+        case SelectionKind::SquadPoint: count = serverContent_.squadPoints.size(); break;
+        case SelectionKind::SquadPath: count = serverContent_.squadPaths.size(); break;
+        case SelectionKind::SquadType: count = serverContent_.squadTypes.size(); break;
         default: return;
     }
     if (selection_.index >= count) selection_ = Selection{};
@@ -914,6 +976,8 @@ tr::Vec3* ServerWorkspace::selectedPosition() {
         case SelectionKind::Object: return i < serverContent_.objects.size() ? &serverContent_.objects[i].position : nullptr;
         case SelectionKind::Arrival: return i < serverContent_.arrivals.size() ? &serverContent_.arrivals[i].position : nullptr;
         case SelectionKind::PatrolStep: return i < serverContent_.patrolSteps.size() ? &serverContent_.patrolSteps[i].position : nullptr;
+        case SelectionKind::SquadSpawn: return i < serverContent_.squadSpawns.size() ? &serverContent_.squadSpawns[i].position : nullptr;
+        case SelectionKind::SquadPoint: return i < serverContent_.squadPoints.size() ? &serverContent_.squadPoints[i].position : nullptr;
         default: return nullptr;
     }
 }
@@ -928,6 +992,7 @@ float* ServerWorkspace::selectedRotation() {
         case SelectionKind::Arrival: return i < serverContent_.arrivals.size() ? &serverContent_.arrivals[i].rotation : nullptr;
         case SelectionKind::PatrolStep:            // only a step that turns the creature has a facing
             return i < serverContent_.patrolSteps.size() && serverContent_.patrolSteps[i].hasFacing ? &serverContent_.patrolSteps[i].facing : nullptr;
+        case SelectionKind::SquadSpawn: return i < serverContent_.squadSpawns.size() ? &serverContent_.squadSpawns[i].rotation : nullptr;
         default: return nullptr;
     }
 }
@@ -980,6 +1045,52 @@ void ServerWorkspace::deleteSelected() {
             serverContent_.wormholeLocks.erase(serverContent_.wormholeLocks.begin() + std::ptrdiff_t(i));
             what = "wormhole lock";
             break;
+        case SelectionKind::SquadSpawn:
+            if (i >= serverContent_.squadSpawns.size()) return;
+            beginEdit();
+            serverContent_.squadSpawns.erase(serverContent_.squadSpawns.begin() + std::ptrdiff_t(i));
+            what = "squad spawn";
+            break;
+        case SelectionKind::SquadPoint:
+            if (i >= serverContent_.squadPoints.size()) return;
+            beginEdit();
+            serverContent_.squadPoints.erase(serverContent_.squadPoints.begin() + std::ptrdiff_t(i));
+            what = "squad path point";
+            break;
+        case SelectionKind::SquadPath: {
+            // Not while a spawn walks it (the server would leave that spawn's squad without its route).
+            if (i >= serverContent_.squadPaths.size()) return;
+            const int64_t id = serverContent_.squadPaths[i].id;
+            for (const SquadSpawn& p : serverContent_.squadSpawns)
+                if (p.pathId == id) {
+                    ctx_.setStatus("Squad spawn " + std::to_string(p.id) + " walks this path: give it another path (or none) first.", true);
+                    return;
+                }
+            beginEdit();
+            auto& points = serverContent_.squadPoints;          // its points go with it (the save deletes them too)
+            points.erase(std::remove_if(points.begin(), points.end(), [&](const SquadPathPoint& q) { return q.pathId == id; }), points.end());
+            serverContent_.squadPaths.erase(serverContent_.squadPaths.begin() + std::ptrdiff_t(i));
+            what = "squad path and its points";
+            break;
+        }
+        case SelectionKind::SquadType: {
+            // Types are database-wide: not while a spawn here or on another map sends it.
+            if (i >= serverContent_.squadTypes.size()) return;
+            const int64_t id = serverContent_.squadTypes[i].id;
+            for (const SquadSpawn& p : serverContent_.squadSpawns)
+                if (p.typeId == id) {
+                    ctx_.setStatus("Squad spawn " + std::to_string(p.id) + " sends this type: give it another type first.", true);
+                    return;
+                }
+            if (const int64_t elsewhere = database_ ? database_->squadSpawnsElsewhere(id, serverContent_.mapContextId) : 0) {
+                ctx_.setStatus(std::to_string(elsewhere) + " squad spawn(s) on other maps send this type: it cannot be deleted.", true);
+                return;
+            }
+            beginEdit();
+            serverContent_.squadTypes.erase(serverContent_.squadTypes.begin() + std::ptrdiff_t(i));
+            what = "squad type and its members";
+            break;
+        }
         case SelectionKind::Teleporter:
             if (i >= serverContent_.teleporters.size()) return;
             beginEdit();
@@ -1075,6 +1186,53 @@ void ServerWorkspace::duplicateSelected() {
             insertPatrolStep(source.poolId, source.step, shifted(source.position));
             break;
         }
+        case SelectionKind::SquadSpawn: {
+            if (i >= serverContent_.squadSpawns.size()) return;
+            SquadSpawn copy = serverContent_.squadSpawns[i];
+            copy.id = nextSquadId("npc_squad_spawn", serverContent_.squadSpawns);
+            copy.position = shifted(copy.position);
+            beginEdit();
+            serverContent_.squadSpawns.push_back(copy);
+            selection_ = Selection{SelectionKind::SquadSpawn, serverContent_.squadSpawns.size() - 1};
+            break;
+        }
+        case SelectionKind::SquadPoint: {
+            if (i >= serverContent_.squadPoints.size()) return;
+            const SquadPathPoint source = serverContent_.squadPoints[i];
+            beginEdit();
+            insertSquadPoint(source.pathId, source.step, shifted(source.position));
+            break;
+        }
+        case SelectionKind::SquadPath: {
+            if (i >= serverContent_.squadPaths.size()) return;
+            SquadPath copy = serverContent_.squadPaths[i];
+            const int64_t source = copy.id;
+            copy.id = nextSquadId("npc_squad_path", serverContent_.squadPaths);
+            copy.name = copy.name.substr(0, 59) + " copy";
+            beginEdit();
+            std::vector<SquadPathPoint> points;
+            for (const SquadPathPoint& q : serverContent_.squadPoints)
+                if (q.pathId == source) {
+                    SquadPathPoint moved = q;
+                    moved.pathId = copy.id;
+                    moved.position = shifted(q.position);
+                    points.push_back(moved);
+                }
+            serverContent_.squadPaths.push_back(copy);
+            serverContent_.squadPoints.insert(serverContent_.squadPoints.end(), points.begin(), points.end());
+            selection_ = Selection{SelectionKind::SquadPath, serverContent_.squadPaths.size() - 1};
+            break;
+        }
+        case SelectionKind::SquadType: {
+            if (i >= serverContent_.squadTypes.size()) return;
+            SquadType copy = serverContent_.squadTypes[i];
+            copy.id = nextSquadId("npc_squad_type", serverContent_.squadTypes);
+            copy.name = copy.name.substr(0, 59) + " copy";
+            beginEdit();
+            serverContent_.squadTypes.push_back(copy);
+            selection_ = Selection{SelectionKind::SquadType, serverContent_.squadTypes.size() - 1};
+            break;
+        }
         case SelectionKind::Teleporter: {
             if (i >= serverContent_.teleporters.size()) return;
             Teleporter copy = serverContent_.teleporters[i];
@@ -1143,6 +1301,42 @@ void ServerWorkspace::sortPatrolSteps(int64_t selectPool, int32_t selectStep) {
         if (steps[k].poolId == selectPool && steps[k].step == selectStep) selection_ = Selection{SelectionKind::PatrolStep, k};
 }
 
+void ServerWorkspace::insertSquadPoint(int64_t pathId, int32_t afterStep, const tr::Vec3& position) {
+    // After afterStep (later points renumbered up), or at the end of the path for afterStep < 0.
+    int32_t last = 0;
+    for (const SquadPathPoint& q : serverContent_.squadPoints)
+        if (q.pathId == pathId) last = std::max(last, q.step);
+    SquadPathPoint point;
+    point.pathId = pathId;
+    point.position = position;
+    if (afterStep < 0) {
+        point.step = last + 1;
+    } else {
+        for (SquadPathPoint& q : serverContent_.squadPoints)
+            if (q.pathId == pathId && q.step > afterStep) ++q.step;
+        point.step = afterStep + 1;
+    }
+    serverContent_.squadPoints.push_back(point);
+    sortSquadPoints(pathId, point.step);
+}
+
+void ServerWorkspace::sortSquadPoints(int64_t selectPath, int32_t selectStep) {
+    auto& points = serverContent_.squadPoints;
+    std::stable_sort(points.begin(), points.end(),
+                     [](const SquadPathPoint& a, const SquadPathPoint& b) { return a.pathId != b.pathId ? a.pathId < b.pathId : a.step < b.step; });
+    for (size_t k = 0; k < points.size(); ++k)
+        if (points[k].pathId == selectPath && points[k].step == selectStep) selection_ = Selection{SelectionKind::SquadPoint, k};
+}
+
+template <class Rows>
+int64_t ServerWorkspace::nextSquadId(const char* table, const Rows& rows) const {
+    // Squad ids are given by whoever makes the row (Rasa.NET's .squad command takes the next free one): past the table's largest
+    // and past any row added here and not saved yet.
+    int64_t largest = database_ ? database_->largestId(table) : 0;
+    for (const auto& r : rows) largest = std::max(largest, r.id);
+    return largest + 1;
+}
+
 const PlacedObject* ServerWorkspace::selectedControlPoint() const {
     int64_t pointId = 0;
     if (selection_.kind == SelectionKind::Object && selection_.index < serverContent_.objects.size()) {
@@ -1155,7 +1349,7 @@ const PlacedObject* ServerWorkspace::selectedControlPoint() const {
     if (selection_.kind == SelectionKind::SpawnPool && selection_.index < serverContent_.spawnPools.size()) {
         const int64_t id = serverContent_.spawnPools[selection_.index].id;
         for (const ControlPointLink& l : serverContent_.controlPointLinks)
-            if ((l.kind == 1 || l.kind == 2) && l.objectId == id && id > 0) pointId = l.controlPointId;
+            if ((l.kind == 1 || l.kind == 2 || l.kind == 7) && l.objectId == id && id > 0) pointId = l.controlPointId;
     }
     if (selection_.kind == SelectionKind::Teleporter && selection_.index < serverContent_.teleporters.size()) {
         const int64_t id = serverContent_.teleporters[selection_.index].id;
@@ -1176,7 +1370,10 @@ void ServerWorkspace::addServerObject(SelectionKind kind, ObjectKind objectKind)
     // With a control point (or an object linked to one) selected: beside the point, 4 m towards the camera, at the point's own height.
     // Patrol steps and arrival points belong to their pool and stay at the view centre.
     const PlacedObject* nearPoint =
-        kind == SelectionKind::WormholeLock || kind == SelectionKind::PatrolStep || kind == SelectionKind::Arrival ? nullptr : selectedControlPoint();
+        kind == SelectionKind::WormholeLock || kind == SelectionKind::PatrolStep || kind == SelectionKind::Arrival || kind == SelectionKind::SquadSpawn ||
+                kind == SelectionKind::SquadPath || kind == SelectionKind::SquadPoint || kind == SelectionKind::SquadType
+            ? nullptr
+            : selectedControlPoint();
     if (nearPoint) {
         float dx = rayOrigin.x - nearPoint->position.x, dz = rayOrigin.z - nearPoint->position.z;
         const float d = std::sqrt(dx * dx + dz * dz);
@@ -1196,6 +1393,72 @@ void ServerWorkspace::addServerObject(SelectionKind kind, ObjectKind objectKind)
         selection_ = Selection{SelectionKind::WormholeLock, serverContent_.wormholeLocks.size() - 1};
         contentChanged();
         ctx_.setStatus("Added a wormhole lock (not saved yet).", false);
+        return;
+    }
+    if (kind == SelectionKind::SquadType) {
+        // One line of the selected spawn pool's first creature, else the first creature; a wedge at the server's default spacing.
+        SquadType t;
+        t.id = nextSquadId("npc_squad_type", serverContent_.squadTypes);
+        t.name = "New squad";
+        int32_t creature = database_->creatureList().empty() ? 0 : database_->creatureList().front().id;
+        if (selection_.kind == SelectionKind::SpawnPool && selection_.index < serverContent_.spawnPools.size() &&
+            serverContent_.spawnPools[selection_.index].slot1.creatureId > 0)
+            creature = serverContent_.spawnPools[selection_.index].slot1.creatureId;
+        t.members.push_back(SquadMember{1, creature, 1, 1});
+        beginEdit();
+        serverContent_.squadTypes.push_back(t);
+        selection_ = Selection{SelectionKind::SquadType, serverContent_.squadTypes.size() - 1};
+        contentChanged();
+        ctx_.setStatus("Added a squad type (not saved yet). Types are shared by every map.", false);
+        return;
+    }
+    if (kind == SelectionKind::SquadSpawn || kind == SelectionKind::SquadPath || kind == SelectionKind::SquadPoint) {
+        if (snapToGround_) point.y = ctx_.scene->surfaceHeightBelow(point.x, point.z, point.y + 2.0f, point.y);
+        if (kind == SelectionKind::SquadSpawn) {
+            // The selected type (or the type of the selected spawn), else the first; facing away from the camera.
+            int64_t typeId = serverContent_.squadTypes.empty() ? 0 : serverContent_.squadTypes.front().id;
+            if (selection_.kind == SelectionKind::SquadType && selection_.index < serverContent_.squadTypes.size())
+                typeId = serverContent_.squadTypes[selection_.index].id;
+            if (selection_.kind == SelectionKind::SquadSpawn && selection_.index < serverContent_.squadSpawns.size())
+                typeId = serverContent_.squadSpawns[selection_.index].typeId;
+            if (typeId == 0) {
+                ctx_.setStatus("Add a squad type first: a squad spawn sends a type.", true);
+                return;
+            }
+            SquadSpawn p;
+            p.id = nextSquadId("npc_squad_spawn", serverContent_.squadSpawns);
+            p.typeId = typeId;
+            p.position = point;
+            p.rotation = std::atan2(-rayDirection.x, -rayDirection.z);  // forward (-sin r, -cos r) = the view direction
+            p.comment = "New squad";
+            beginEdit();
+            serverContent_.squadSpawns.push_back(p);
+            selection_ = Selection{SelectionKind::SquadSpawn, serverContent_.squadSpawns.size() - 1};
+        } else if (kind == SelectionKind::SquadPath) {
+            SquadPath path;
+            path.id = nextSquadId("npc_squad_path", serverContent_.squadPaths);
+            path.name = "New path";
+            beginEdit();
+            serverContent_.squadPaths.push_back(path);
+            insertSquadPoint(path.id, -1, point);
+        } else {
+            int64_t pathId = 0;
+            int32_t after = -1;
+            if (selection_.kind == SelectionKind::SquadPoint && selection_.index < serverContent_.squadPoints.size()) {
+                pathId = serverContent_.squadPoints[selection_.index].pathId;
+                after = serverContent_.squadPoints[selection_.index].step;
+            } else if (selection_.kind == SelectionKind::SquadPath && selection_.index < serverContent_.squadPaths.size()) {
+                pathId = serverContent_.squadPaths[selection_.index].id;
+            }
+            if (pathId == 0) {
+                ctx_.setStatus("Select a squad path or one of its points first.", true);
+                return;
+            }
+            beginEdit();
+            insertSquadPoint(pathId, after, point);
+        }
+        contentChanged();
+        ctx_.setStatus("Added at the centre of the view (not saved yet).", false);
         return;
     }
     if (kind == SelectionKind::PatrolStep) {
@@ -1246,7 +1509,7 @@ void ServerWorkspace::addServerObject(SelectionKind kind, ObjectKind objectKind)
             if (selection_.kind == SelectionKind::SpawnPool && selection_.index < serverContent_.spawnPools.size())
                 p = serverContent_.spawnPools[selection_.index];                    // start from the selected pool's settings
             else {
-                p.respawnTime = 60;
+                p.respawnTime = 900;                                                // tenths of a second: 90 s, the commonest Wilderness squad time
                 p.slot1 = SpawnSlot{database_->creatureList().empty() ? 0 : database_->creatureList().front().id, 1, 1};
             }
             p.id = 0;
@@ -1471,6 +1734,7 @@ std::string ServerWorkspace::linkedObjectLabel(int32_t kind, int64_t objectId) c
     switch (kind) {
         case 1:
         case 2:
+        case 7:
             for (size_t k = 0; k < serverContent_.spawnPools.size(); ++k)
                 if (serverContent_.spawnPools[k].id == objectId) return serverObjectLabel(Selection{SelectionKind::SpawnPool, k});
             return "spawn pool " + id + " (not on this map)";
@@ -1493,7 +1757,7 @@ std::string ServerWorkspace::linkedObjectLabel(int32_t kind, int64_t objectId) c
 }
 
 Selection ServerWorkspace::linkSelection(int32_t kind, int64_t objectId) const {
-    if (kind == 1 || kind == 2)
+    if (kind == 1 || kind == 2 || kind == 7)
         for (size_t k = 0; k < serverContent_.spawnPools.size(); ++k)
             if (serverContent_.spawnPools[k].id == objectId) return Selection{SelectionKind::SpawnPool, k};
     if (kind == 3 || kind == 4)
@@ -1663,12 +1927,13 @@ void ServerWorkspace::drawControlPointLinks(const PlacedObject& point) {
     }
     auto& links = serverContent_.controlPointLinks;
     const ImVec4 warn(1.0f, 0.8f, 0.3f, 1.0f);
-    for (int32_t kind = 1; kind <= 6; ++kind) {
+    for (int32_t kind = 1; kind <= 7; ++kind) {
         ImGui::PushID(kind);
         ImGui::TextUnformatted(controlPointLinkKindName(kind));
         static const char* help[] = {"", "spawn pools that stand here while the Bane hold the point", "spawn pools that stand here while the AFS hold it",
                                      "the teleporter of its hospital (AFS-held only)", "the teleporter of its waypoint (AFS-held only)",
-                                     "creature rows that count as bosses of its garrison", "the footlocker of its clan lockbox (one a point; clan-held only)"};
+                                     "creature rows that count as bosses of its garrison", "the footlocker of its clan lockbox (one a point; clan-held only)",
+                                     "AFS service NPC pools (vendors, trainers, medics) that stand only while the AFS hold it; overrides the nearest-point rule"};
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", help[kind]);
         size_t count = 0;
         for (size_t k = 0; k < links.size(); ++k) {
@@ -1694,7 +1959,7 @@ void ServerWorkspace::drawControlPointLinks(const PlacedObject& point) {
             // The garrison the viewport leaves out at this point: greyed.
             const int view = ctx_.scene ? ctx_.scene->garrisonViewOf(point.id) : 0;
             const int shownKind = view == 1 ? 1 : view == 2 ? 2 : point.controlPoint.defaultOwner == 1 ? 2 : 1;
-            const bool hidden = (kind == 1 || kind == 2) && kind != shownKind;
+            const bool hidden = (kind == 1 || kind == 2 || kind == 7) && (kind == 7 ? 2 : kind) != shownKind;
             if (hidden) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
             if (target.kind == SelectionKind::None) {
                 ImGui::TextUnformatted(label.c_str());
@@ -1744,7 +2009,7 @@ void ServerWorkspace::drawControlPointLinks(const PlacedObject& point) {
                         if (l.controlPointId == point.id && l.kind == kind && l.objectId == id) return true;
                     return false;
                 };
-                if (kind <= 2)
+                if (kind <= 2 || kind == 7)
                     for (size_t k = 0; k < serverContent_.spawnPools.size(); ++k) {
                         const int64_t id = serverContent_.spawnPools[k].id;
                         if (id <= 0 || linked(id)) continue;
@@ -1973,6 +2238,15 @@ void ServerWorkspace::drawServerObjectEditor() {
         }
     };
     auto classField = [&](const char* label, int32_t& classId) { pick(label, classId, lookup::entityClass(ctx_)); };
+    auto realField = [&](const char* label, double& value, float speed, float hi) {    // the npc_squad_* tables hold doubles
+        float v = float(value);
+        ImGui::SetNextItemWidth(fieldWidth);
+        if (ImGui::DragFloat(label, &v, speed, 0.0f, hi, "%.2f")) {
+            noteEdit();
+            value = v;
+            contentChanged();
+        }
+    };
     auto area = [&](AreaShape& a, bool heightRange) {
         position("Centre", a.position);
         int32_t shape = a.shape == 2 ? 1 : 0;
@@ -1995,11 +2269,21 @@ void ServerWorkspace::drawServerObjectEditor() {
             if (i >= serverContent_.spawnPools.size()) break;
             SpawnPool& p = serverContent_.spawnPools[i];
             ImGui::TextDisabled("id %lld", static_cast<long long>(p.id));
-            drawControlPointMembership({1, 2}, p.id);
+            drawControlPointMembership({1, 2, 7}, p.id);
             position("Position", p.position);
             angle("Facing", p.rotation);
             number("Radius (m)", p.radius, 0.1f, 0.0f, 500.0f);
-            integer("Respawn (s)", p.respawnTime);
+            {
+                // spawnpool.respown_time is in TENTHS of a second (SpawnPoolManager: RespawnTime * 100 ms; 900 = 1.5 min).
+                float seconds = p.respawnTime / 10.0f;
+                ImGui::SetNextItemWidth(fieldWidth);
+                if (ImGui::InputFloat("Respawn (s)", &seconds, 1.0f, 10.0f, "%.1f")) {
+                    noteEdit();
+                    p.respawnTime = int32_t(std::lround(std::max(0.0f, seconds) * 10.0f));
+                    contentChanged();
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Stored in tenths of a second: %d", p.respawnTime);
+            }
             choice("Mode", p.mode, {"automatic", "control point", "scripted"});
             choice("Arrival", p.animType, {"none", "hostile dropship", "friendly dropship"});
             ImGui::SeparatorText("Creatures (min / max count)");
@@ -2144,6 +2428,202 @@ void ServerWorkspace::drawServerObjectEditor() {
                     }
                 }
             }
+            break;
+        }
+        case SelectionKind::SquadType: {
+            // npc_squad_type + npc_squad_member (Rasa.NET NpcSquads): database-wide, shared by every map's spawns.
+            if (i >= serverContent_.squadTypes.size()) break;
+            SquadType& t = serverContent_.squadTypes[i];
+            ImGui::TextDisabled("id %lld - shared by every map", static_cast<long long>(t.id));
+            text("Name", t.name);
+            if (t.name.size() > 64) ImGui::TextColored(ImVec4(1, 0.6f, 0.3f, 1), "Longer than the column's 64 characters.");
+            choice("Formation", t.formation, {"wedge", "column", "line abreast"});
+            realField("Spacing (m)", t.spacing, 0.1f, 50.0f);
+            if (t.spacing <= 0) ImGui::TextDisabled("0: the server's default, 3 m.");
+            realField("Engage range (m)", t.engageRange, 0.5f, 500.0f);
+            if (t.engageRange <= 0) ImGui::TextDisabled("0: each creature's own aggro range.");
+            ImGui::SeparatorText("Members (min / max count)");
+            ImGui::TextDisabled("Taken in slot order; the first line's first creature leads. Each line's count is drawn from min..max.");
+            int total = 0;
+            size_t removeAt = SIZE_MAX;
+            for (size_t k = 0; k < t.members.size(); ++k) {
+                SquadMember& m = t.members[k];
+                ImGui::PushID(int(k));
+                ImGui::Text("%d", m.slot);
+                ImGui::SameLine();
+                int32_t creature = m.creatureId;
+                ImGui::SetNextItemWidth(fieldWidth * 1.4f);
+                if (creatureCombo("##creature", creature, false)) {
+                    noteEdit();
+                    m.creatureId = creature;
+                    contentChanged();
+                }
+                ImGui::SameLine();
+                int counts[2] = {m.minCount, m.maxCount};
+                ImGui::SetNextItemWidth(ImGui::GetFontSize() * 6);
+                if (ImGui::InputInt2("##counts", counts)) {
+                    noteEdit();
+                    m.minCount = std::clamp(counts[0], 0, 255);     // bytes
+                    m.maxCount = std::clamp(counts[1], 0, 255);
+                    contentChanged();
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("x")) removeAt = k;
+                if (m.maxCount < m.minCount) ImGui::TextDisabled("    max below min: the server sends min");
+                if (!database_->creature(m.creatureId)) ImGui::TextColored(ImVec4(1, 0.6f, 0.3f, 1), "    no such creature: left out by the server");
+                total += std::max(m.minCount, m.maxCount);
+                ImGui::PopID();
+            }
+            if (removeAt != SIZE_MAX) {
+                beginEdit();
+                t.members.erase(t.members.begin() + std::ptrdiff_t(removeAt));
+                contentChanged();
+            }
+            if (t.members.size() < 255 && ImGui::SmallButton("Add a member line")) {
+                beginEdit();
+                int32_t slot = 0;
+                for (const SquadMember& m : t.members) slot = std::max(slot, m.slot);
+                const int32_t creature = t.members.empty() ? (database_->creatureList().empty() ? 0 : database_->creatureList().front().id)
+                                                           : t.members.back().creatureId;
+                t.members.push_back(SquadMember{slot + 1, creature, 1, 1});
+                contentChanged();
+            }
+            if (t.members.empty()) ImGui::TextColored(ImVec4(1, 0.6f, 0.3f, 1), "No members: its spawns send nothing.");
+            if (total > 12) ImGui::TextColored(ImVec4(1, 0.6f, 0.3f, 1), "Up to %d members: the server sends at most 12, in slot order.", total);
+            int here = 0;
+            for (const SquadSpawn& p : serverContent_.squadSpawns) if (p.typeId == t.id) ++here;
+            ImGui::TextDisabled("Sent by %d spawn(s) on this map%s.", here,
+                                database_->squadSpawnsElsewhere(t.id, serverContent_.mapContextId) ? " and spawns on other maps" : "");
+            break;
+        }
+        case SelectionKind::SquadPath: {
+            if (i >= serverContent_.squadPaths.size()) break;
+            SquadPath& path = serverContent_.squadPaths[i];
+            ImGui::TextDisabled("id %lld", static_cast<long long>(path.id));
+            text("Name", path.name);
+            if (path.name.size() > 64) ImGui::TextColored(ImVec4(1, 0.6f, 0.3f, 1), "Longer than the column's 64 characters.");
+            choice("At the end", path.mode, {"back to the first point, round again", "back the way it came", "stop there and hold"});
+            ImGui::SeparatorText("Points");
+            int points = 0;
+            for (size_t k = 0; k < serverContent_.squadPoints.size(); ++k) {
+                if (serverContent_.squadPoints[k].pathId != path.id) continue;
+                ++points;
+                ImGui::PushID(int(k));
+                if (ImGui::Selectable(serverObjectLabel(Selection{SelectionKind::SquadPoint, k}).c_str(), false))
+                    selection_ = Selection{SelectionKind::SquadPoint, k};
+                ImGui::PopID();
+            }
+            if (!points) ImGui::TextColored(ImVec4(1, 0.6f, 0.3f, 1), "No points: a squad on it holds its spawn.");
+            ImGui::TextDisabled("The leader walks the navmesh from point to point, the others in formation about him.");
+            if (ImGui::SmallButton("Add a point (centre of the view)")) addServerObject(SelectionKind::SquadPoint, ObjectKind::Footlocker);
+            for (size_t k = 0; k < serverContent_.squadSpawns.size(); ++k)
+                if (serverContent_.squadSpawns[k].pathId == path.id) {
+                    ImGui::PushID(int(10000 + k));
+                    if (ImGui::Selectable(("Walked by " + serverObjectLabel(Selection{SelectionKind::SquadSpawn, k})).c_str(), false))
+                        selection_ = Selection{SelectionKind::SquadSpawn, k};
+                    ImGui::PopID();
+                }
+            break;
+        }
+        case SelectionKind::SquadPoint: {
+            if (i >= serverContent_.squadPoints.size()) break;
+            SquadPathPoint& q = serverContent_.squadPoints[i];
+            ImGui::TextDisabled("squad path %lld, point %d", static_cast<long long>(q.pathId), q.step);
+            position("Position", q.position);
+            integer("Pause (ms)", q.pauseMs);
+            if (q.pauseMs < 0) q.pauseMs = 0;
+            if (database_->hasColumn("npc_squad_path_point", "run")) flag("Runs the leg to it", q.run);
+            if (database_->hasColumn("npc_squad_path_point", "engage_range")) {
+                realField("Engage range (m)", q.engageRange, 0.5f, 500.0f);
+                if (q.engageRange <= 0) ImGui::TextDisabled("0: the squad type's range.");
+            }
+            const int64_t path = q.pathId;
+            const int32_t number_ = q.step;
+            const bool hasEarlier = i > 0 && serverContent_.squadPoints[i - 1].pathId == path;
+            const bool hasLater = i + 1 < serverContent_.squadPoints.size() && serverContent_.squadPoints[i + 1].pathId == path;
+            ImGui::BeginDisabled(!hasEarlier);
+            const bool earlier = ImGui::SmallButton("Earlier");
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!hasLater);
+            const bool later = ImGui::SmallButton("Later");
+            ImGui::EndDisabled();
+            if (earlier || later) {
+                beginEdit();
+                SquadPathPoint& other = serverContent_.squadPoints[earlier ? i - 1 : i + 1];
+                const int32_t otherNumber = other.step;
+                other.step = number_;
+                serverContent_.squadPoints[i].step = otherNumber;
+                sortSquadPoints(path, otherNumber);
+                contentChanged();
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Add point after")) addServerObject(SelectionKind::SquadPoint, ObjectKind::Footlocker);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Path")) {
+                for (size_t k = 0; k < serverContent_.squadPaths.size(); ++k)
+                    if (serverContent_.squadPaths[k].id == path) selection_ = Selection{SelectionKind::SquadPath, k};
+            }
+            break;
+        }
+        case SelectionKind::SquadSpawn: {
+            if (i >= serverContent_.squadSpawns.size()) break;
+            SquadSpawn& p = serverContent_.squadSpawns[i];
+            ImGui::TextDisabled("id %lld", static_cast<long long>(p.id));
+            position("Position", p.position);
+            angle("Facing", p.rotation);
+            {
+                std::string preview = "type " + std::to_string(p.typeId) + " (none such)";
+                for (const SquadType& t : serverContent_.squadTypes)
+                    if (t.id == p.typeId) preview = t.name + " (" + std::to_string(t.id) + ")";
+                ImGui::SetNextItemWidth(fieldWidth);
+                if (ImGui::BeginCombo("Squad type", preview.c_str(), ImGuiComboFlags_HeightLarge)) {
+                    for (size_t k = 0; k < serverContent_.squadTypes.size(); ++k) {
+                        const SquadType& t = serverContent_.squadTypes[k];
+                        if (ImGui::Selectable(serverObjectLabel(Selection{SelectionKind::SquadType, k}).c_str(), t.id == p.typeId)) {
+                            noteEdit();
+                            p.typeId = t.id;
+                            contentChanged();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Edit type"))
+                    for (size_t k = 0; k < serverContent_.squadTypes.size(); ++k)
+                        if (serverContent_.squadTypes[k].id == p.typeId) selection_ = Selection{SelectionKind::SquadType, k};
+            }
+            {
+                std::string preview = p.pathId == 0 ? "(none: holds the spot)" : "path " + std::to_string(p.pathId) + " (not on this map)";
+                for (const SquadPath& path : serverContent_.squadPaths)
+                    if (path.id == p.pathId && p.pathId != 0) preview = path.name + " (" + std::to_string(path.id) + ")";
+                ImGui::SetNextItemWidth(fieldWidth);
+                if (ImGui::BeginCombo("Path", preview.c_str(), ImGuiComboFlags_HeightLarge)) {
+                    if (ImGui::Selectable("(none: holds the spot)", p.pathId == 0)) {
+                        noteEdit();
+                        p.pathId = 0;
+                        contentChanged();
+                    }
+                    for (size_t k = 0; k < serverContent_.squadPaths.size(); ++k) {
+                        const SquadPath& path = serverContent_.squadPaths[k];
+                        if (ImGui::Selectable(serverObjectLabel(Selection{SelectionKind::SquadPath, k}).c_str(), path.id == p.pathId)) {
+                            noteEdit();
+                            p.pathId = path.id;
+                            contentChanged();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+            }
+            integer("Respawn (s)", p.respawnSeconds);
+            if (p.respawnSeconds < 0) p.respawnSeconds = 0;
+            if (p.respawnSeconds < 10) ImGui::TextDisabled("The server waits at least 10 s after the last of the squad falls.");
+            if (database_->hasColumn("npc_squad_spawn", "arrival")) choice("Arrival", p.arrival, {"there at once", "teleports in, one after another"});
+            flag("Enabled", p.enabled);
+            text("Comment", p.comment);
+            if (p.comment.size() > 64) ImGui::TextColored(ImVec4(1, 0.6f, 0.3f, 1), "Longer than the column's 64 characters.");
+            ImGui::TextDisabled("The viewport shows each member line's max count in formation (12 at most); the server draws the counts "
+                                "and stands them on the navmesh.");
             break;
         }
         case SelectionKind::PatrolStep: {
@@ -3156,6 +3636,21 @@ void ServerWorkspace::drawCreatureEditor(CreatureDefinition& d, bool isNew) {
     integer("Max HP", c.maxHp);
     integer("Run speed", c.runSpeed);
     integer("Walk speed", c.walkSpeed);
+    if (database_->hasTable("creature_scale")) {
+        // creature_scale (Rasa.NET CreatureScaleEntry): the body's size as a factor of the model's - the client sizes the model with it
+        // and plays its walk at 1 / scale of its speed. For a boss sharing its rank and file's mesh (Goliath vs the Kael).
+        ImGui::Checkbox("Own size (creature_scale)", &d.hasScale);
+        if (d.hasScale) {
+            float scale = float(d.scale);
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(fieldWidth * 0.7f);
+            if (ImGui::DragFloat("##scale", &scale, 0.01f, 0.05f, 20.0f, "x %.2f")) d.scale = std::max(0.05f, scale);
+            ImGui::SetItemTooltip("The model drawn at this size; its walk played at 1 / %.2f of its speed. Must be above 0.", d.scale);
+        } else {
+            ImGui::SameLine();
+            ImGui::TextDisabled("the model's own size");
+        }
+    }
     if (database_->hasTable("creature_class_flag")) drawClassFlags(d);
     if (database_->hasTable("creature_battlecry")) drawBattlecry(d);
     if (database_->hasTable("npc_bark")) drawBarks(d);

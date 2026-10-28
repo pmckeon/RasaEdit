@@ -111,6 +111,7 @@ const char* controlPointLinkKindName(int32_t kind) {
         case 4: return "Waypoint";
         case 5: return "Boss";
         case 6: return "Clan lockbox";
+        case 7: return "Service NPC pool";
         default: return "unknown";
     }
 }
@@ -153,6 +154,47 @@ WorldDatabase::WorldDatabase(const std::string& spec, const std::string& mySqlPl
 WorldDatabase::~WorldDatabase() = default;
 
 bool WorldDatabase::hasTable(const std::string& table) const { return columns_.count(lower(table)) != 0; }
+
+int64_t WorldDatabase::largestId(const std::string& table) const {
+    if (!hasTable(table)) return 0;
+    Statement s(db_, "SELECT COALESCE(MAX(id), 0) FROM \"" + table + "\"");
+    return s.step() ? s.integer(0) : 0;
+}
+
+int64_t WorldDatabase::squadSpawnsElsewhere(int64_t typeId, int32_t mapContextId) const {
+    if (!hasTable("npc_squad_spawn")) return 0;
+    Statement s(db_, "SELECT COUNT(*) FROM npc_squad_spawn WHERE type_id = ?1 AND map_context_id <> ?2");
+    s.bindInt(1, typeId);
+    s.bindInt(2, mapContextId);
+    return s.step() ? s.integer(0) : 0;
+}
+
+const char* squadFormationName(int32_t formation) {
+    switch (formation) {
+        case 0: return "wedge";
+        case 1: return "column";
+        case 2: return "line abreast";
+        default: return "wedge (unknown value)";
+    }
+}
+
+const char* squadPathModeName(int32_t mode) {
+    switch (mode) {
+        case 0: return "loop (round again from the first)";
+        case 1: return "back the way it came";
+        case 2: return "once (stop at the end and hold)";
+        default: return "once (unknown value)";
+    }
+}
+
+void squadPlaceOffset(int32_t formation, float spacing, int place, float& across, float& ahead) {
+    // NpcSquads.Offset: odd places to the left, even to the right, a rank further back every two.
+    const float side = place % 2 == 1 ? -1.0f : 1.0f;
+    const int rank = (place + 1) / 2;
+    if (formation == 1) { across = 0; ahead = -float(place) * spacing; }
+    else if (formation == 2) { across = side * float(rank) * spacing; ahead = 0; }
+    else { across = side * float(rank) * spacing; ahead = -float(rank) * spacing; }
+}
 
 bool WorldDatabase::hasColumn(const std::string& table, const std::string& column) const {
     const auto it = columns_.find(lower(table));
@@ -200,6 +242,7 @@ void WorldDatabase::loadCreatures() {
     vendorPrices_.clear();
     vendorItems_.clear();
     barks_.clear();
+    scales_.clear();
     itemTemplates_.clear();
     creatureBattlecries_.clear();
     classBattlecries_.clear();
@@ -270,6 +313,14 @@ void WorldDatabase::loadCreatures() {
             creatures_.emplace(c.id, std::move(c));
         }
         std::sort(creatureList_.begin(), creatureList_.end(), [](const Creature& a, const Creature& b) { return a.id < b.id; });
+    }
+    if (hasTable("creature_scale") && requireColumns("creature_scale", {"id", "scale"})) {
+        Statement s(db_, "SELECT id, scale FROM creature_scale");
+        while (s.step()) scales_[s.int32(0)] = s.real(1);
+        for (Creature& c : creatureList_)
+            if (const auto it = scales_.find(c.id); it != scales_.end() && it->second > 0) c.scale = float(it->second);
+        for (auto& [id, c] : creatures_)
+            if (const auto it = scales_.find(id); it != scales_.end() && it->second > 0) c.scale = float(it->second);
     }
     if (requireColumns("creature_appearance", {"id", "slot_id", "class_id", "color"})) {
         Statement s(db_, "SELECT id, slot_id, class_id, color FROM creature_appearance ORDER BY id, slot_id");
@@ -409,6 +460,7 @@ bool sameCreatureDefinition(const CreatureDefinition& a, const CreatureDefinitio
     if (a.hasVendorPrice != b.hasVendorPrice || (a.hasVendorPrice && a.vendorPrice != b.vendorPrice)) return false;
     if (a.vendorItems != b.vendorItems) return false;
     if (a.barks != b.barks) return false;
+    if (a.hasScale != b.hasScale || (a.hasScale && a.scale != b.scale)) return false;
     if (a.hasBattlecry != b.hasBattlecry || (a.hasBattlecry && a.battlecryPackage != b.battlecryPackage)) return false;
     if (a.appearance.size() != b.appearance.size()) return false;
     for (size_t k = 0; k < a.appearance.size(); ++k)
@@ -651,6 +703,7 @@ std::vector<CreatureDefinition> WorldDatabase::creatureDefinitions() const {
         if (const auto it = vendorPrices_.find(c.id); it != vendorPrices_.end()) { d.hasVendorPrice = true; d.vendorPrice = it->second; }
         if (const auto it = vendorItems_.find(c.id); it != vendorItems_.end()) d.vendorItems = it->second;
         if (const auto it = barks_.find(c.id); it != barks_.end()) d.barks = it->second;
+        if (const auto it = scales_.find(c.id); it != scales_.end()) { d.hasScale = true; d.scale = it->second; }
         if (const auto it = creatureBattlecries_.find(c.id); it != creatureBattlecries_.end()) { d.hasBattlecry = true; d.battlecryPackage = it->second; }
         out.push_back(std::move(d));
     }
@@ -833,6 +886,23 @@ bool WorldDatabase::saveCreatures(const std::vector<CreatureDefinition>& saved, 
                     s.run(db_);
                 }
                 ++summary.updated;
+            }
+            // creature_scale (key: id): a row while the creature has one.
+            if (hasTable("creature_scale")) {
+                const bool hadScale = b && b->hasScale;
+                if (d.hasScale && !(d.scale > 0)) throw std::runtime_error("creature " + std::to_string(c.id) + ": scale must be above 0");
+                if (d.hasScale && (!hadScale || b->scale != d.scale)) {
+                    Statement s(db_, hadScale ? "UPDATE creature_scale SET scale = ?2 WHERE id = ?1" : "INSERT INTO creature_scale (id, scale) VALUES (?1, ?2)");
+                    s.bindInt(1, c.id);
+                    s.bindReal(2, d.scale);
+                    s.run(db_);
+                    ++(hadScale ? summary.updated : summary.inserted);
+                } else if (!d.hasScale && hadScale) {
+                    Statement s(db_, "DELETE FROM creature_scale WHERE id = ?1");
+                    s.bindInt(1, c.id);
+                    s.run(db_);
+                    ++summary.deleted;
+                }
             }
             // creature_battlecry scope 2 (key: scope, target_id).
             const bool hadCry = b && b->hasBattlecry;
@@ -1206,6 +1276,70 @@ WorldContent WorldDatabase::loadMap(int32_t mapContextId) {
             content.wormholeLocks.push_back(w);
         }
     }
+    // NPC squads (Rasa.NET upstream ec5d1916): every type, this map's paths, their points and this map's spawns. run / engage_range /
+    // arrival came in later migrations than the tables.
+    if (hasTable("npc_squad_type") && requireColumns("npc_squad_type", {"id", "name", "formation", "spacing", "engage_range"})) {
+        Statement s(db_, "SELECT id, name, formation, spacing, engage_range FROM npc_squad_type ORDER BY id");
+        while (s.step()) {
+            SquadType t;
+            t.id = s.integer(0);
+            t.name = s.text(1);
+            t.formation = s.int32(2);
+            t.spacing = s.real(3);
+            t.engageRange = s.real(4);
+            content.squadTypes.push_back(t);
+        }
+        if (hasTable("npc_squad_member") && requireColumns("npc_squad_member", {"type_id", "slot", "creature_id", "min_count", "max_count"})) {
+            Statement m(db_, "SELECT type_id, slot, creature_id, min_count, max_count FROM npc_squad_member ORDER BY type_id, slot");
+            while (m.step())
+                for (SquadType& t : content.squadTypes)
+                    if (t.id == m.integer(0)) t.members.push_back(SquadMember{m.int32(1), m.int32(2), m.int32(3), m.int32(4)});
+        }
+    }
+    if (hasTable("npc_squad_path") && requireColumns("npc_squad_path", {"id", "map_context_id", "name", "mode"})) {
+        Statement s(db_, "SELECT id, name, mode FROM npc_squad_path WHERE map_context_id = ?1 ORDER BY id");
+        s.bindInt(1, mapContextId);
+        while (s.step()) content.squadPaths.push_back(SquadPath{s.integer(0), s.text(1), s.int32(2)});
+        if (!content.squadPaths.empty() && hasTable("npc_squad_path_point") &&
+            requireColumns("npc_squad_path_point", {"path_id", "step", "pos_x", "pos_y", "pos_z", "pause_ms"})) {
+            const bool run = hasColumn("npc_squad_path_point", "run"), range = hasColumn("npc_squad_path_point", "engage_range");
+            Statement p(db_, std::string("SELECT q.path_id, q.step, q.pos_x, q.pos_y, q.pos_z, q.pause_ms") + (run ? ", q.run" : ", 0") +
+                                 (range ? ", q.engage_range" : ", 0") +
+                                 " FROM npc_squad_path_point q JOIN npc_squad_path p ON p.id = q.path_id WHERE p.map_context_id = ?1 ORDER BY q.path_id, q.step");
+            p.bindInt(1, mapContextId);
+            while (p.step()) {
+                SquadPathPoint point;
+                point.pathId = p.integer(0);
+                point.step = p.int32(1);
+                point.position = p.vec3(2);
+                point.pauseMs = p.int32(5);
+                point.run = p.int32(6) != 0;
+                point.engageRange = p.real(7);
+                content.squadPoints.push_back(point);
+            }
+        }
+    }
+    if (hasTable("npc_squad_spawn") &&
+        requireColumns("npc_squad_spawn", {"id", "map_context_id", "type_id", "path_id", "pos_x", "pos_y", "pos_z", "rotation", "respawn_seconds", "enabled",
+                                           "comment"})) {
+        const bool arrival = hasColumn("npc_squad_spawn", "arrival");
+        Statement s(db_, std::string("SELECT id, type_id, path_id, pos_x, pos_y, pos_z, rotation, respawn_seconds, enabled, comment") +
+                             (arrival ? ", arrival" : ", 0") + " FROM npc_squad_spawn WHERE map_context_id = ?1 ORDER BY id");
+        s.bindInt(1, mapContextId);
+        while (s.step()) {
+            SquadSpawn spawn;
+            spawn.id = s.integer(0);
+            spawn.typeId = s.integer(1);
+            spawn.pathId = s.integer(2);
+            spawn.position = s.vec3(3);
+            spawn.rotation = float(s.real(6));
+            spawn.respawnSeconds = s.int32(7);
+            spawn.enabled = s.int32(8) != 0;
+            spawn.comment = s.text(9);
+            spawn.arrival = s.int32(10);
+            content.squadSpawns.push_back(spawn);
+        }
+    }
     return content;
 }
 
@@ -1234,6 +1368,28 @@ bool same(const SpawnArrival& a, const SpawnArrival& b) {
 bool same(const PatrolStep& a, const PatrolStep& b) {
     return a.poolId == b.poolId && a.step == b.step && sameVec(a.position, b.position) && a.hasFacing == b.hasFacing &&
            (!a.hasFacing || a.facing == b.facing) && a.pauseMs == b.pauseMs;
+}
+
+bool sameMembers(const SquadType& a, const SquadType& b) {
+    if (a.members.size() != b.members.size()) return false;
+    for (size_t i = 0; i < a.members.size(); ++i) {
+        const SquadMember& x = a.members[i];
+        const SquadMember& y = b.members[i];
+        if (x.slot != y.slot || x.creatureId != y.creatureId || x.minCount != y.minCount || x.maxCount != y.maxCount) return false;
+    }
+    return true;
+}
+bool sameTypeRow(const SquadType& a, const SquadType& b) {
+    return a.id == b.id && a.name == b.name && a.formation == b.formation && a.spacing == b.spacing && a.engageRange == b.engageRange;
+}
+bool same(const SquadPath& a, const SquadPath& b) { return a.id == b.id && a.name == b.name && a.mode == b.mode; }
+bool same(const SquadPathPoint& a, const SquadPathPoint& b) {
+    return a.pathId == b.pathId && a.step == b.step && sameVec(a.position, b.position) && a.pauseMs == b.pauseMs && a.run == b.run &&
+           a.engageRange == b.engageRange;
+}
+bool same(const SquadSpawn& a, const SquadSpawn& b) {
+    return a.id == b.id && a.typeId == b.typeId && a.pathId == b.pathId && sameVec(a.position, b.position) && a.rotation == b.rotation &&
+           a.respawnSeconds == b.respawnSeconds && a.arrival == b.arrival && a.enabled == b.enabled && a.comment == b.comment;
 }
 
 bool same(const Teleporter& a, const Teleporter& b) {
@@ -2083,6 +2239,141 @@ bool WorldDatabase::save(const WorldContent& saved, const WorldContent& edited, 
                 if (w.id != 0) s.bindInt(6, w.id);
                 s.run(db_);
                 ++(w.id == 0 ? summary.inserted : summary.updated);
+            }
+        }
+
+        // NPC squads (Rasa.NET NpcSquads). Ids are given by the editor, as by the server's .squad command, so a row is new when the
+        // saved content lacks its id. Types are database-wide; a changed type's members are replaced as a set (key type_id, slot).
+        // Paths, points and spawns are this map's; a deleted path takes its points, a deleted type its members.
+        if (hasTable("npc_squad_type")) {
+            for (int64_t id : deletedIds(saved.squadTypes, edited.squadTypes)) {
+                for (const char* sql : {"DELETE FROM npc_squad_member WHERE type_id = ?1", "DELETE FROM npc_squad_type WHERE id = ?1"}) {
+                    Statement s(db_, sql);
+                    s.bindInt(1, id);
+                    s.run(db_);
+                }
+                ++summary.deleted;
+            }
+            for (const SquadType& t : edited.squadTypes) {
+                const SquadType* before = findById(saved.squadTypes, t.id);
+                const bool rowSame = before && sameTypeRow(*before, t), membersSame = before && sameMembers(*before, t);
+                if (rowSame && membersSame) continue;
+                if (!rowSame) {
+                    Statement s(db_, before ? "UPDATE npc_squad_type SET name = ?2, formation = ?3, spacing = ?4, engage_range = ?5 WHERE id = ?1"
+                                            : "INSERT INTO npc_squad_type (id, name, formation, spacing, engage_range) VALUES (?1, ?2, ?3, ?4, ?5)");
+                    s.bindInt(1, t.id);
+                    s.bindText(2, t.name);
+                    s.bindInt(3, t.formation);
+                    s.bindReal(4, t.spacing);
+                    s.bindReal(5, t.engageRange);
+                    s.run(db_);
+                }
+                if (!membersSame) {
+                    if (before) {
+                        Statement s(db_, "DELETE FROM npc_squad_member WHERE type_id = ?1");
+                        s.bindInt(1, t.id);
+                        s.run(db_);
+                    }
+                    for (const SquadMember& m : t.members) {
+                        Statement s(db_, "INSERT INTO npc_squad_member (type_id, slot, creature_id, min_count, max_count) VALUES (?1, ?2, ?3, ?4, ?5)");
+                        s.bindInt(1, t.id);
+                        s.bindInt(2, m.slot);
+                        s.bindInt(3, m.creatureId);
+                        s.bindInt(4, m.minCount);
+                        s.bindInt(5, m.maxCount);
+                        s.run(db_);
+                    }
+                }
+                ++(before ? summary.updated : summary.inserted);
+            }
+        }
+        if (hasTable("npc_squad_path")) {
+            const bool run = hasColumn("npc_squad_path_point", "run"), range = hasColumn("npc_squad_path_point", "engage_range");
+            auto findPoint = [](const std::vector<SquadPathPoint>& points, int64_t path, int32_t step) -> const SquadPathPoint* {
+                for (const SquadPathPoint& p : points)
+                    if (p.pathId == path && p.step == step) return &p;
+                return nullptr;
+            };
+            for (const SquadPathPoint& b : saved.squadPoints) {
+                if (findPoint(edited.squadPoints, b.pathId, b.step)) continue;
+                Statement s(db_, "DELETE FROM npc_squad_path_point WHERE path_id = ?1 AND step = ?2");
+                s.bindInt(1, b.pathId);
+                s.bindInt(2, b.step);
+                s.run(db_);
+                ++summary.deleted;
+            }
+            for (int64_t id : deletedIds(saved.squadPaths, edited.squadPaths)) {
+                Statement s(db_, "DELETE FROM npc_squad_path WHERE id = ?1");
+                s.bindInt(1, id);
+                s.run(db_);
+                ++summary.deleted;
+            }
+            for (const SquadPath& p : edited.squadPaths) {
+                const SquadPath* before = findById(saved.squadPaths, p.id);
+                if (before && same(*before, p)) continue;
+                Statement s(db_, before ? "UPDATE npc_squad_path SET name = ?3, mode = ?4 WHERE id = ?1 AND map_context_id = ?2"
+                                        : "INSERT INTO npc_squad_path (id, map_context_id, name, mode) VALUES (?1, ?2, ?3, ?4)");
+                s.bindInt(1, p.id);
+                s.bindInt(2, context);
+                s.bindText(3, p.name);
+                s.bindInt(4, p.mode);
+                s.run(db_);
+                ++(before ? summary.updated : summary.inserted);
+            }
+            for (const SquadPathPoint& e : edited.squadPoints) {
+                const SquadPathPoint* before = findPoint(saved.squadPoints, e.pathId, e.step);
+                if (before && same(*before, e)) continue;
+                const std::string sql =
+                    before ? std::string("UPDATE npc_squad_path_point SET pos_x = ?3, pos_y = ?4, pos_z = ?5, pause_ms = ?6") + (run ? ", run = ?7" : "") +
+                                 (range ? ", engage_range = ?8" : "") + " WHERE path_id = ?1 AND step = ?2"
+                           : std::string("INSERT INTO npc_squad_path_point (path_id, step, pos_x, pos_y, pos_z, pause_ms") + (run ? ", run" : "") +
+                                 (range ? ", engage_range" : "") + ") VALUES (?1, ?2, ?3, ?4, ?5, ?6" + (run ? ", ?7" : "") + (range ? ", ?8" : "") + ")";
+                Statement s(db_, sql);
+                s.bindInt(1, e.pathId);
+                s.bindInt(2, e.step);
+                s.bindReal(3, e.position.x);
+                s.bindReal(4, e.position.y);
+                s.bindReal(5, e.position.z);
+                s.bindInt(6, e.pauseMs);
+                if (run) s.bindInt(7, e.run ? 1 : 0);
+                if (range) s.bindReal(8, e.engageRange);
+                s.run(db_);
+                ++(before ? summary.updated : summary.inserted);
+            }
+        }
+        if (hasTable("npc_squad_spawn")) {
+            const bool arrival = hasColumn("npc_squad_spawn", "arrival");
+            for (int64_t id : deletedIds(saved.squadSpawns, edited.squadSpawns)) {
+                Statement s(db_, "DELETE FROM npc_squad_spawn WHERE id = ?1");
+                s.bindInt(1, id);
+                s.run(db_);
+                ++summary.deleted;
+            }
+            for (const SquadSpawn& p : edited.squadSpawns) {
+                const SquadSpawn* before = findById(saved.squadSpawns, p.id);
+                if (before && same(*before, p)) continue;
+                const std::string sql =
+                    before ? std::string("UPDATE npc_squad_spawn SET type_id = ?3, path_id = ?4, pos_x = ?5, pos_y = ?6, pos_z = ?7, rotation = ?8, "
+                                         "respawn_seconds = ?9, enabled = ?10, comment = ?11") +
+                                 (arrival ? ", arrival = ?12" : "") + " WHERE id = ?1 AND map_context_id = ?2"
+                           : std::string("INSERT INTO npc_squad_spawn (id, map_context_id, type_id, path_id, pos_x, pos_y, pos_z, rotation, respawn_seconds, "
+                                         "enabled, comment") +
+                                 (arrival ? ", arrival" : "") + ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11" + (arrival ? ", ?12" : "") + ")";
+                Statement s(db_, sql);
+                s.bindInt(1, p.id);
+                s.bindInt(2, context);
+                s.bindInt(3, p.typeId);
+                s.bindInt(4, p.pathId);
+                s.bindReal(5, p.position.x);
+                s.bindReal(6, p.position.y);
+                s.bindReal(7, p.position.z);
+                s.bindReal(8, p.rotation);
+                s.bindInt(9, p.respawnSeconds);
+                s.bindInt(10, p.enabled ? 1 : 0);
+                s.bindText(11, p.comment);
+                if (arrival) s.bindInt(12, p.arrival);
+                s.run(db_);
+                ++(before ? summary.updated : summary.inserted);
             }
         }
 

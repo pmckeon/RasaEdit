@@ -37,6 +37,8 @@ list(APPEND RASAEDIT_SQLITE unofficial::libmariadb)
 
 # Tabula Rasa format library (needs zlib, also from vcpkg); its command-line tools are not built here.
 add_subdirectory(external/trformats)
+# Recast + Detour (navmesh building and queries; the Navmesh workspace).
+add_subdirectory(external/recastnavigation)
 
 add_executable (RasaEdit
     "src/RasaEdit.cpp" "src/RasaEdit.h"
@@ -72,6 +74,7 @@ add_executable (RasaEdit
     "src/UiSchema.cpp" "src/UiSchema.h"
     "src/UiWorkspace.cpp" "src/UiWorkspace.h" "src/TextWorkspace.cpp" "src/TextWorkspace.h"
     "src/UiDefinitions.cpp"
+    "src/NavMeshBuild.cpp" "src/NavMeshBuild.h" "src/NavMeshWorkspace.cpp" "src/NavMeshWorkspace.h"
 )
 
 # Link everything together
@@ -81,6 +84,7 @@ target_link_libraries(RasaEdit PRIVATE
     imgui::imgui
     Freetype::Freetype
     trformats
+    recastnavigation
     ${RASAEDIT_SQLITE}
 )
 
@@ -104,15 +108,15 @@ rasaedit_copy_mariadb_plugins(RasaEdit)
 # Headless rendering test (renders a map offscreen and writes raw RGBA; works on any Vulkan driver).
 option(RASAEDIT_BUILD_TESTS "Build the headless viewport test" OFF)
 if (RASAEDIT_BUILD_TESTS)
-    add_executable(viewport_test tests/viewport_test.cpp src/Renderer.cpp src/SceneView.cpp src/PvsBuilder.cpp src/ParticleSim.cpp src/Beams.cpp src/GpuTexture.cpp src/WorldDatabase.cpp src/Migrations.cpp src/DbConnection.cpp src/Avatar.cpp src/UiCanvas.cpp src/UiSchema.cpp src/MissionValidation.cpp src/Json.cpp src/ModelExchange.cpp src/ModelImport.cpp src/GameConfig.cpp src/RasaNetMapUsables.cpp)
+    add_executable(viewport_test tests/viewport_test.cpp src/Renderer.cpp src/SceneView.cpp src/PvsBuilder.cpp src/ParticleSim.cpp src/Beams.cpp src/GpuTexture.cpp src/WorldDatabase.cpp src/Migrations.cpp src/DbConnection.cpp src/Avatar.cpp src/UiCanvas.cpp src/UiSchema.cpp src/MissionValidation.cpp src/Json.cpp src/ModelExchange.cpp src/ModelImport.cpp src/GameConfig.cpp src/RasaNetMapUsables.cpp src/NavMeshBuild.cpp)
     target_include_directories(viewport_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(viewport_test PRIVATE SDL3::SDL3 Freetype::Freetype trformats ${RASAEDIT_SQLITE})
+    target_link_libraries(viewport_test PRIVATE SDL3::SDL3 Freetype::Freetype trformats recastnavigation ${RASAEDIT_SQLITE})
 
     # Whole-editor smoke test: real ImGui frames and both workspaces, headless.
     add_executable(ui_smoke_test tests/ui_smoke_test.cpp src/Editor.cpp src/EditorContext.cpp src/ClientWorkspace.cpp src/ClientPvs.cpp src/ClientCollision.cpp src/Collision.cpp src/GameConfig.cpp src/RasaNetMapUsables.cpp src/ServerWorkspace.cpp src/MissionEditor.cpp src/Lookups.cpp src/ModelExchange.cpp src/ModelImport.cpp src/BlenderPanel.cpp src/AssetsWorkspace.cpp src/ModelAnimations.cpp src/MissionValidation.cpp src/Json.cpp src/LootEditor.cpp src/ModuleEditor.cpp src/RecipeEditor.cpp src/Panels.cpp src/AssetPreview.cpp src/SoundPlayer.cpp src/Bink.cpp
-                   src/Renderer.cpp src/SceneView.cpp src/PvsBuilder.cpp src/ParticleSim.cpp src/Beams.cpp src/GpuTexture.cpp src/WorldDatabase.cpp src/Migrations.cpp src/DbConnection.cpp src/Avatar.cpp src/TerrainOverview.cpp src/RadarMap.cpp src/UiCanvas.cpp src/UiSchema.cpp src/UiWorkspace.cpp src/UiDefinitions.cpp src/TextWorkspace.cpp)
+                   src/Renderer.cpp src/SceneView.cpp src/PvsBuilder.cpp src/ParticleSim.cpp src/Beams.cpp src/GpuTexture.cpp src/WorldDatabase.cpp src/Migrations.cpp src/DbConnection.cpp src/Avatar.cpp src/TerrainOverview.cpp src/RadarMap.cpp src/UiCanvas.cpp src/UiSchema.cpp src/UiWorkspace.cpp src/UiDefinitions.cpp src/TextWorkspace.cpp src/NavMeshBuild.cpp src/NavMeshWorkspace.cpp)
     target_include_directories(ui_smoke_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(ui_smoke_test PRIVATE SDL3::SDL3 SDL3_mixer::SDL3_mixer imgui::imgui Freetype::Freetype trformats ${RASAEDIT_SQLITE})
+    target_link_libraries(ui_smoke_test PRIVATE SDL3::SDL3 SDL3_mixer::SDL3_mixer imgui::imgui Freetype::Freetype trformats recastnavigation ${RASAEDIT_SQLITE})
     set_property(TARGET ui_smoke_test PROPERTY CXX_STANDARD 20)
     set_property(TARGET viewport_test PROPERTY CXX_STANDARD 20)
     rasaedit_copy_mariadb_plugins(viewport_test)
@@ -168,6 +172,7 @@ if (RASAEDIT_VCPKG)
         endif()
     endforeach()
 endif()
+install(FILES "external/recastnavigation/License.txt" DESTINATION licenses RENAME "recastnavigation.txt")     # compiled in (zlib licence)
 install(FILES "packaging/README.txt" DESTINATION .)
 install(FILES "LICENSE" DESTINATION . RENAME "LICENSE.txt")
 

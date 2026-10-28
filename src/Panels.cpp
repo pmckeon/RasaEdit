@@ -44,6 +44,8 @@ void drawMarkerLegend() {
     row(markerColour::worldContainer, "World container (lootable crate, locker, corpse)");
     row(markerColour::arrival, "Spawn arrival (dropship pad / Bane teleporter), line to its pool");
     row(markerColour::patrol, "Patrol step, lines along the pool's circuit");
+    row(markerColour::squadSpawn, "NPC squad spawn, its members in formation, line to its path");
+    row(markerColour::squadPoint, "NPC squad path point, lines along the route");
     row(markerColour::mapLink, "Map link");
     row(markerColour::mapLinkDisabled, "Map link (disabled)");
     row(markerColour::mapScreenMarker, "Client map-screen marker, line to its bound object");
@@ -342,6 +344,36 @@ void OverviewPanel::draw(EditorContext& ctx, const char* title, const OverviewLa
                 draw->AddCircleFilled(p, 3.5f, toU32(markerColour::patrol), 8);
                 consider(p, Selection{SelectionKind::PatrolStep, k});
             }
+            // NPC squads: path points with the route (closed for looping paths), spawns with a line to their path's first point.
+            for (size_t k = 0; k < server.squadPoints.size(); ++k) {
+                const SquadPathPoint& q = server.squadPoints[k];
+                const ImVec2 p = toScreen(q.position.x, q.position.z);
+                size_t next = k + 1;
+                if (next >= server.squadPoints.size() || server.squadPoints[next].pathId != q.pathId) {
+                    int32_t mode = 0;
+                    for (const SquadPath& path : server.squadPaths)
+                        if (path.id == q.pathId) mode = path.mode;
+                    next = k;
+                    if (mode == 0)
+                        while (next > 0 && server.squadPoints[next - 1].pathId == q.pathId) --next;
+                }
+                if (next != k)
+                    draw->AddLine(p, toScreen(server.squadPoints[next].position.x, server.squadPoints[next].position.z),
+                                  toU32(markerColour::squadPoint) & 0xC0FFFFFF, 1.5f);
+                draw->AddCircleFilled(p, 3.5f, toU32(markerColour::squadPoint), 8);
+                consider(p, Selection{SelectionKind::SquadPoint, k});
+            }
+            for (size_t k = 0; k < server.squadSpawns.size(); ++k) {
+                const SquadSpawn& spawn = server.squadSpawns[k];
+                const ImVec2 p = toScreen(spawn.position.x, spawn.position.z);
+                for (const SquadPathPoint& q : server.squadPoints)
+                    if (q.pathId == spawn.pathId && spawn.pathId != 0) {
+                        draw->AddLine(p, toScreen(q.position.x, q.position.z), toU32(markerColour::squadSpawn) & 0xA0FFFFFF, 1.0f);
+                        break;
+                    }
+                draw->AddQuadFilled(ImVec2(p.x, p.y - 5), ImVec2(p.x + 5, p.y), ImVec2(p.x, p.y + 5), ImVec2(p.x - 5, p.y), toU32(markerColour::squadSpawn));
+                consider(p, Selection{SelectionKind::SquadSpawn, k});
+            }
             // The client's map-screen markers: a ring, a line to the object bound to it (map_marker, or a control point's
             // marker_entity_id); the tooltip names the marker and its binding.
             if (layers.clientMarkers && ctx.scene) {
@@ -466,7 +498,7 @@ void ViewportPanel::applyOptions(const ViewSettings& view, SceneView& scene) con
     scene.showLightMarkers = view.lightMarkers && !serverControls_;      // selectable only where map entities are
     scene.showSoundMarkers = view.soundMarkers && !serverControls_;
     scene.showCollision = view.collision;
-    scene.showNavMesh = view.navMesh;
+    scene.showNavMesh = view.navMesh && serverControls_;           // server data: the Server workspace only
     scene.showServer = options.showServer;
     scene.showMissionAreas = options.showMissionAreas;
     scene.showRegions = options.showRegions;
@@ -593,8 +625,8 @@ void ViewportPanel::draw(EditorContext& ctx, const char* title, Selection& selec
                 "Red: a surface the game drops (its bone has no WSName, or the entity's map flag turns surfaces off).\n"
                 "Grey outlines: box / sphere volumes, which the player does not collide with on map objects.\n"
                 "Terrain collides everywhere except its holes and is not drawn here.");
-            ImGui::Checkbox("Navmesh (server)", &ctx.view.navMesh);
-            if (ImGui::IsItemHovered())
+            if (serverControls_) ImGui::Checkbox("Navmesh (server)", &ctx.view.navMesh);
+            if (serverControls_ && ImGui::IsItemHovered())
                 ImGui::SetTooltip("Where the server lets creatures walk: Rasa.NET's navmesh for this map (built offline by Rasa.NavMesh\n"
                                   "from the terrain and the map's collision; map edits reach it only after a rebuild).\n"
                                   "Green: walkable polygons, outer edges brighter. Violet: polygons flagged underground.\n%s",
@@ -833,8 +865,57 @@ void ViewportPanel::draw(EditorContext& ctx, const char* title, Selection& selec
         if (focused && ImGui::IsKeyPressed(ImGuiKey_Delete)) hooks->deleteSelected();
     }
 
+    // A brush tool takes the left button: dabs on the first surface under the cursor while it is held; Ctrl+wheel sets its radius.
+    const bool brushOn = brush && brush->active();
+    if (brushOn) {
+        tr::Vec3 rayOrigin, rayDirection, hit;
+        scene.viewRay(mouseNdcX, mouseNdcY, rayOrigin, rayDirection);
+        const bool onSurface = hovered && scene.surfacePoint(rayOrigin, rayDirection, rayOrigin.y - 10.0f, hit);
+        if (hovered && io.KeyCtrl && io.MouseWheel != 0.0f)
+            brush->setRadius(std::clamp(brush->radius() * std::pow(1.15f, io.MouseWheel), 0.25f, 100.0f));
+        if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) brushing_ = true;
+        if (brushing_ && ImGui::IsMouseDown(ImGuiMouseButton_Left) && onSurface) brush->dab(hit);
+        if (brushing_ && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            brushing_ = false;
+            brush->endStroke();
+        }
+        // The ring: projected circles on the surface (the view-projection the scene draws with).
+        const Mat4 viewProjection = multiply(cam.projectionMatrix(size.x / size.y), cam.viewMatrix());
+        auto toScreen = [&](const tr::Vec3& p, ImVec2& out) {
+            const float x = rowDot(viewProjection.row0, p.x, p.y, p.z, 1), y = rowDot(viewProjection.row1, p.x, p.y, p.z, 1);
+            const float w = rowDot(viewProjection.row3, p.x, p.y, p.z, 1);
+            if (w <= 0.01f) return false;
+            out = ImVec2(origin.x + (x / w * 0.5f + 0.5f) * size.x, origin.y + (0.5f - y / w * 0.5f) * size.y);
+            return true;
+        };
+        draw->PushClipRect(origin, ImVec2(origin.x + size.x, origin.y + size.y), true);
+        auto ring = [&](const tr::Vec3& c, float r, ImU32 colour, float thickness) {
+            ImVec2 points[48];
+            int n = 0;
+            for (int k = 0; k < 48; ++k) {
+                const float a = float(k) / 48.0f * 6.2831853f;
+                if (!toScreen(tr::Vec3{c.x + r * std::cos(a), c.y, c.z + r * std::sin(a)}, points[n])) return;
+                ++n;
+            }
+            draw->AddPolyline(points, n, colour, ImDrawFlags_Closed, thickness);
+        };
+        if (const std::vector<tr::Vec3>* dabs = brush->strokeDabs()) {
+            const ImU32 faint = (brush->colour() & 0x00FFFFFF) | 0x60000000;
+            for (size_t k = 0; k < dabs->size() && k < 400; ++k) ring((*dabs)[k], brush->radius(), faint, 1.0f);
+        }
+        if (onSurface) {
+            ring(hit, brush->radius(), brush->colour(), 2.0f);
+            ImVec2 centre;
+            if (toScreen(hit, centre)) draw->AddCircleFilled(centre, 3.0f, brush->colour());
+        }
+        draw->PopClipRect();
+    } else if (brushing_) {
+        brushing_ = false;
+        if (brush) brush->endStroke();
+    }
+
     // Left click (without dragging) picks; empty space deselects.
-    if (hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left) && !ImGui::IsMouseDragPastThreshold(ImGuiMouseButton_Left))
+    if (!brushOn && hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left) && !ImGui::IsMouseDragPastThreshold(ImGuiMouseButton_Left))
         selection = scene.pick(mouseNdcX, mouseNdcY, pickEntities, pickServer);
 
     // Status overlay.
@@ -855,7 +936,8 @@ void ViewportPanel::draw(EditorContext& ctx, const char* title, Selection& selec
         }
         ImGui::EndTooltip();
     }
-    const char* hint = !focused ? "Click in the viewport to use the keyboard (WASD, Q/E)"
+    const char* hint = brushOn ? "Brush: drag to paint / erase  Ctrl+wheel: radius  |  WASD/QE move  RMB look  MMB pan"
+                       : !focused ? "Click in the viewport to use the keyboard (WASD, Q/E)"
                        : editing ? "WASD/QE move  RMB look  MMB pan  F focus  Esc deselect  |  drag: move  Ctrl+wheel: rotate  Del: delete  Ctrl+D: duplicate"
                                  : "WASD move  Q/E down/up  Shift fast  RMB look  wheel move (RMB+wheel: speed)  MMB pan  F focus  Esc deselect";
     const float hintY = origin.y + size.y - ImGui::GetFontSize() - 6;

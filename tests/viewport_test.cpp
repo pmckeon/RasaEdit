@@ -13,6 +13,7 @@
 #include "geofile.h"
 #include "image.h"
 #include "navmesh.h"
+#include "NavMeshBuild.h"
 #include "ModelExchange.h"
 #include "Json.h"
 #include "MissionValidation.h"
@@ -32,6 +33,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 
 // An environment variable's value, or nullptr when it is unset or empty (PowerShell leaves cleared variables empty).
 static const char* envValue(const char* name) {
@@ -1021,6 +1023,31 @@ int main(int argc, char** argv) {
         // RASA_NAVSCAN=<folder>: read every server navmesh (<map>.nav, tr::readNavMesh); tiles, polygons, vertices, detail triangles,
         // off-mesh connections, polygons per flag / area, and files not read to their last byte. RASA_NAVSCAN_FILE=<name> prints that
         // file's per-tile counts (for a check against DotRecast's own reader).
+        // RASA_NAVROUNDTRIP=<folder>: reads every <map>.nav and writes it back with tr::writeNavMesh; the bytes must be the same.
+        if (const char* navFolder = envValue("RASA_NAVROUNDTRIP")) {
+            size_t files = 0, same = 0;
+            for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::u8path(navFolder))) {
+                if (entry.path().extension() != ".nav") continue;
+                ++files;
+                std::ifstream in(entry.path(), std::ios::binary);
+                const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                const auto name = entry.path().filename().u8string();
+                try {
+                    const std::vector<uint8_t> written = tr::writeNavMesh(tr::readNavMesh(bytes));
+                    if (written == bytes) ++same;
+                    else {
+                        size_t at = 0;
+                        while (at < written.size() && at < bytes.size() && written[at] == bytes[at]) ++at;
+                        std::printf("nav round trip %s: differs at byte %zu (%zu written, %zu read)\n", std::string(name.begin(), name.end()).c_str(), at,
+                                    written.size(), bytes.size());
+                    }
+                } catch (const std::exception& e) {
+                    std::printf("nav round trip %s: %s\n", std::string(name.begin(), name.end()).c_str(), e.what());
+                }
+            }
+            std::printf("nav round trip: %zu / %zu files byte-identical\n", same, files);
+            return 0;
+        }
         if (const char* navFolder = envValue("RASA_NAVSCAN")) {
             size_t files = 0, failed = 0, inexact = 0, tiles = 0, polys = 0, verts = 0, detailTris = 0, offMesh = 0, offMeshPolys = 0;
             std::map<int, size_t> byFlags, byArea;
@@ -2203,6 +2230,135 @@ int main(int argc, char** argv) {
                 scene.setServerContent(&content, database.get(), [&](int32_t id) { return data.classMeshName(id); },
                                        [&](const Creature& c) { return resolveAvatar(data, *database, c); });
             }
+            // RASA_SAVETEST with the NPC squad tables (Rasa.NET development ec5d1916): add a type (column, 2 m, two member lines), a
+            // back-and-forth path of three points and a spawn walking it; change an existing type's spacing and members and an existing
+            // point's pause when the world has them; save, reload and compare; check the spawn's formation figures; then delete the
+            // new path's middle point, save and compare; and restore everything.
+            if (envValue("RASA_SAVETEST") && database->hasTable("npc_squad_spawn") && database->creatureList().size() >= 2) {
+                const WorldContent original = content;
+                WorldContent edited = content;
+                auto next = [&](const char* table, auto& rows) {
+                    int64_t largest = database->largestId(table);
+                    for (const auto& r : rows) largest = std::max(largest, r.id);
+                    return largest + 1;
+                };
+                const int32_t c1 = database->creatureList()[0].id, c2 = database->creatureList()[1].id;
+                SquadType type;
+                type.id = next("npc_squad_type", edited.squadTypes);
+                type.name = "save test squad";
+                type.formation = 1;
+                type.spacing = 2.0;
+                type.engageRange = 25.0;
+                type.members = {SquadMember{1, c1, 1, 1}, SquadMember{2, c2, 2, 3}};
+                SquadPath path;
+                path.id = next("npc_squad_path", edited.squadPaths);
+                path.name = "save test path";
+                path.mode = 1;
+                const tr::Vec3 base = edited.spawnPools.empty() ? tr::Vec3{0, 0, 0} : edited.spawnPools.front().position;
+                for (int32_t k = 1; k <= 3; ++k) {
+                    SquadPathPoint q;
+                    q.pathId = path.id;
+                    q.step = k;
+                    q.position = tr::Vec3{base.x + 10.0f * k, base.y, base.z};
+                    q.pauseMs = 500 * k;
+                    q.run = k == 2;
+                    q.engageRange = k == 3 ? 40.0 : 0.0;
+                    edited.squadPoints.push_back(q);
+                }
+                SquadSpawn spawn;
+                spawn.id = next("npc_squad_spawn", edited.squadSpawns);
+                spawn.typeId = type.id;
+                spawn.pathId = path.id;
+                spawn.position = base;
+                spawn.rotation = 0.0f;                                  // faces -z: the column goes back along +z
+                spawn.respawnSeconds = 300;
+                spawn.arrival = 1;
+                spawn.enabled = false;
+                spawn.comment = "save test spawn";
+                const bool hadTypes = !edited.squadTypes.empty(), hadPoints = !edited.squadPoints.empty() && edited.squadPoints.front().pathId != path.id;
+                if (hadTypes) {
+                    edited.squadTypes.front().spacing += 0.5;
+                    edited.squadTypes.front().members.push_back(SquadMember{200, c2, 0, 1});
+                }
+                if (hadPoints) edited.squadPoints.front().pauseMs += 250;
+                edited.squadTypes.push_back(type);
+                edited.squadPaths.push_back(path);
+                edited.squadSpawns.push_back(spawn);
+                std::stable_sort(edited.squadPoints.begin(), edited.squadPoints.end(),
+                                 [](const SquadPathPoint& a, const SquadPathPoint& b) { return a.pathId != b.pathId ? a.pathId < b.pathId : a.step < b.step; });
+                WorldDatabase::SaveSummary summary;
+                std::string error;
+                const bool saved = database->save(original, edited, summary, error);
+                WorldContent reloaded = database->loadMap(content.mapContextId);
+                auto typeOf = [](const WorldContent& c, int64_t id) -> const SquadType* {
+                    for (const SquadType& t : c.squadTypes) if (t.id == id) return &t;
+                    return nullptr;
+                };
+                const SquadType* rt = typeOf(reloaded, type.id);
+                const bool typeOk = rt && rt->name == type.name && rt->formation == 1 && rt->spacing == 2.0 && rt->engageRange == 25.0 &&
+                                    rt->members.size() == 2 && rt->members[1].creatureId == c2 && rt->members[1].minCount == 2 && rt->members[1].maxCount == 3;
+                bool editedTypeOk = !hadTypes;
+                if (hadTypes) {
+                    const SquadType* e = typeOf(reloaded, edited.squadTypes.front().id);
+                    editedTypeOk = e && e->spacing == edited.squadTypes.front().spacing && e->members.size() == edited.squadTypes.front().members.size() &&
+                                   e->members.back().slot == 200;
+                }
+                const bool runColumn = database->hasColumn("npc_squad_path_point", "run"), arrivalColumn = database->hasColumn("npc_squad_spawn", "arrival");
+                int pointsOk = 0;
+                bool editedPointOk = !hadPoints;
+                for (const SquadPathPoint& q : reloaded.squadPoints) {
+                    if (q.pathId == path.id && q.pauseMs == 500 * q.step && std::fabs(q.position.x - (base.x + 10.0f * q.step)) < 1e-3f &&
+                        (!runColumn || q.run == (q.step == 2)) && (!runColumn || q.engageRange == (q.step == 3 ? 40.0 : 0.0)))
+                        ++pointsOk;
+                    if (hadPoints && q.pathId == edited.squadPoints.front().pathId && q.step == edited.squadPoints.front().step)
+                        editedPointOk = q.pauseMs == edited.squadPoints.front().pauseMs;
+                }
+                bool pathOk = false, spawnOk = false;
+                size_t spawnIndex = 0;
+                for (const SquadPath& r : reloaded.squadPaths) pathOk = pathOk || (r.id == path.id && r.name == path.name && r.mode == 1);
+                for (size_t k = 0; k < reloaded.squadSpawns.size(); ++k) {
+                    const SquadSpawn& r = reloaded.squadSpawns[k];
+                    if (r.id != spawn.id) continue;
+                    spawnIndex = k;
+                    spawnOk = r.typeId == type.id && r.pathId == path.id && r.respawnSeconds == 300 && !r.enabled && r.comment == spawn.comment &&
+                              (!arrivalColumn || r.arrival == 1);
+                }
+                // Figures: 1 + 3 (each line's max), a column 2 m apart going back along +z (rotation 0 faces -z).
+                content = reloaded;
+                scene.setServerContent(&content, database.get(), [&](int32_t id) { return data.classMeshName(id); },
+                                       [&](const Creature& c) { return resolveAvatar(data, *database, c); });
+                const std::vector<tr::Vec3> figures = scene.serverFigurePositions(Selection{SelectionKind::SquadSpawn, spawnIndex});
+                bool figuresOk = figures.size() == 4;
+                for (size_t n = 0; figuresOk && n < figures.size(); ++n)
+                    figuresOk = std::fabs(figures[n].x - base.x) < 1e-3f && std::fabs(figures[n].z - (base.z + 2.0f * float(n))) < 1e-3f;
+                std::printf("squad save test: saved %d (%d added, %d changed, %d deleted%s%s), type %s, edited type %s, path %s, points %d/3, "
+                            "edited point %s, spawn %s, figures %zu %s\n", saved, summary.inserted, summary.updated, summary.deleted,
+                            error.empty() ? "" : ": ", error.c_str(), typeOk ? "ok" : "FAILED", editedTypeOk ? "ok" : "FAILED", pathOk ? "ok" : "FAILED",
+                            pointsOk, editedPointOk ? "ok" : "FAILED", spawnOk ? "ok" : "FAILED", figures.size(), figuresOk ? "ok" : "FAILED");
+                // The middle point out.
+                WorldContent edited2 = reloaded;
+                edited2.squadPoints.erase(std::remove_if(edited2.squadPoints.begin(), edited2.squadPoints.end(),
+                                                         [&](const SquadPathPoint& q) { return q.pathId == path.id && q.step == 2; }),
+                                          edited2.squadPoints.end());
+                const bool saved2 = database->save(reloaded, edited2, summary, error);
+                const WorldContent reloaded2 = database->loadMap(content.mapContextId);
+                std::vector<int32_t> steps;
+                for (const SquadPathPoint& q : reloaded2.squadPoints) if (q.pathId == path.id) steps.push_back(q.step);
+                std::printf("squad save test, point deleted: saved %d (%d deleted), steps left %s\n", saved2, summary.deleted,
+                            steps == std::vector<int32_t>{1, 3} ? "1, 3 ok" : "FAILED");
+                const bool restored = database->save(reloaded2, original, summary, error);
+                const WorldContent back = database->loadMap(content.mapContextId);
+                bool sameBack = back.squadTypes.size() == original.squadTypes.size() && back.squadPaths.size() == original.squadPaths.size() &&
+                                back.squadPoints.size() == original.squadPoints.size() && back.squadSpawns.size() == original.squadSpawns.size();
+                if (sameBack && hadTypes) sameBack = back.squadTypes.front().spacing == original.squadTypes.front().spacing &&
+                                                     back.squadTypes.front().members.size() == original.squadTypes.front().members.size();
+                if (sameBack && hadPoints) sameBack = back.squadPoints.front().pauseMs == original.squadPoints.front().pauseMs;
+                std::printf("squad save test restore: %d (%d added, %d changed, %d deleted), %s\n", restored, summary.inserted, summary.updated,
+                            summary.deleted, sameBack ? "as before" : "DIFFERS");
+                content = back;
+                scene.setServerContent(&content, database.get(), [&](int32_t id) { return data.classMeshName(id); },
+                                       [&](const Creature& c) { return resolveAvatar(data, *database, c); });
+            }
             // RASA_SAVETEST with the tables of Rasa.NET development b22b4a4d (spawnpool_draw, local_teleporter_link, world_container /
             // world_container_item): change or add a pool's draw count, drop the first local link and repoint the second, add a container
             // with two items; save, reload and compare; then change the container (an item's quantity, one item removed, a loot profile);
@@ -2235,6 +2391,14 @@ int main(int argc, char** argv) {
                 container.container.resetSeconds = 600;
                 container.container.items = {ContainerItem{13066, 2}, ContainerItem{13096, 1}};
                 edited.objects.push_back(container);
+                // The id the editor gives: the TABLE's largest + 1 (other maps' containers count; ec5d1916 ships some).
+                int64_t tableLargest = 0;
+                {
+                    const DbTable containers = database->loadTable("world_container");
+                    const int idColumn = containers.column("id");
+                    for (const auto& row : containers.rows)
+                        if (idColumn >= 0 && !row[size_t(idColumn)].isNull()) tableLargest = std::max(tableLargest, row[size_t(idColumn)].asInt());
+                }
                 WorldDatabase::SaveSummary summary;
                 std::string error;
                 const bool saved = database->save(original, edited, summary, error);
@@ -2262,9 +2426,7 @@ int main(int argc, char** argv) {
                         if (o.kind == ObjectKind::WorldContainer && o.name == "save test container") return &o;
                     return nullptr;
                 };
-                int64_t largest = 0;
-                for (const PlacedObject& o : original.objects)
-                    if (o.kind == ObjectKind::WorldContainer) largest = std::max(largest, o.id);
+                const int64_t largest = tableLargest;
                 const PlacedObject* r = findContainer(reloaded);
                 const bool containerOk = r && r->classId == container.classId && r->container.cipherLevel == 12 && r->container.resetSeconds == 600 &&
                                          r->container.lootProfileKey.empty() && r->container.items.size() == 2 && r->container.items[0].itemTemplateId == 13066 &&
@@ -2481,6 +2643,11 @@ int main(int argc, char** argv) {
                     target->appearance.front().colour = 0xff112233;
                     const bool barkTable = database->hasTable("npc_bark");
                     if (barkTable) target->barks = {22, 94};                   // npc_bark (development b22b4a4d)
+                    const bool scaleTable = database->hasTable("creature_scale");     // creature_scale (development ec5d1916)
+                    if (scaleTable) {
+                        target->hasScale = true;
+                        target->scale = 1.75;
+                    }
                     const int32_t expectLevel = target->creature.level, expectAction8 = target->creature.action8;
                     CreatureDefinition added = *target;
                     added.creature.id = edited.back().creature.id + 1;
@@ -2488,6 +2655,7 @@ int main(int argc, char** argv) {
                     added.hasStat = true;
                     added.stat = CreatureStat{1, 2, 3, 4, 5};
                     if (barkTable) added.barks = {852};
+                    added.hasScale = false;
                     edited.push_back(added);
                     WorldDatabase::SaveSummary summary;
                     std::string error;
@@ -2509,6 +2677,9 @@ int main(int argc, char** argv) {
                         barksOk = targetOk && addedOk;
                         std::printf("creature save test: barks %s\n", barksOk ? "match" : "DIFFER");
                     }
+                    if (scaleTable)
+                        std::printf("creature save test: scale %s\n",
+                                    c && std::fabs(c->scale - 1.75f) < 1e-5f && n && n->scale == 1.0f ? "matches" : "DIFFERS");
                     std::printf("creature save test: saved %d (%d added, %d changed, %d deleted%s%s), checks %s\n", saved, summary.inserted,
                                 summary.updated, summary.deleted, error.empty() ? "" : ": ", error.c_str(), ok ? "passed" : "FAILED");
                 }
@@ -3226,6 +3397,256 @@ int main(int argc, char** argv) {
             std::printf("collision dump: %zu entities with volumes, %zu surface triangles used, %zu dropped, %zu boxes, %zu spheres -> %s\n",
                         entities, ok, dropped, boxes, spheres, outPath.c_str());
         }
+        // RASA_NAVBUILD=<out folder>: builds this map's navmesh and cover from the client's collision (NavMeshBuild, the Navmesh
+        // workspace's code; RASA_NAVPROFILE=wilderness for Rasa.NavMesh's wilderness profile, RASA_NAVCELL=<m> overrides the cell size),
+        // writes <map>.nav / <map>.cover there, reads the .nav back, checks every tile survives Detour's C layout and back, and compares
+        // with the server's navmesh (RASA_NAVMESH=<folder>, else Rasa.NET's). RASA_NAVPATH=x,y,z,x,y,z;... runs the server's path query
+        // on both meshes. RASA_NAVEXCLUDE=<mesh.geo>,... excludes every entity of those models (obstacles, never walkable).
+        if (const char* navOut = envValue("RASA_NAVBUILD")) {
+            NavBuildSettings settings = envValue("RASA_NAVPROFILE") ? rasaWildernessProfile() : rasaNavMeshDefaults();
+            if (const char* cell = envValue("RASA_NAVCELL")) settings.cellSize = float(std::atof(cell));
+            std::vector<std::string> meshes;
+            for (const tr::MapEntity& e : map.map.entities) meshes.push_back(data.classMeshName(e.classId));
+            const auto started = std::chrono::steady_clock::now();
+            std::set<uint64_t> excludedIds;              // RASA_NAVEXCLUDE=<mesh.geo>,...: exclude every entity of those models
+            if (const char* names = envValue("RASA_NAVEXCLUDE")) {
+                std::stringstream list(names);
+                std::string name;
+                while (std::getline(list, name, ','))
+                    for (size_t k = 0; k < meshes.size(); ++k)
+                        if (meshes[k] == name) excludedIds.insert(map.map.entities[k].entityId);
+                std::printf("nav build: %zu entities excluded\n", excludedIds.size());
+            }
+            auto input = std::make_shared<NavInput>(gatherNavInput(map, meshes, assets, settings, excludedIds));
+            std::printf("nav build input: terrain %zu tris (%zu steep quads, %zu hole quads), surfaces %zu tris on %zu entities (%zu ignored by "
+                        "flag, %zu bones without WSName), %zu generated volumes %zu tris; %.1f s\n", input->terrainTriangles, input->steepTerrainQuads,
+                        input->holeQuads, input->surfaceTriangles, input->entitiesWithSurfaces, input->entitiesIgnored, input->unnamedSurfaceBones,
+                        input->volumes, input->volumeTriangles, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+            NavMeshBuild build(input, settings, map.hasTerrain ? &map.terrain : nullptr);
+            while (!build.done()) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            NavMeshBuild::Result& r = build.result();
+            for (const std::string& line : r.log) std::printf("nav build: %s\n", line.c_str());
+            std::printf("nav build: %s%s; %zu x %zu tiles, %zu with polygons, %zu polygons, %zu underground, %zu failed tiles, %.1f s\n",
+                        r.ok ? "ok" : "FAILED: ", r.error.c_str(), r.tilesX, r.tilesZ, r.tilesWithPolys, r.polygons, r.underground, r.failedTiles, r.seconds);
+            // RASA_NAVBRUSH=<paint|erase>,radius,height,x,y,z[,x,y,z...];... : brush strokes (the Navmesh workspace's), applied as a patch of
+            // the build above (only the tiles they touch) and as a whole build with them; the two must write the same .nav. The patch
+            // then replaces the result (files and paths below use it). Prints polygons centred inside each stroke's dabs before / after.
+            if (const char* brush = envValue("RASA_NAVBRUSH"); brush && r.ok) {
+                std::vector<NavBrushStroke> strokes;
+                std::stringstream list(brush);
+                std::string item;
+                while (std::getline(list, item, ';')) {
+                    std::stringstream fields(item);
+                    std::string mode, v;
+                    std::getline(fields, mode, ',');
+                    std::vector<float> values;
+                    while (std::getline(fields, v, ',')) values.push_back(float(std::atof(v.c_str())));
+                    if (values.size() < 5 || (values.size() - 2) % 3 != 0) continue;
+                    NavBrushStroke st;
+                    st.erase = mode == "erase";
+                    st.radius = values[0];
+                    st.height = values[1];
+                    for (size_t k = 2; k + 2 < values.size(); k += 3) st.dabs.push_back(tr::Vec3{values[k], values[k + 1], values[k + 2]});
+                    strokes.push_back(st);
+                }
+                auto inside = [&](const tr::NavMesh& mesh, const NavBrushStroke& st) {
+                    size_t n = 0;
+                    for (const tr::NavTile& t : mesh.tiles)
+                        for (const tr::NavPoly& p : t.polys) {
+                            if (p.vertCount == 0) continue;
+                            float cx = 0, cy = 0, cz = 0;
+                            for (int k = 0; k < p.vertCount; ++k) cx += t.verts[p.verts[k]].x, cy += t.verts[p.verts[k]].y, cz += t.verts[p.verts[k]].z;
+                            cx /= p.vertCount, cy /= p.vertCount, cz /= p.vertCount;
+                            for (const tr::Vec3& d : st.dabs)
+                                if ((cx - d.x) * (cx - d.x) + (cz - d.z) * (cz - d.z) < st.radius * st.radius && std::fabs(cy - d.y) <= st.height) {
+                                    ++n;
+                                    break;
+                                }
+                        }
+                    return n;
+                };
+                std::set<int> tiles;
+                const NavTileGrid grid = navTileGrid(*input, settings);
+                for (const NavBrushStroke& st : strokes) {
+                    const std::set<int> t = tilesTouched(grid, st);
+                    tiles.insert(t.begin(), t.end());
+                }
+                const auto patchStarted = std::chrono::steady_clock::now();
+                NavMeshBuild patch(input, settings, map.hasTerrain ? &map.terrain : nullptr, strokes, r, tiles);
+                while (!patch.done()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                const double patchSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - patchStarted).count();
+                NavMeshBuild whole(input, settings, map.hasTerrain ? &map.terrain : nullptr, strokes);
+                while (!whole.done()) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                NavMeshBuild::Result& p = patch.result();
+                std::printf("nav brush: %zu strokes, patch %s%s: %zu tiles rebuilt in %.2f s, %zu polygons (was %zu); whole build with them %zu polygons; "
+                            ".nav %s\n", strokes.size(), p.ok ? "ok" : "FAILED ", p.error.c_str(), p.tilesRebuilt, patchSeconds, p.polygons, r.polygons,
+                            whole.result().polygons,
+                            p.ok && whole.result().ok && tr::writeNavMesh(p.mesh) == tr::writeNavMesh(whole.result().mesh) ? "IDENTICAL" : "DIFFERS");
+                for (size_t k = 0; k < strokes.size(); ++k)
+                    std::printf("nav brush: stroke %zu (%s, r %.2f): polygons centred inside before %zu, after %zu\n", k, strokes[k].erase ? "erase" : "paint",
+                                strokes[k].radius, inside(r.mesh, strokes[k]), inside(p.mesh, strokes[k]));
+                if (p.ok) r = std::move(p);
+            }
+            if (r.ok) {
+                namespace fs = std::filesystem;
+                fs::create_directories(fs::u8path(navOut));
+                const std::vector<uint8_t> nav = tr::writeNavMesh(r.mesh), cover = buildCoverFile(*input, map.hasTerrain ? &map.terrain : nullptr, settings);
+                const fs::path navPath = fs::u8path(navOut) / (tr::toLowerAscii(map.name) + ".nav"), coverPath = fs::u8path(navOut) / (tr::toLowerAscii(map.name) + ".cover");
+                std::ofstream(navPath, std::ios::binary).write(reinterpret_cast<const char*>(nav.data()), std::streamsize(nav.size()));
+                std::ofstream(coverPath, std::ios::binary).write(reinterpret_cast<const char*>(cover.data()), std::streamsize(cover.size()));
+                const tr::NavMesh back = tr::readNavMesh(nav);
+                std::printf("nav build: wrote %zu KB .nav (read back: %zu tiles, %zu polygons, %s), %zu KB .cover\n", nav.size() / 1024, back.tiles.size(),
+                            back.polyCount(), tr::writeNavMesh(back) == nav ? "rewrites identically" : "REWRITE DIFFERS", cover.size() / 1024);
+                NavQuery built(r.mesh);
+                std::printf("nav build: Detour %s%s\n", built.valid() ? "took every tile" : "FAILED: ", built.error().c_str());
+                if (!input->cutTriangles.empty()) {     // polygons whose centre lies on an excluded entity's footprint (should be none)
+                    size_t onFootprint = 0;
+                    for (const tr::NavTile& t : r.mesh.tiles)
+                        for (const tr::NavPoly& p : t.polys) {
+                            if (p.vertCount == 0) continue;
+                            float cx = 0, cy = 0, cz = 0;
+                            for (int k = 0; k < p.vertCount; ++k) cx += t.verts[p.verts[k]].x, cy += t.verts[p.verts[k]].y, cz += t.verts[p.verts[k]].z;
+                            cx /= p.vertCount, cy /= p.vertCount, cz /= p.vertCount;
+                            for (size_t c = 0; c * 9 < input->cutTriangles.size(); ++c) {
+                                const float* v = &input->cutTriangles[c * 9];
+                                if (cy < input->cutRanges[c * 2] - settings.agentMaxClimb || cy > input->cutRanges[c * 2 + 1] + settings.agentMaxClimb) continue;
+                                auto side = [&](int a, int b) { return (v[b * 3] - v[a * 3]) * (cz - v[a * 3 + 2]) - (v[b * 3 + 2] - v[a * 3 + 2]) * (cx - v[a * 3]); };
+                                const float s0 = side(0, 1), s1 = side(1, 2), s2 = side(2, 0);
+                                if ((s0 >= 0 && s1 >= 0 && s2 >= 0) || (s0 <= 0 && s1 <= 0 && s2 <= 0)) { ++onFootprint; if (envValue("RASA_NAVCUTLIST")) { std::printf("  on footprint: centre %.2f %.2f %.2f, cut range %.2f..%.2f, vertices", cx, cy, cz, input->cutRanges[c * 2], input->cutRanges[c * 2 + 1]); for (int k = 0; k < p.vertCount; ++k) std::printf(" (%.2f %.2f %.2f)", t.verts[p.verts[k]].x, t.verts[p.verts[k]].y, t.verts[p.verts[k]].z); std::printf("\n"); } break; }
+                            }
+                        }
+                    std::printf("nav build: %zu excluded entities cut by %zu footprint triangles (%zu with nothing solid); %zu polygons centred on a footprint\n",
+                                input->cutEntities, input->cutTriangles.size() / 9, input->excludedWithoutSolid.size(), onFootprint);
+                }
+                std::string serverPath;
+                if (const char* folder = envValue("RASA_NAVMESH"); folder && std::string(folder) != "1") { const auto u = (fs::u8path(folder) / (tr::toLowerAscii(map.name) + ".nav")).u8string(); serverPath.assign(u.begin(), u.end()); }
+                else if (const std::string folder = rasanet::navMeshFolder("", rasanet::findSource(envValue("RASA_RASANET") ? envValue("RASA_RASANET") : "", envValue("RASA_DB") ? envValue("RASA_DB") : "")); !folder.empty())
+                    serverPath = rasanet::navMeshFile(folder, map.name);
+                std::unique_ptr<NavQuery> server;
+                if (!serverPath.empty() && fs::exists(fs::u8path(serverPath))) {
+                    const tr::NavMesh mesh = tr::readNavMeshFile(serverPath);
+                    size_t under = 0;
+                    for (const tr::NavTile& t : mesh.tiles)
+                        for (const tr::NavPoly& p : t.polys) under += (p.flags & 0x02) != 0;
+                    std::printf("server navmesh %s: %zu tiles, %zu polygons, %zu underground, tile %.1f m\n", serverPath.c_str(), mesh.tiles.size(),
+                                mesh.polyCount(), under, mesh.tileWidth);
+                    server = std::make_unique<NavQuery>(mesh);
+                    if (!server->valid()) std::printf("server navmesh: Detour FAILED: %s\n", server->error().c_str());
+                }
+                if (const char* paths = envValue("RASA_NAVPATH")) {
+                    std::stringstream list(paths);
+                    std::string item;
+                    while (std::getline(list, item, ';')) {
+                        float v[6] = {};
+                        if (std::sscanf(item.c_str(), "%f,%f,%f,%f,%f,%f", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) != 6) continue;
+                        const tr::Vec3 a{v[0], v[1], v[2]}, b{v[3], v[4], v[5]};
+                        auto run = [&](const char* what, const NavQuery* q) {
+                            if (!q || !q->valid()) return;
+                            std::vector<tr::Vec3> corners;
+                            bool complete = false;
+                            int polys = 0;
+                            if (!q->findPath(a, b, corners, complete, polys)) {
+                                std::printf("  %s: no path (an end off the mesh)\n", what);
+                                return;
+                            }
+                            float length = 0;
+                            for (size_t k = 1; k < corners.size(); ++k) {
+                                const float dx = corners[k].x - corners[k - 1].x, dy = corners[k].y - corners[k - 1].y, dz = corners[k].z - corners[k - 1].z;
+                                length += std::sqrt(dx * dx + dy * dy + dz * dz);
+                            }
+                            std::printf("  %s: %s path, %d polygons, %zu corners, %.1f m, ends at %.1f %.1f %.1f\n", what, complete ? "complete" : "PARTIAL", polys,
+                                        corners.size(), length, corners.back().x, corners.back().y, corners.back().z);
+                        };
+                        std::printf("nav path %s:\n", item.c_str());
+                        run("built ", &built);
+                        run("server", server.get());
+                    }
+                }
+            }
+            return 0;
+        }
+        // RASA_NAVINPUTCHECK=1: compares the collision Rasa.NavMesh feeds Recast (Rasa.ClientData GeoMesh / MapGeometry: every BVWS and
+        // BVBX of every bone, placed by that bone's OWN local transform, then the entity) with what the client collides with (BVWS on a
+        // bone with WSName, placed by the bind chain, entity flag bit 1 clear). Lists the map entities where they differ, nearest the
+        // eye first: "frame" = the largest distance between the two placements of one vertex.
+        if (envValue("RASA_NAVINPUTCHECK")) {
+            const tr::Vec3 eye{float(std::atof(argv[7])), float(std::atof(argv[8])), float(std::atof(argv[9]))};
+            auto rotate = [](const tr::Quat& q, const tr::Vec3& v) {
+                const tr::Vec3 u{q.x, q.y, q.z};
+                const tr::Vec3 t{2 * (u.y * v.z - u.z * v.y), 2 * (u.z * v.x - u.x * v.z), 2 * (u.x * v.y - u.y * v.x)};
+                return tr::Vec3{v.x + q.w * t.x + (u.y * t.z - u.z * t.y), v.y + q.w * t.y + (u.z * t.x - u.x * t.z),
+                                v.z + q.w * t.z + (u.x * t.y - u.y * t.x)};
+            };
+            struct Row { float distance; size_t entity; std::string mesh, what; };
+            std::vector<Row> rows;
+            std::map<std::string, std::shared_ptr<tr::GeoFile>> cache;
+            size_t checked = 0;
+            for (size_t ei = 0; ei < map.map.entities.size(); ++ei) {
+                const tr::MapEntity& e = map.map.entities[ei];
+                const std::string mesh = data.classMeshName(e.classId);
+                if (mesh.empty() || mesh == "default.geo") continue;
+                auto& file = cache[mesh];
+                if (!file) {
+                    try { file = std::make_shared<tr::GeoFile>(tr::readGeoFile(assets.read(mesh))); } catch (const std::exception&) { file = std::make_shared<tr::GeoFile>(); }
+                }
+                std::string what;
+                float frame = 0;
+                for (size_t b = 0; b < file->bones.size(); ++b) {
+                    const tr::GeoFileBone& bone = file->bones[b];
+                    if (bone.boundingVolume.empty()) continue;
+                    bool named = false;
+                    for (const tr::GeoPropertyGroup& g : file->properties)
+                        if (g.id == int32_t(b))
+                            for (const tr::GeoParameter& p : g.pairs) named = named || p.key == "WSName";
+                    auto local = [&](tr::Vec3 p) {
+                        p = tr::Vec3{p.x * bone.scale.x, p.y * bone.scale.y, p.z * bone.scale.z};
+                        p = rotate(bone.rotation, p);
+                        return tr::Vec3{p.x + bone.translation.x, p.y + bone.translation.y, p.z + bone.translation.z};
+                    };
+                    auto chain = [&](tr::Vec3 p) {
+                        for (size_t at = b, guard = 0; at < file->bones.size() && guard < 256; ++guard) {
+                            const tr::GeoFileBone& fb = file->bones[at];
+                            p = tr::Vec3{p.x * fb.scale.x, p.y * fb.scale.y, p.z * fb.scale.z};
+                            p = rotate(fb.rotation, p);
+                            p = tr::Vec3{p.x + fb.translation.x, p.y + fb.translation.y, p.z + fb.translation.z};
+                            if (fb.parent < 0 || size_t(fb.parent) == at) break;
+                            at = size_t(fb.parent);
+                        }
+                        return p;
+                    };
+                    std::vector<tr::GeoBoneVolume> volumes;
+                    try { volumes = tr::readBoneVolumes(bone.boundingVolume); } catch (const std::exception&) {}
+                    for (const tr::GeoBoneVolume& v : volumes) {
+                        if (v.kind == tr::fourcc("BVWS")) {
+                            if (!named) what += "surface on a bone without WSName (server uses it, client drops it); ";
+                            for (const tr::Vec3& p : v.vertices) {
+                                const tr::Vec3 a = local(p), c = chain(p);
+                                const float d = std::sqrt((a.x - c.x) * (a.x - c.x) + (a.y - c.y) * (a.y - c.y) + (a.z - c.z) * (a.z - c.z)) * e.scale;
+                                frame = std::max(frame, d);
+                            }
+                        } else if (v.kind == tr::fourcc("BVBX")) {
+                            what += "box volume (server walls it, client does not collide with static boxes); ";
+                        } else if (v.kind == tr::fourcc("BVSP")) {
+                            what += "sphere volume (server ignores it); ";
+                        }
+                    }
+                }
+                ++checked;
+                if (frame > 0.05f) what += "surface placed " + std::to_string(frame) + " m away from the client's place; ";
+                if ((e.flags & 0x2) && !what.empty()) what += "map flag bit 1 (client drops the surfaces); ";
+                if (what.empty()) continue;
+                const float dx = e.location.x - eye.x, dy = e.location.y - eye.y, dz = e.location.z - eye.z;
+                rows.push_back(Row{std::sqrt(dx * dx + dy * dy + dz * dz), ei, mesh, what});
+            }
+            std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.distance < b.distance; });
+            std::printf("nav input check: %zu entities checked, %zu differ\n", checked, rows.size());
+            for (const Row& r : rows) {
+                const tr::MapEntity& e = map.map.entities[r.entity];
+                std::printf("  %7.1f m  e%zu (%.1f %.1f %.1f) scale %.2f %s: %s\n", r.distance, r.entity, e.location.x, e.location.y, e.location.z,
+                            e.scale, r.mesh.c_str(), r.what.c_str());
+            }
+            return 0;
+        }
         // RASA_INGAMEREVERT=1: removes RASA_INGAMEPREP's test light, emitter (by name) and entity (the largest id) from the map folder's
         // files in the game folder (written without new backups) and puts its test region name back in the text patch.
         if (envValue("RASA_INGAMEREVERT")) {
@@ -3320,6 +3741,45 @@ int main(int argc, char** argv) {
             std::printf("in-game fix: entity %llu (%s) at %.2f %.2f %.2f\n", (unsigned long long)newest->entityId, data.classMeshName(newest->classId).c_str(),
                         newest->location.x, newest->location.y, newest->location.z);
             return 0;
+        }
+        // RASA_NAVPROBE=<file.nav>|x,z[;x,z...]: at each point, the heights of every navmesh detail triangle straight above / below it
+        // (with its polygon's area: 0 ground, 1 underground) and the raw terrain height.
+        if (const char* spec = envValue("RASA_NAVPROBE")) {
+            const std::string s = spec;
+            const size_t bar = s.find('|');
+            const tr::NavMesh nav = tr::readNavMeshFile(s.substr(0, bar));
+            std::vector<tr::Vec3> tri;
+            for (const char* p = s.c_str() + bar + 1; p && *p;) {
+                float x = 0, z = 0;
+                if (std::sscanf(p, "%f,%f", &x, &z) != 2) break;
+                float terrain = 0;
+                const bool hasTerrain = map.hasTerrain && map.terrain.heightAtWorld(x, z, terrain);
+                std::printf("navprobe (%.2f %.2f): terrain %s%.2f; navmesh", x, z, hasTerrain ? "" : "none ", terrain);
+                std::vector<std::pair<float, int>> hits;
+                for (const tr::NavTile& t : nav.tiles) {
+                    if (x < t.bounds.min.x || x > t.bounds.max.x || z < t.bounds.min.z || z > t.bounds.max.z) continue;
+                    for (size_t pi = 0; pi < t.polys.size(); ++pi) {
+                        tri.clear();
+                        tr::navPolyTriangles(t, pi, tri);
+                        for (size_t k = 0; k + 2 < tri.size(); k += 3) {
+                            const tr::Vec3 &a = tri[k], &b = tri[k + 1], &c = tri[k + 2];
+                            const float d = (b.z - c.z) * (a.x - c.x) + (c.x - b.x) * (a.z - c.z);
+                            if (std::fabs(d) < 1e-9f) continue;
+                            const float u = ((b.z - c.z) * (x - c.x) + (c.x - b.x) * (z - c.z)) / d;
+                            const float v = ((c.z - a.z) * (x - c.x) + (a.x - c.x) * (z - c.z)) / d;
+                            if (u < -1e-4f || v < -1e-4f || u + v > 1 + 1e-4f) continue;
+                            hits.push_back({u * a.y + v * b.y + (1 - u - v) * c.y, t.polys[pi].area()});
+                        }
+                    }
+                }
+                std::sort(hits.begin(), hits.end());
+                hits.erase(std::unique(hits.begin(), hits.end(), [](auto& l, auto& r) { return std::fabs(l.first - r.first) < 0.01f; }), hits.end());
+                if (hits.empty()) std::printf(" none");
+                for (auto& h : hits) std::printf(" %.2f%s", h.first, h.second ? "(u)" : "");
+                std::printf("\n");
+                p = std::strchr(p, ';');
+                if (p) ++p;
+            }
         }
         // RASA_SNAPAT=x,y,z[;x,y,z...]: what Snap to ground gives there (first surface below y + 2 m) and the raw terrain height.
         if (const char* spec = envValue("RASA_SNAPAT")) {

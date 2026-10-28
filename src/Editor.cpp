@@ -10,13 +10,15 @@ Editor::Editor(SDL_Window* window, SDL_GPUDevice* device)
       ui_(std::make_unique<UiWorkspace>(*context_)),
       text_(std::make_unique<TextWorkspace>(*context_)),
       server_(std::make_unique<ServerWorkspace>(*context_)),
-      assets_(std::make_unique<AssetsWorkspace>(*context_)) {
+      assets_(std::make_unique<AssetsWorkspace>(*context_)),
+      navmesh_(std::make_unique<NavMeshWorkspace>(*context_)) {
     context_->textWorkspace = text_.get();
     const std::string workspace = context_->setting("workspace");
     active_ = workspace == "client"   ? static_cast<Workspace*>(client_.get())
               : workspace == "ui"     ? static_cast<Workspace*>(ui_.get())
               : workspace == "text"   ? static_cast<Workspace*>(text_.get())
               : workspace == "assets" ? static_cast<Workspace*>(assets_.get())
+              : workspace == "navmesh" ? static_cast<Workspace*>(navmesh_.get())
                                       : static_cast<Workspace*>(server_.get());
     // Reopen the last game, server database and map on start-up.
     const std::string root = context_->setting("gameRoot");
@@ -49,7 +51,7 @@ Editor::~Editor() = default;
 
 void Editor::setActive(Workspace* workspace) {
     active_ = workspace;
-    context_->setSetting("workspace", workspace == client_.get() ? "client" : workspace == ui_.get() ? "ui" : workspace == text_.get() ? "text" : workspace == assets_.get() ? "assets" : "server");
+    context_->setSetting("workspace", workspace == client_.get() ? "client" : workspace == ui_.get() ? "ui" : workspace == text_.get() ? "text" : workspace == assets_.get() ? "assets" : workspace == navmesh_.get() ? "navmesh" : "server");
 }
 
 // ------------------------------------------------------------------------------------------
@@ -76,11 +78,13 @@ void Editor::processPendingActions() {
         text_->onGameOpened();
         server_->onGameOpened();
         assets_->onGameOpened();
+        navmesh_->onGameOpened();
     }
     if (!pending.database.empty() && mayReplaceServerContent(PromptAction::OpenDatabase, pending.database)) server_->openDatabase(pending.database);
     if (!pending.map.empty() && mayReplaceServerContent(PromptAction::OpenMap, pending.map) && context_->openMap(pending.map)) {
         client_->onMapLoaded();
         server_->onMapLoaded();
+        navmesh_->onMapLoaded();
     }
     if (context_->scene) context_->scene->loadPending(0.010);      // a few models per frame
 }
@@ -135,8 +139,9 @@ void Editor::drawMenuBar() {
         draw->ChannelsMerge();
     };
     group("CLIENT", "The game client's files: maps (.map, lights.xml, sounds, .vis), the UI layout, the text tables in game.zip and every\n"
-                    "file in the archives (Assets). Changes reach players through their game files.",
-          ImVec4(0.45f, 0.75f, 1.0f, 1.0f), {client_.get(), ui_.get(), text_.get(), assets_.get()});
+                    "file in the archives (Assets). Changes reach players through their game files. Navmesh builds the server's\n"
+                    "navmesh and cover files from the client's collision.",
+          ImVec4(0.45f, 0.75f, 1.0f, 1.0f), {client_.get(), navmesh_.get(), ui_.get(), text_.get(), assets_.get()});
     ImGui::Dummy(ImVec2(6.0f, 0.0f));
     group("SERVER", "The Rasa.NET World database (SQLite or MySQL): spawns, objects, missions, creatures, loot, crafting.\n"
                     "Changes take effect when the server restarts.",

@@ -120,6 +120,9 @@ private:
     // keeping content.patrolSteps sorted by pool then step with the selection on (pool, step).
     void insertPatrolStep(int64_t poolId, int32_t afterStep, const tr::Vec3& position);
     void sortPatrolSteps(int64_t selectPool, int32_t selectStep);
+    void insertSquadPoint(int64_t pathId, int32_t afterStep, const tr::Vec3& position);
+    void sortSquadPoints(int64_t selectPath, int32_t selectStep);
+    template <class Rows> int64_t nextSquadId(const char* table, const Rows& rows) const;
     bool creatureCombo(const char* id, int32_t& creatureId, bool allowNone);
     // Every teleporter row of the database (all maps): id -> "description - map (type)", read once per database / save.
     const LookupList& allTeleporters();
