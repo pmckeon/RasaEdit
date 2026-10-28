@@ -1,4 +1,5 @@
 #include "Editor.h"
+#include "Version.h"
 
 #include "imgui_internal.h"
 
@@ -173,6 +174,24 @@ void Editor::drawMenuBar() {
         if (ImGui::MenuItem("Reset panel layout")) resetLayout_ = true;
         ImGui::SetItemTooltip("Put this workspace's panels back where they start (shown, docked); the other workspaces keep theirs.");
         ImGui::EndMenu();
+    }
+    bool openAbout = false;
+    if (ImGui::BeginMenu("Help")) {
+        if (ImGui::MenuItem("About RasaEdit")) openAbout = true;
+        ImGui::EndMenu();
+    }
+    if (openAbout) ImGui::OpenPopup("About RasaEdit");
+    if (ImGui::BeginPopupModal("About RasaEdit", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::Text("RasaEdit %s", RASAEDIT_VERSION);
+        ImGui::TextDisabled("build %s", RASAEDIT_COMMIT);
+        ImGui::Spacing();
+        ImGui::TextUnformatted("A map and content editor for Tabula Rasa (client 1.16.5) and the Rasa.NET server emulator.");
+        ImGui::TextUnformatted("Licensed GPL-3.0-or-later.");
+        ImGui::Spacing();
+        if (ImGui::Button("Copy version")) ImGui::SetClipboardText((std::string("RasaEdit ") + RASAEDIT_VERSION + " (" + RASAEDIT_COMMIT + ")").c_str());
+        ImGui::SameLine();
+        if (ImGui::Button("Close") || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
     }
     if (server_->hasUnsavedChanges()) {
         ImGui::Separator();

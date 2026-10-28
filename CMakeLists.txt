@@ -13,7 +13,7 @@ if (CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND NOT DEFINED VCPKG_TARGET_TRIPLET
     set(VCPKG_OVERLAY_TRIPLETS "${CMAKE_CURRENT_SOURCE_DIR}/triplets" CACHE STRING "vcpkg triplet overlays")
 endif()
 
-project ("RasaEdit" VERSION 0.1.0)
+project ("RasaEdit" VERSION 0.2.0)       # bump with every release build; see CHANGELOG.md
 
 # Find the dependencies from vcpkg
 find_package(SDL3 CONFIG REQUIRED)
@@ -77,6 +77,17 @@ add_executable (RasaEdit
     "src/NavMeshBuild.cpp" "src/NavMeshBuild.h" "src/NavMeshWorkspace.cpp" "src/NavMeshWorkspace.h"
 )
 
+# Version header (RASAEDIT_VERSION = the project version, RASAEDIT_COMMIT = the git commit, "-dirty" with local changes), refreshed
+# at every build.
+set(RASAEDIT_VERSION_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/Version.h")
+add_custom_target(rasaedit_version
+    COMMAND ${CMAKE_COMMAND} -DVERSION=${PROJECT_VERSION} -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR} -DOUTPUT=${RASAEDIT_VERSION_HEADER}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/WriteVersion.cmake
+    BYPRODUCTS ${RASAEDIT_VERSION_HEADER}
+    COMMENT "RasaEdit version header")
+add_dependencies(RasaEdit rasaedit_version)
+target_include_directories(RasaEdit PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+
 # Link everything together
 target_link_libraries(RasaEdit PRIVATE
     SDL3::SDL3
@@ -109,13 +120,15 @@ rasaedit_copy_mariadb_plugins(RasaEdit)
 option(RASAEDIT_BUILD_TESTS "Build the headless viewport test" OFF)
 if (RASAEDIT_BUILD_TESTS)
     add_executable(viewport_test tests/viewport_test.cpp src/Renderer.cpp src/SceneView.cpp src/PvsBuilder.cpp src/ParticleSim.cpp src/Beams.cpp src/GpuTexture.cpp src/WorldDatabase.cpp src/Migrations.cpp src/DbConnection.cpp src/Avatar.cpp src/UiCanvas.cpp src/UiSchema.cpp src/MissionValidation.cpp src/Json.cpp src/ModelExchange.cpp src/ModelImport.cpp src/GameConfig.cpp src/RasaNetMapUsables.cpp src/NavMeshBuild.cpp)
-    target_include_directories(viewport_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_include_directories(viewport_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    add_dependencies(viewport_test rasaedit_version)
     target_link_libraries(viewport_test PRIVATE SDL3::SDL3 Freetype::Freetype trformats recastnavigation ${RASAEDIT_SQLITE})
 
     # Whole-editor smoke test: real ImGui frames and both workspaces, headless.
     add_executable(ui_smoke_test tests/ui_smoke_test.cpp src/Editor.cpp src/EditorContext.cpp src/ClientWorkspace.cpp src/ClientPvs.cpp src/ClientCollision.cpp src/Collision.cpp src/GameConfig.cpp src/RasaNetMapUsables.cpp src/ServerWorkspace.cpp src/MissionEditor.cpp src/Lookups.cpp src/ModelExchange.cpp src/ModelImport.cpp src/BlenderPanel.cpp src/AssetsWorkspace.cpp src/ModelAnimations.cpp src/MissionValidation.cpp src/Json.cpp src/LootEditor.cpp src/ModuleEditor.cpp src/RecipeEditor.cpp src/Panels.cpp src/AssetPreview.cpp src/SoundPlayer.cpp src/Bink.cpp
                    src/Renderer.cpp src/SceneView.cpp src/PvsBuilder.cpp src/ParticleSim.cpp src/Beams.cpp src/GpuTexture.cpp src/WorldDatabase.cpp src/Migrations.cpp src/DbConnection.cpp src/Avatar.cpp src/TerrainOverview.cpp src/RadarMap.cpp src/UiCanvas.cpp src/UiSchema.cpp src/UiWorkspace.cpp src/UiDefinitions.cpp src/TextWorkspace.cpp src/NavMeshBuild.cpp src/NavMeshWorkspace.cpp)
-    target_include_directories(ui_smoke_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_include_directories(ui_smoke_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    add_dependencies(ui_smoke_test rasaedit_version)
     target_link_libraries(ui_smoke_test PRIVATE SDL3::SDL3 SDL3_mixer::SDL3_mixer imgui::imgui Freetype::Freetype trformats recastnavigation ${RASAEDIT_SQLITE})
     set_property(TARGET ui_smoke_test PROPERTY CXX_STANDARD 20)
     set_property(TARGET viewport_test PROPERTY CXX_STANDARD 20)

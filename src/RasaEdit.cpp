@@ -2,6 +2,7 @@
 #include "RasaEdit.h"
 #include "Editor.h"
 #include "Renderer.h"
+#include "Version.h"
 
 // Main loop follows imgui 1.92.8's examples/example_sdl3_sdlgpu3.
 // ImGui sizes a TrueType font so its hhea ascent - descent spans the requested pixel size (stb_truetype ScaleForPixelHeight).
@@ -46,7 +47,7 @@ int main(int argc, char* argv[])
     }
 
     const float mainScale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
-    SDL_Window* window = SDL_CreateWindow("RasaEdit", int(1280 * mainScale), int(800 * mainScale),
+    SDL_Window* window = SDL_CreateWindow("RasaEdit " RASAEDIT_VERSION, int(1280 * mainScale), int(800 * mainScale),
                                           SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!window) {
         std::cerr << "Failed to create window: " << SDL_GetError() << std::endl;
