@@ -691,7 +691,7 @@ SfxPackage readSfxPackage(const Bytes& data) {
             a.target = r.u8();
             if (event.version < 12) r.f32();
             if (event.version > 2) a.flag10 = r.u8() != 0;
-            if (event.version > 3) a.contactPoint = r.u8();
+            if (event.version > 3) a.unknown14 = r.u8();
             if (event.version > 4) {
                 a.hasPair = r.u8() != 0;
                 if (a.hasPair) {
@@ -701,15 +701,16 @@ SfxPackage readSfxPackage(const Bytes& data) {
             }
             if (event.version > 5) a.audioSet = r.u32();
             if (event.version > 6) {
-                a.unknown24 = r.u8();
-                a.unknown28 = r.u8();
+                a.connectionPoint = r.u8();
+                a.selector = r.u8();
             }
             if (event.version > 7) {
-                a.flag2c = r.u8() != 0;
-                a.distance = r.f32();
+                a.fadeOnStop = r.u8() != 0;
+                a.fadeMs = r.f32();
             }
+            if (event.version < 11) a.fadeMs = 1000;
             if (event.version > 9) {
-                a.flag34 = r.u8() != 0;
+                a.playerOnly = r.u8() != 0;
                 a.offset = Vec3{r.f32(), r.f32(), r.f32()};
             }
             finish(r, event);
