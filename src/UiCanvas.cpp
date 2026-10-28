@@ -158,7 +158,11 @@ struct UiCanvas::Face {
             g.advance = int32_t((slot->advance.x + 32) >> 6);
             cover.assign(size_t(bw) * size_t(bh), 0);
             for (int32_t y = 0; y < bh; ++y)
-                for (int32_t x = 0; x < bw; ++x) cover[size_t(y) * size_t(bw) + size_t(x)] = bm.buffer[y * bm.pitch + x];
+                for (int32_t x = 0; x < bw; ++x)
+                    // An embedded bitmap (e.g. MS UI Gothic's at small sizes, which GDI draws too) comes as 1 bit a pixel.
+                    cover[size_t(y) * size_t(bw) + size_t(x)] = bm.pixel_mode == FT_PIXEL_MODE_MONO
+                                                                    ? ((bm.buffer[y * bm.pitch + (x >> 3)] >> (7 - (x & 7))) & 1 ? 255 : 0)
+                                                                    : bm.buffer[y * bm.pitch + x];
         }
         if (bold) {                                 // synthetic bold: the coverage spread one pixel right, one pixel wider advance
             std::vector<uint8_t> wide(size_t(bw + 1) * size_t(bh), 0);
