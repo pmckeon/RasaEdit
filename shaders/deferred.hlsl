@@ -68,7 +68,14 @@ float4 psComposite(float4 position : SV_Position) : SV_Target0
     const float2 uv = position.xy * viewport.xy;
     const float depth = depthBuffer.SampleLevel(depthSampler, uv, 0);
     if (depth >= 1.0)
+    {
+        // The G-buffer views show the G-buffer alone (the game's PostRender_DisplayDebug, drawn over the finished frame): the background
+        // is the G-buffer's clear - every target cleared to 0xFFFFFFFF (tabula_rasa.12.trace call 40571026) -, a normal of (1, 1, 1)
+        // shown normalised (0.789: the retail /dl_shownormals background, 2026-10-29); albedo and specular white (UNVERIFIED).
+        if (fogRange.w > 1.5)
+            return float4(fogRange.w < 2.5 ? (normalize(float3(1.0, 1.0, 1.0)) * 0.5 + 0.5) : float3(1.0, 1.0, 1.0), 1.0);
         discard;                                // background: the clear colour stays (the sky phase draws over it)
+    }
     const float4 g = glowBuffer.SampleLevel(glowSampler, uv, 0);
     if (g.w < 0.5)
         return float4(g.rgb, 1.0);              // unlit pieces: shown as drawn
