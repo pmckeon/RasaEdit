@@ -757,22 +757,22 @@ SfxPackage readSfxPackage(const Bytes& data) {
             SfxProjectile p;
             p.version = event.version;
             p.marker = r.u8();
-            p.assets.push_back(readAsset(r));
-            if (event.version > 2) p.assets.push_back(readAsset(r));
-            p.value = r.f32();
-            p.byte68 = r.u8();
-            p.byte6c = r.u8();
-            if (event.version > 2) p.byteC = r.u8();
-            if (event.version > 3) p.value4 = r.u32();
-            if (event.version > 4) p.assets.push_back(readAsset(r));
-            if (event.version > 5) p.assets.push_back(readAsset(r));
+            p.projectile = readAsset(r);
+            if (event.version > 2) p.particle = readAsset(r);
+            p.velocity = r.f32();
+            p.launchCp = r.u8();
+            p.targetCp = r.u8();
+            if (event.version > 2) p.location = r.u8();
+            if (event.version > 3) p.zombieDurationMs = int32_t(r.u32());
+            if (event.version > 4) p.animation = readAsset(r);
+            if (event.version > 5) p.loopAnimation = readAsset(r);
             if (event.version > 6) {
-                p.byte64 = r.u8();
-                p.assets.push_back(readAsset(r));
-                p.assets.push_back(readAsset(r));
+                p.accessoryCp = r.u8();
+                p.animationPackage = readAsset(r);
+                p.loopAnimationPackage = readAsset(r);
             }
-            if (event.version > 7) p.value8 = r.f32();
-            if (event.version > 8) p.assets.push_back(readAsset(r));
+            if (event.version > 7) p.gravity = r.f32();
+            if (event.version > 8) p.arrivalPackage = readAsset(r);
             finish(r, event);
             package.projectiles.push_back(p);
         }

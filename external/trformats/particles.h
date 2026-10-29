@@ -382,16 +382,30 @@ struct SfxParticleTowards {
     uint32_t sourceTarget = 0, sourceContactPoint = 0, targetTarget = 0, targetContactPoint = 0;
     bool flag29 = false;
 };
-// `PROJ` projectile v2-9 (TRasa::SfxProjectileEvent, unserializer FUN_00762700, trigger FUN_00760f70): u8 marker (+ 8), asset (+ 0x10),
-// [v3+: asset (+ 0x1c)], f32, u8 (+ 0x68), u8 (+ 0x6c), [v3+: u8 (+ 0xc)], [v4+: u32], [v5+: asset (+ 0x28)], [v6+: asset (+ 0x40)],
-// [v7+: u8 (+ 0x64), asset (+ 0x34), asset (+ 0x4c)], [v8+: f32], [v9: asset (+ 0x70)]. What the fields do is NOT traced (a projectile
-// flies from the source to a hit / miss body; nothing of it is drawn).
+// `PROJ` projectile v2-9 (TRasa::SfxProjectileEvent, unserializer FUN_00762700, trigger FUN_00760f70; the members named by the 2007
+// build's PDB, TRasa::SfxProjectileEvent 0x7c bytes): u8 marker (+ 8), asset projectile (+ 0x10, m_projectileId: the projectile's mesh),
+// [v3+: asset particle (+ 0x1c, m_particleId: a .pfx on the projectile)], f32 velocity (+ 0x58, m/s), u8 launchCp (+ 0x68), u8 targetCp
+// (+ 0x6c), [v3+: u8 location (+ 0xc, eLocation: which bodies, the package's target mode)], [v4+: i32 zombieDurationMsec (+ 0x60: how
+// long the projectile stays after arriving)], [v5+: asset animation (+ 0x28)], [v6+: asset loopAnimation (+ 0x40)], [v7+: u8 accessoryCp
+// (+ 0x64, the launch body's accessory: SfxPackage::ComputeGfxBody), asset animationPackage (+ 0x34), asset loopAnimationPackage
+// (+ 0x4c)], [v8+: f32 gravity (+ 0x5c)], [v9: asset arrivalPackage (+ 0x70)]. The trigger (per target of `location`): launch point =
+// launchCp on the source body; aim = targetCp on a hit target, the target's position plus a random scatter on a miss; duration = |aim -
+// launch| / velocity x 1000 ms; ProjectileManager::CreateProjectile(mesh, particle, animation, loopAnimation, duration, gravity, the
+// segment); the arrival package listens to the projectile's markers (14 PROJECTILE_ARRIVED). See ProjectileManager in the notes.
 struct SfxProjectile {
     uint32_t version = 0;
     uint32_t marker = 0;
-    std::vector<std::string> assets;             // in file order
-    float value = 0, value8 = 0;
-    uint32_t byte68 = 0, byte6c = 0, byteC = 0, value4 = 0, byte64 = 0;
+    std::string projectile;                      // m_projectileId: the mesh
+    std::string particle;                        // m_particleId
+    float velocity = 0;                          // m_velocity
+    uint32_t launchCp = 0, targetCp = 0;         // m_launchCp / m_targetCp (connection points, usage 1)
+    uint32_t location = 0;                       // m_location
+    int32_t zombieDurationMs = 0;                // m_zombieDurationMsec
+    std::string animation, loopAnimation;        // m_animationId / m_loopAnimationId
+    uint32_t accessoryCp = 0;                    // m_accessoryCp
+    std::string animationPackage, loopAnimationPackage;
+    float gravity = 0;                           // m_gravity
+    std::string arrivalPackage;                  // m_arrivalPackageId
 };
 struct SfxTimer {
     uint32_t marker = 0;

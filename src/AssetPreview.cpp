@@ -289,7 +289,7 @@ void AssetPreview::select(EditorContext& ctx, const std::string& name) {
             for (const tr::SfxTracer& t : p.tracers)
                 summary_ += "  tracer " + t.asset + " (a trail swept by two moving points: not drawn)\n";
             for (const tr::SfxProjectile& pr : p.projectiles)
-                summary_ += "  projectile " + (pr.assets.empty() ? std::string() : pr.assets.front()) + " (not drawn)\n";
+                summary_ += "  projectile " + pr.projectile + (pr.particle.empty() ? "" : " + " + pr.particle) + " (not drawn)\n";
             for (const tr::SfxSound& s : p.sounds) packageSounds_.push_back(int32_t(s.audioSet));
             // The bodies it plays on: objects whose usable state (or a transition into it) attaches it, then the effect proxy.
             if (ctx.gameData) {

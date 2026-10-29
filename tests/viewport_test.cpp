@@ -529,6 +529,14 @@ int main(int argc, char** argv) {
                         for (const tr::SfxOpacity& o : p.opacities) std::printf(" [AOPC marker %u target %u %u ms]", o.marker, o.target, o.durationMs);
                         std::printf("\n");
                     }
+                    // RASA_PKGSCAN=projectiles: every PROJ with its fields (tr::SfxProjectile).
+                    if (std::string(envValue("RASA_PKGSCAN")) == "projectiles")
+                        for (const tr::SfxProjectile& j : p.projectiles)
+                            std::printf("projectile %s: v%u marker %u mesh %s particle %s velocity %.2f launch cp %u target cp %u location %u "
+                                        "zombie %d ms anim %s loop %s accessory cp %u anim pkg %s loop pkg %s gravity %.3f arrival %s\n",
+                                        name.c_str(), j.version, j.marker, j.projectile.c_str(), j.particle.c_str(), j.velocity, j.launchCp,
+                                        j.targetCp, j.location, j.zombieDurationMs, j.animation.c_str(), j.loopAnimation.c_str(), j.accessoryCp,
+                                        j.animationPackage.c_str(), j.loopAnimationPackage.c_str(), j.gravity, j.arrivalPackage.c_str());
                     // RASA_PKGSCAN=accessories: every ACCY with its connection point, target mode and accessory selector.
                     if (std::string(envValue("RASA_PKGSCAN")) == "accessories")
                         for (const tr::SfxAccessory& a : p.accessories)
