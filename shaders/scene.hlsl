@@ -39,6 +39,40 @@ struct SkinVertex
 StructuredBuffer<SkinVertex> skinVertices : register(t0, space0);
 StructuredBuffer<float4> boneRows : register(t1, space0);
 
+#ifdef SCENE_GBUFFER
+// SCENE_GBUFFER (psGBuffer, OpenRasa's deferred G-buffer pass): only the material inputs - the lighting is the composite's
+// (deferred.hlsl), so the per-draw uniform push is 256 bytes instead of ~4 KiB. Names match the forward block, so the surface
+// helpers below serve both.
+cbuffer FragmentUniforms : register(b0, space3)
+{
+    float4 tint;
+    float4 lightDirection;    // w: 1 = lit, 0 = unlit
+    float4 options;           // x: > 0 = alpha test
+    float4 hue;
+    float4 cameraPosition;    // xyz
+    float4 layers;
+    float4 material;
+    float4 trFlags;
+    float4 trSpecular;
+    float4 trEmissive;
+    float4 trTransform[6];
+};
+
+[[vk::combinedImageSampler]] Texture2D diffuseTexture : register(t0, space2);
+[[vk::combinedImageSampler]] SamplerState diffuseSampler : register(s0, space2);
+[[vk::combinedImageSampler]] Texture2D glowTexture : register(t1, space2);
+[[vk::combinedImageSampler]] SamplerState glowSampler : register(s1, space2);
+[[vk::combinedImageSampler]] Texture2D detailTexture : register(t2, space2);
+[[vk::combinedImageSampler]] SamplerState detailSampler : register(s2, space2);
+[[vk::combinedImageSampler]] Texture2D decalTexture : register(t3, space2);
+[[vk::combinedImageSampler]] SamplerState decalSampler : register(s3, space2);
+[[vk::combinedImageSampler]] Texture2D normalMapTexture : register(t4, space2);
+[[vk::combinedImageSampler]] SamplerState normalMapSampler : register(s4, space2);
+[[vk::combinedImageSampler]] Texture2D glossTexture : register(t5, space2);
+[[vk::combinedImageSampler]] SamplerState glossSampler : register(s5, space2);
+[[vk::combinedImageSampler]] TextureCube environmentTexture : register(t6, space2);
+[[vk::combinedImageSampler]] SamplerState environmentSampler : register(s6, space2);
+#else
 cbuffer FragmentUniforms : register(b0, space3)
 {
     float4 tint;              // multiplied with the vertex colour and the texture
@@ -110,6 +144,7 @@ cbuffer FragmentUniforms : register(b0, space3)
 [[vk::combinedImageSampler]] Texture2DArray cookieMaps : register(t11, space2);        // spot lights' 2D globe maps
 [[vk::combinedImageSampler]] SamplerState cookieSampler : register(s11, space2);
 StructuredBuffer<LocalShadowSlot> localShadowSlots : register(t12, space2);   // placed-light shadow slots (after the 12 samplers)
+#endif
 
 struct VertexInput
 {
@@ -211,6 +246,7 @@ float2 trTransformUv(float2 uv, uint slot)
     return float2(dot(h, trTransform[slot * 2].xyz), dot(h, trTransform[slot * 2 + 1].xyz));
 }
 
+#ifndef SCENE_GBUFFER
 // The game's TRAdditiveAnisoSpecMapDiffMap[DetMapDecMap]VertColor pixel shader (effects.glm, disassembled):
 // a detail layer added around 0.5 grey, a decal blended by its alpha, and a specular term from LightTexture,
 // an alpha ramp looked up by how directly the surface faces the camera (N.V, not two-sided).
@@ -247,6 +283,8 @@ float3 anisoAdditive(VertexOutput input)
     return max(4.0 * alpha * albedo * (albedo * input.colour.rgb + ramp * specular.rgb), 0.0) * alpha * input.aniso.y;
 }
 
+#endif
+
 // One TR map slot applied to the albedo: 1 modifier (second diffuse, lerp by vertex alpha), 2 detail (+ map - 0.5),
 // 3 decal (lerp by the map's alpha).
 float3 trApplySlot(float3 albedo, uint kind, float4 map, float vertexAlpha)
@@ -257,18 +295,21 @@ float3 trApplySlot(float3 albedo, uint kind, float4 map, float vertexAlpha)
     return albedo;
 }
 
-float4 psMain(VertexOutput input) : SV_Target0
+// The surface's albedo before lighting, shared by every pixel path (forward psMain and the G-buffer pass): the diffuse texel and
+// its cut-outs, the hue, the forward detail layer, x vertex colour x tint.
+struct SurfaceBase
 {
-    const bool particle = options.y > 0.5 && options.y < 1.5;
-    if ((fogRange.z > 0.5 || fogRange.w > 1.5) && (options.w > 0.5 || options.z > 0.5 || particle || options.y > 2.5))
-        return float4(0, 0, 0, options.y > 0.5 ? 0 : 1);   // debug views: additive / forward effects are not in the G-buffer
-    if (options.w > 0.5)
-    {
-        // Fog per vertex (anisoAdditive): the passes set FOGENABLE 0, but the device state at the game's draw has it on (apitrace
-        // replay, 2026-10-14) and the vertex shader writes oFog.
-        return float4(anisoAdditive(input), 1.0);
-    }
+    uint trBits;
+    float4 texel;
+    float3 albedo;
+    float4 base;
+};
+
+SurfaceBase surfaceBase(VertexOutput input)
+{
+    SurfaceBase p;
     const uint trBits = (uint)trFlags.w;
+    p.trBits = trBits;
     const float2 uv0 = (trBits & 0x21) ? trTransformUv(input.uv, 0) : input.uv;
     const float4 texel = diffuseTexture.Sample(diffuseSampler, uv0);
     if (options.x > 0.0 && texel.a < options.x)
@@ -290,40 +331,31 @@ float4 psMain(VertexOutput input) : SV_Target0
         albedo += detailTexture.Sample(detailSampler, (trBits & 0x20) ? trTransformUv(detailUv, detailSet) : detailUv).rgb - 0.5;
     }
     float4 base = input.colour * tint * float4(albedo, 1.0);
-    if (options.z > 0.5)
-    {
-        // Additive (TRAdditive* effects: glows, light cones, mist): unlit, blended one/one, scaled by texture alpha x
-        // vertex alpha (as the game's TRAdditiveAnisoSpec* shader does; the plain additive shader is not stored -
-        // UNVERIFIED); fog fades it out. options.z = 2: a forward-phase piece in the Additive phase, lit per vertex like
-        // the game's forward technique - vertex colour x (hemi + directional N.L + point lights), no shadow term -
-        // alpha = diffuse.a x vertex.a x MatDiffuse.a (tint.a), blended SRCALPHA / ONE (PhaseAdditive.fx).
-        float3 rgb = base.rgb;
-        if (options.z > 1.5)
-        {
-            const float3 nf = normalize(input.normal);
-            SkyLighting sf;
-            sf.towardsLight = forwardTowards.xyz;   // forward gDirLight[0]: the combined directional light, Color only
-            sf.sunFront = forwardColour.rgb;
-            sf.sunBack = float3(0, 0, 0);
-            sf.hemiTop = hemiTop.rgb;
-            sf.hemiBottom = hemiBottom.rgb;
-            sf.sunVisibility = 1.0;
-            rgb *= skyLight(nf, sf) + localLights(input.world, nf, (int)localCount.x, localPosition, localColour, localSpot, localSpotInner, localRotation, globeMaps, globeSampler, cookieMaps, cookieSampler, shadowAtlas, localShadowSlots, localShadowBase, 0.0, true);
-        }
-        const float3 added = rgb * texel.a * input.colour.a * (options.z > 1.5 ? tint.a : 1.0);
-        const float3 black = applyFog(added, length(cameraPosition.xyz - input.world), float4(0, 0, 0, fogColour.w), fogRange);
-        return float4(black, 1.0);
-    }
-    if (particle)
-    {
-        // Alpha-blended particles (the game's PalParticleSystem pixel shader: texture x vertex colour, alpha x fog).
-        const float visibility = applyFog(float3(1, 1, 1), length(cameraPosition.xyz - input.world), float4(0, 0, 0, fogColour.w), fogRange).x;
-        return float4(base.rgb, base.a * texel.a * visibility);
-    }
-    if (options.y > 2.5)
-        return float4(base.rgb, base.a * texel.a);   // sky layer, TREmissive* psNormal: texture x vertex colour x MatDiffuse x 4 (tint)
-    if (lightDirection.w < 0.5)
-        return base;
+    p.texel = texel;
+    p.albedo = albedo;
+    p.base = base;
+    return p;
+}
+
+// What the game's G-buffer pass writes for a lit opaque piece: the albedo (after the reflection, decal and TR maps), the normal
+// (turned towards the camera, normal-mapped), the glow, and the specular power / intensity; plus values the forward paths use.
+struct LitSurface
+{
+    float4 base;
+    float3 n;
+    float3 view;             // camera - world
+    float3 glow;
+    float specPower;         // Pal gloss r / TR saturate(MatSpecular.x) / 0
+    float specIntensity;     // Pal gloss g / TR MatSpecular.y x the gloss map / 0 (no specular)
+    float fadeAlpha;
+};
+
+LitSurface litSurface(VertexOutput input, SurfaceBase p)
+{
+    const uint trBits = p.trBits;
+    const float4 texel = p.texel;
+    const float3 albedo = p.albedo;
+    float4 base = p.base;
     // Two-sided: the normal is turned towards the camera (mesh winding and thin geometry are not relied on).
     const float3 view = cameraPosition.xyz - input.world;
     float3 n = normalize(input.normal);
@@ -379,6 +411,78 @@ float4 psMain(VertexOutput input) : SV_Target0
         const float3 scale = (trBits & 0x2) ? input.colour.rgb * tint.rgb + trEmissive.rgb * tint.rgb * 0.5 : input.colour.rgb * tint.rgb;
         base.rgb = a * scale;
     }
+    // Glow maps add after lighting (the game's glow buffer, added in trhdrcomposite before fog).
+    const float3 glow = glowTexture.Sample(glowSampler, input.uv1).rgb + ((trBits & 0x8) && !(trBits & 0x10) ? trEmissive.rgb : float3(0, 0, 0));
+    // The pixel's specular power as the G-buffer holds it (Pal: gloss map r; TR: saturate(MatSpecular.x); else 0) - it picks
+    // TRPlaneLight's diffuse branch.
+    const float specPower = material.y > 0.5 ? glossTexture.Sample(glossSampler, input.uv).r : (trBits & 0x4) ? saturate(trSpecular.x) : 0.0;
+    const float specIntensity = material.y > 0.5 ? glossTexture.Sample(glossSampler, input.uv).g : (trBits & 0x4) ? trSpecular.y * trGloss : 0.0;
+    LitSurface s;
+    s.base = base;
+    s.n = n;
+    s.view = view;
+    s.glow = glow;
+    s.specPower = specPower;
+    s.specIntensity = specIntensity;
+    s.fadeAlpha = fadeAlpha;
+    return s;
+}
+
+#ifndef SCENE_GBUFFER
+float4 psMain(VertexOutput input) : SV_Target0
+{
+    const bool particle = options.y > 0.5 && options.y < 1.5;
+    if ((fogRange.z > 0.5 || fogRange.w > 1.5) && (options.w > 0.5 || options.z > 0.5 || particle || options.y > 2.5))
+        return float4(0, 0, 0, options.y > 0.5 ? 0 : 1);   // debug views: additive / forward effects are not in the G-buffer
+    if (options.w > 0.5)
+    {
+        // Fog per vertex (anisoAdditive): the passes set FOGENABLE 0, but the device state at the game's draw has it on (apitrace
+        // replay, 2026-10-14) and the vertex shader writes oFog.
+        return float4(anisoAdditive(input), 1.0);
+    }
+    const SurfaceBase sb = surfaceBase(input);
+    const uint trBits = sb.trBits;
+    const float4 texel = sb.texel;
+    float4 base = sb.base;
+    if (options.z > 0.5)
+    {
+        // Additive (TRAdditive* effects: glows, light cones, mist): unlit, blended one/one, scaled by texture alpha x
+        // vertex alpha (as the game's TRAdditiveAnisoSpec* shader does; the plain additive shader is not stored -
+        // UNVERIFIED); fog fades it out. options.z = 2: a forward-phase piece in the Additive phase, lit per vertex like
+        // the game's forward technique - vertex colour x (hemi + directional N.L + point lights), no shadow term -
+        // alpha = diffuse.a x vertex.a x MatDiffuse.a (tint.a), blended SRCALPHA / ONE (PhaseAdditive.fx).
+        float3 rgb = base.rgb;
+        if (options.z > 1.5)
+        {
+            const float3 nf = normalize(input.normal);
+            SkyLighting sf;
+            sf.towardsLight = forwardTowards.xyz;   // forward gDirLight[0]: the combined directional light, Color only
+            sf.sunFront = forwardColour.rgb;
+            sf.sunBack = float3(0, 0, 0);
+            sf.hemiTop = hemiTop.rgb;
+            sf.hemiBottom = hemiBottom.rgb;
+            sf.sunVisibility = 1.0;
+            rgb *= skyLight(nf, sf) + localLights(input.world, nf, (int)localCount.x, localPosition, localColour, localSpot, localSpotInner, localRotation, globeMaps, globeSampler, cookieMaps, cookieSampler, shadowAtlas, localShadowSlots, localShadowBase, 0.0, true);
+        }
+        const float3 added = rgb * texel.a * input.colour.a * (options.z > 1.5 ? tint.a : 1.0);
+        const float3 black = applyFog(added, length(cameraPosition.xyz - input.world), float4(0, 0, 0, fogColour.w), fogRange);
+        return float4(black, 1.0);
+    }
+    if (particle)
+    {
+        // Alpha-blended particles (the game's PalParticleSystem pixel shader: texture x vertex colour, alpha x fog).
+        const float visibility = applyFog(float3(1, 1, 1), length(cameraPosition.xyz - input.world), float4(0, 0, 0, fogColour.w), fogRange).x;
+        return float4(base.rgb, base.a * texel.a * visibility);
+    }
+    if (options.y > 2.5)
+        return float4(base.rgb, base.a * texel.a);   // sky layer, TREmissive* psNormal: texture x vertex colour x MatDiffuse x 4 (tint)
+    if (lightDirection.w < 0.5)
+        return base;
+    const LitSurface ls = litSurface(input, sb);
+    base = ls.base;
+    const float3 view = ls.view;
+    const float3 n = ls.n;
+    const float fadeAlpha = ls.fadeAlpha;
     // Translucent and fading pieces are forward pieces: lit by the combined directional light (gDirLight[0], Color only).
     const bool forwardPiece = options.y > 1.5 || (trBits & 0x10);
     SkyLighting s;
@@ -387,15 +491,12 @@ float4 psMain(VertexOutput input) : SV_Target0
     s.sunBack = forwardPiece ? float3(0, 0, 0) : sunBack.rgb;
     s.hemiTop = hemiTop.rgb;
     s.hemiBottom = hemiBottom.rgb;
-    // Glow maps add after lighting (the game's glow buffer, added in trhdrcomposite before fog).
-    const float3 glow = glowTexture.Sample(glowSampler, input.uv1).rgb + ((trBits & 0x8) && !(trBits & 0x10) ? trEmissive.rgb : float3(0, 0, 0));
+    const float3 glow = ls.glow;
     // Translucent draws are forward pieces: the game's forward vertex shader has no shadow term.
     s.sunVisibility = options.y > 1.5 ? 1.0 : sunShadow(shadowMap, shadowSampler, shadowMatrix, shadowParams, shadowExtra, cameraPosition.xyz, input.world, n);
     // Fading forward pieces (trBits 0x10): the effect's forward vertex shader lights with the hemi and directional sky light only.
     const int localLightCount = (trBits & 0x10) ? 0 : (int)localCount.x;
-    // The pixel's specular power as the G-buffer holds it (Pal: gloss map r; TR: saturate(MatSpecular.x); else 0) - it picks
-    // TRPlaneLight's diffuse branch.
-    const float specPower = material.y > 0.5 ? glossTexture.Sample(glossSampler, input.uv).r : (trBits & 0x4) ? saturate(trSpecular.x) : 0.0;
+    const float specPower = ls.specPower;
     const float3 light = skyLight(n, s) + (forwardPiece ? float3(0, 0, 0) : extraSkyLight(n, extraTowards, extraFront, extraBack, false)) + localLights(input.world, n, localLightCount, localPosition, localColour, localSpot, localSpotInner, localRotation, globeMaps, globeSampler, cookieMaps, cookieSampler, shadowAtlas, localShadowSlots, localShadowBase, specPower, forwardPiece);
     if (fogRange.z > 0.5)
     {
@@ -415,8 +516,7 @@ float4 psMain(VertexOutput input) : SV_Target0
             return float4(specPower.xxx, 1.0);        // G-buffer spec power (Pal gloss r / TR saturate(MatSpecular.x)): debug view 5
         if (fogRange.w > 3.5)
             return float4(saturate(base.rgb), 1.0);   // G-buffer albedo (8-bit target: clamped - UNVERIFIED format)
-        const float specIntensity = material.y > 0.5 ? glossTexture.Sample(glossSampler, input.uv).g : (trBits & 0x4) ? trSpecular.y * trGloss : 0.0;
-        return float4(specIntensity.xxx, 1.0);
+        return float4(ls.specIntensity.xxx, 1.0);
     }
     float3 lit = base.rgb * light + glow;
     // Specular (gloss map r = power, g = intensity), added untinted as trhdrcomposite adds its specular buffer.
@@ -437,8 +537,7 @@ float4 psMain(VertexOutput input) : SV_Target0
     // off (localCount.y): the light passes then bind no specular buffer.
     if ((material.y > 0.5 || (trBits & 0x4)) && !(trBits & 0x10) && localCount.y < 0.5)
     {
-        const float4 gloss = material.y > 0.5 ? glossTexture.Sample(glossSampler, input.uv)
-                                              : float4(saturate(trSpecular.x), trSpecular.y * trGloss, 0, 0);
+        const float4 gloss = float4(ls.specPower, ls.specIntensity, 0, 0);   // Pal: the gloss map r, g; TR: MatSpecular
         const float3 v = normalize(view);
         [unroll] for (int k = 0; k < MAX_EXTRA_DIRECTIONAL; ++k)
             if (extraTowards[k].w > 0.5)
@@ -460,6 +559,37 @@ float4 psMain(VertexOutput input) : SV_Target0
     const float blendAlpha = (trBits & 0x10) ? saturate(fadeBlend) : base.a * texel.a;
     return float4(applyFog(lit, length(view), fogColour, fogRange), options.y > 1.5 ? blendAlpha : 1.0);
 }
+
+#else
+
+// OpenRasa's deferred G-buffer pass (the game's structure: G-buffer, light passes, composite - deferred.hlsl). Targets as the game's
+// G-buffer carries them, in float formats: 0 albedo rgb + specular power, 1 normal (world, unit) + specular intensity, 2 glow rgb +
+// w 1 = lit (lighting and fog applied) / 0 = unlit (shown as is).
+struct GBufferOutput
+{
+    float4 albedo : SV_Target0;
+    float4 normal : SV_Target1;
+    float4 glow   : SV_Target2;
+};
+
+GBufferOutput psGBuffer(VertexOutput input)
+{
+    const SurfaceBase sb = surfaceBase(input);
+    GBufferOutput o;
+    if (lightDirection.w < 0.5)
+    {
+        o.albedo = float4(0, 0, 0, 0);
+        o.normal = float4(0, 1, 0, 0);
+        o.glow = float4(sb.base.rgb, 0.0);
+        return o;
+    }
+    const LitSurface ls = litSurface(input, sb);
+    o.albedo = float4(ls.base.rgb, ls.specPower);
+    o.normal = float4(ls.n, ls.specIntensity);
+    o.glow = float4(ls.glow, 1.0);
+    return o;
+}
+#endif
 
 // Shadow pass: depth only; alpha-tested pieces (foliage) discard like the colour pass.
 void psShadow(VertexOutput input)

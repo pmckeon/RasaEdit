@@ -17,6 +17,22 @@ cbuffer VertexUniforms : register(b0, space1)
     row_major float4x4 model;
 };
 
+#ifdef TERRAIN_GBUFFER
+// TERRAIN_GBUFFER (psGBuffer, OpenRasa's deferred G-buffer pass): the layer inputs only; the lighting is the composite's.
+cbuffer FragmentUniforms : register(b0, space3)
+{
+    float4 grid;              // x: world x of sample column 0, y: world z of sample row 0, z: 1 / spacing
+    float4 gridSize;          // x: columns, y: rows, z: 1 / columns, w: 1 / rows
+    float4 tilings[32];       // metres per repeat for layers 0..127 (four per entry)
+};
+
+[[vk::combinedImageSampler]] Texture2DArray layerTextures : register(t0, space2);
+[[vk::combinedImageSampler]] SamplerState layerSampler : register(s0, space2);
+[[vk::combinedImageSampler]] Texture2D layerIndices : register(t1, space2);
+[[vk::combinedImageSampler]] SamplerState indexSampler : register(s1, space2);
+[[vk::combinedImageSampler]] Texture2D layerWeights : register(t2, space2);
+[[vk::combinedImageSampler]] SamplerState weightSampler : register(s2, space2);
+#else
 cbuffer FragmentUniforms : register(b0, space3)
 {
     float4 grid;              // x: world x of sample column 0, y: world z of sample row 0, z: 1 / spacing
@@ -62,6 +78,7 @@ cbuffer FragmentUniforms : register(b0, space3)
 [[vk::combinedImageSampler]] Texture2DArray cookieMaps : register(t6, space2);         // spot lights' 2D globe maps
 [[vk::combinedImageSampler]] SamplerState cookieSampler : register(s6, space2);
 StructuredBuffer<LocalShadowSlot> localShadowSlots : register(t7, space2);    // placed-light shadow slots (after the 7 samplers)
+#endif
 
 struct VertexInput
 {
@@ -99,12 +116,14 @@ float layerTiling(uint layer)
     return max(t, 0.01);
 }
 
-float4 psMain(VertexOutput input) : SV_Target0
+// The terrain's G-buffer values: the layers summed (the game's per-layer additive passes over the base mask) and the
+// geometric normal; holes (flag 0 under 0.5) are cut.
+float3 terrainAlbedo(VertexOutput input, out float3 n)
 {
     // Terrain holes: TRTerrainClient's SetZBufferAndFog pass texkills where the base mask (flag 0) is under 0.5.
     if (input.solid < 0.5)
         discard;
-    const float3 n = normalize(input.normal);
+    n = normalize(input.normal);
     const float3 an = abs(n);
     // Tri-planar projection chosen once per pixel; gradients taken outside the loops.
     // The game's layer coordinates are position x gLayMat = scale(1/t, 1/t, -1/t) (FUN_007423f0; TRTerrainClient vertex
@@ -134,6 +153,14 @@ float4 psMain(VertexOutput input) : SV_Target0
             colour += texel * (weights[slot] * bilinear);
         }
     }
+    return colour;
+}
+
+#ifndef TERRAIN_GBUFFER
+float4 psMain(VertexOutput input) : SV_Target0
+{
+    float3 n;
+    const float3 colour = terrainAlbedo(input, n);
     SkyLighting s;
     s.towardsLight = normalize(lightDirection.xyz);
     s.sunFront = sunFront.rgb;
@@ -149,3 +176,22 @@ float4 psMain(VertexOutput input) : SV_Target0
     const float3 lit = colour * light;
     return float4(applyFog(lit, length(cameraPosition.xyz - input.world), fogColour, fogRange), 1.0);
 }
+#else
+struct GBufferOutput
+{
+    float4 albedo : SV_Target0;
+    float4 normal : SV_Target1;
+    float4 glow   : SV_Target2;
+};
+
+// Terrain in the G-buffer (scene.hlsl psGBuffer's targets): no specular, no glow, lit.
+GBufferOutput psGBuffer(VertexOutput input)
+{
+    GBufferOutput o;
+    float3 n;
+    o.albedo = float4(terrainAlbedo(input, n), 0.0);
+    o.normal = float4(n, 0.0);
+    o.glow = float4(0, 0, 0, 1);
+    return o;
+}
+#endif
