@@ -71,7 +71,7 @@ std::vector<uint8_t> TerrainOverview::buildImage(const tr::Terrain& terrain, uin
     return pixels;
 }
 
-TerrainOverview::TerrainOverview(SDL_GPUDevice* device, const tr::Terrain& terrain, uint32_t maxSize) : device_(device) {
+TerrainOverview::TerrainOverview(gpu::Device* device, const tr::Terrain& terrain, uint32_t maxSize) : device_(device) {
     uint32_t step = 1;
     const std::vector<uint8_t> pixels = buildImage(terrain, maxSize, width_, height_, step);
     minX_ = terrain.worldX(0);
@@ -83,5 +83,5 @@ TerrainOverview::TerrainOverview(SDL_GPUDevice* device, const tr::Terrain& terra
 }
 
 TerrainOverview::~TerrainOverview() {
-    if (texture_) SDL_ReleaseGPUTexture(device_, texture_);
+    if (texture_) gpu::ReleaseTexture(device_, texture_);
 }

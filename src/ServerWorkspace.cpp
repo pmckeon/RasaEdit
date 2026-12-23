@@ -1128,6 +1128,8 @@ void ServerWorkspace::deleteSelected() {
             }
             if (serverContent_.objects[i].kind == ObjectKind::Footlocker && serverContent_.objects[i].id > 0)
                 removeControlPointLinks({6}, serverContent_.objects[i].id);
+            if (serverContent_.objects[i].kind == ObjectKind::WorldDestructible && serverContent_.objects[i].id > 0)
+                removeControlPointLinks({8}, serverContent_.objects[i].id);
             if (serverContent_.objects[i].kind == ObjectKind::Kraftwerk && serverContent_.objects[i].id > 0) removeMarkerBindings(2, serverContent_.objects[i].id);
             serverContent_.objects.erase(serverContent_.objects.begin() + std::ptrdiff_t(i));
             break;
@@ -1345,6 +1347,9 @@ const PlacedObject* ServerWorkspace::selectedControlPoint() const {
         if (o.kind == ObjectKind::Footlocker)
             for (const ControlPointLink& l : serverContent_.controlPointLinks)
                 if (l.kind == 6 && l.objectId == o.id && o.id > 0) pointId = l.controlPointId;
+        if (o.kind == ObjectKind::WorldDestructible)
+            for (const ControlPointLink& l : serverContent_.controlPointLinks)
+                if (l.kind == 8 && l.objectId == o.id && o.id > 0) pointId = l.controlPointId;
     }
     if (selection_.kind == SelectionKind::SpawnPool && selection_.index < serverContent_.spawnPools.size()) {
         const int64_t id = serverContent_.spawnPools[selection_.index].id;
@@ -1752,6 +1757,11 @@ std::string ServerWorkspace::linkedObjectLabel(int32_t kind, int64_t objectId) c
                 if (serverContent_.objects[k].kind == ObjectKind::Footlocker && serverContent_.objects[k].id == objectId)
                     return serverObjectLabel(Selection{SelectionKind::Object, k});
             return "footlocker " + id + " (not on this map: the server ignores the link)";
+        case 8:
+            for (size_t k = 0; k < serverContent_.objects.size(); ++k)
+                if (serverContent_.objects[k].kind == ObjectKind::WorldDestructible && serverContent_.objects[k].id == objectId)
+                    return serverObjectLabel(Selection{SelectionKind::Object, k});
+            return "world destructible " + id + " (not on this map)";
         default: return id;
     }
 }
@@ -1766,6 +1776,10 @@ Selection ServerWorkspace::linkSelection(int32_t kind, int64_t objectId) const {
     if (kind == 6)
         for (size_t k = 0; k < serverContent_.objects.size(); ++k)
             if (serverContent_.objects[k].kind == ObjectKind::Footlocker && serverContent_.objects[k].id == objectId)
+                return Selection{SelectionKind::Object, k};
+    if (kind == 8)
+        for (size_t k = 0; k < serverContent_.objects.size(); ++k)
+            if (serverContent_.objects[k].kind == ObjectKind::WorldDestructible && serverContent_.objects[k].id == objectId)
                 return Selection{SelectionKind::Object, k};
     return Selection{};
 }
@@ -1927,13 +1941,14 @@ void ServerWorkspace::drawControlPointLinks(const PlacedObject& point) {
     }
     auto& links = serverContent_.controlPointLinks;
     const ImVec4 warn(1.0f, 0.8f, 0.3f, 1.0f);
-    for (int32_t kind = 1; kind <= 7; ++kind) {
+    for (int32_t kind = 1; kind <= 8; ++kind) {
         ImGui::PushID(kind);
         ImGui::TextUnformatted(controlPointLinkKindName(kind));
         static const char* help[] = {"", "spawn pools that stand here while the Bane hold the point", "spawn pools that stand here while the AFS hold it",
                                      "the teleporter of its hospital (AFS-held only)", "the teleporter of its waypoint (AFS-held only)",
                                      "creature rows that count as bosses of its garrison", "the footlocker of its clan lockbox (one a point; clan-held only)",
-                                     "AFS service NPC pools (vendors, trainers, medics) that stand only while the AFS hold it; overrides the nearest-point rule"};
+                                     "AFS service NPC pools (vendors, trainers, medics) that stand only while the AFS hold it; overrides the nearest-point rule",
+                                     "force fields (world_destructible rows) that are the holder's: AFS blue (players pass) while the AFS hold it, Bane red (players shoot it down) while the Bane do"};
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", help[kind]);
         size_t count = 0;
         for (size_t k = 0; k < links.size(); ++k) {
@@ -1983,6 +1998,13 @@ void ServerWorkspace::drawControlPointLinks(const PlacedObject& point) {
             int owners = 0;
             for (const ControlPointLink& o : links)
                 if (o.objectId == l.objectId && kind <= 4 && o.kind <= 4 && ((kind <= 2) == (o.kind <= 2))) ++owners;
+            // ControlPoints.ApplyFields puts the field on the holder's side (PlacedDestructibles.SetSide): only a force field has sides.
+            if (kind == 8)
+                for (const PlacedObject& o : serverContent_.objects)
+                    if (o.kind == ObjectKind::WorldDestructible && o.id == l.objectId && !isMissionForceFieldClass(o.classId)) {
+                        ImGui::SameLine();
+                        ImGui::TextColored(warn, "(class %d is no force field: the server has no side to give it)", o.classId);
+                    }
             if (owners > 1) {
                 ImGui::SameLine();
                 ImGui::TextColored(warn, "(linked %d times: the server keeps the last)", owners);
@@ -2032,6 +2054,16 @@ void ServerWorkspace::drawControlPointLinks(const PlacedObject& point) {
                         if (o.kind != ObjectKind::Footlocker || o.id <= 0) continue;
                         ImGui::PushID(int(k));
                         if (ImGui::Selectable(serverObjectLabel(Selection{SelectionKind::Object, k}).c_str())) add(o.id);
+                        ImGui::PopID();
+                    }
+                if (kind == 8)
+                    for (size_t k = 0; k < serverContent_.objects.size(); ++k) {
+                        const PlacedObject& o = serverContent_.objects[k];
+                        if (o.kind != ObjectKind::WorldDestructible || o.id <= 0 || linked(o.id)) continue;
+                        ImGui::PushID(int(k));
+                        std::string label = serverObjectLabel(Selection{SelectionKind::Object, k});
+                        if (!isMissionForceFieldClass(o.classId)) label += "  (not a force field class)";
+                        if (ImGui::Selectable(label.c_str())) add(o.id);
                         ImGui::PopID();
                     }
                 ImGui::TextDisabled("(saved objects of this map only)");
@@ -2285,7 +2317,10 @@ void ServerWorkspace::drawServerObjectEditor() {
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Stored in tenths of a second: %d", p.respawnTime);
             }
             choice("Mode", p.mode, {"automatic", "control point", "scripted"});
-            choice("Arrival", p.animType, {"none", "hostile dropship", "friendly dropship"});
+            choice("Arrival", p.animType, {"none", "hostile dropship", "friendly dropship", "from orbit"});
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("From orbit: each creature is set down in the pool and plays its class's birth there (a Stalker falls in and unfolds).\n"
+                                  "A class without a birth just appears. Needs a Rasa.NET of December 2026 or later.");
             ImGui::SeparatorText("Creatures (min / max count)");
             for (int k = 0; k < 6; ++k) {
                 SpawnSlot& slot = spawnSlot(p, k);
@@ -2442,6 +2477,17 @@ void ServerWorkspace::drawServerObjectEditor() {
             if (t.spacing <= 0) ImGui::TextDisabled("0: the server's default, 3 m.");
             realField("Engage range (m)", t.engageRange, 0.5f, 500.0f);
             if (t.engageRange <= 0) ImGui::TextDisabled("0: each creature's own aggro range.");
+            // tether / leader_bystander: development ac4ad95f (NpcSquadTypeEntry); not saved on an older World.
+            if (database_ && database_->hasColumn("npc_squad_type", "tether")) {
+                realField("Tether (m)", t.tether, 0.5f, 500.0f);
+                ImGui::TextDisabled(t.tether <= 0 ? "0: no tether - each member is leashed from its own place, as any creature."
+                                                  : "In a fight a member goes no further than this from its leader.");
+            }
+            if (database_ && database_->hasColumn("npc_squad_type", "leader_bystander")) {
+                flag("Leader is a bystander", t.leaderBystander);
+                ImGui::SetItemTooltip("The leader takes up no fight - not the squad's, not one a hit would start - and stands while the members\n"
+                                      "fight by him (an escort's VIP). When he falls the next leader fights as any.");
+            }
             ImGui::SeparatorText("Members (min / max count)");
             ImGui::TextDisabled("Taken in slot order; the first line's first creature leads. Each line's count is drawn from min..max.");
             int total = 0;
@@ -2731,6 +2777,7 @@ void ServerWorkspace::drawServerObjectEditor() {
             PlacedObject& o = serverContent_.objects[i];
             ImGui::TextDisabled("%s, id %lld", objectKindName(o.kind), static_cast<long long>(o.id));
             if (o.kind == ObjectKind::Footlocker) drawControlPointMembership({6}, o.id);
+            if (o.kind == ObjectKind::WorldDestructible) drawControlPointMembership({8}, o.id);
             if (o.kind == ObjectKind::Kraftwerk) drawMarkerBinding(2, o.id, o.position, {4});
             position("Position", o.position);
             if (o.kind != ObjectKind::Logos) angle("Facing", o.rotation);
@@ -2829,6 +2876,13 @@ void ServerWorkspace::drawServerObjectEditor() {
                     noteEdit();
                     d.side = side;
                     contentChanged();
+                }
+                // sealed: development ac4ad95f (WorldDestructibleEntry.Sealed); not saved on an older World.
+                if (database_ && database_->hasColumn("world_destructible", "sealed")) {
+                    flag("Sealed (players cannot shoot it down)", d.sealed);
+                    ImGui::SetItemTooltip("A force field players cannot shoot down, in every copy of the map. A mission's TakeDownField action\n"
+                                          "takes it down for good in one copy - only a squad's instance of the map; elsewhere it stands for good.\n"
+                                          "Nothing for a row that is no force field.");
                 }
             }
             break;
@@ -3012,6 +3066,69 @@ void ServerWorkspace::reloadCreatureDefinitions() {
     classCriesSaved_ = classCries_;
     classFlags_ = database_ ? database_->classFlags() : std::map<int32_t, std::set<int32_t>>{};
     classFlagsSaved_ = classFlags_;
+}
+
+// creature_tint (Rasa.NET upstream CreatureTintEntry / Creature.TintAtSpawn, development f9130175): the creature row's own body tints,
+// sent as BodyAttributes hue / hue2. The client (physicalentity.py Recv_BodyAttributes) puts them on the body with SetHue2 unless the
+// class is in equipmentdata.equipableClass or its mesh is default.geo; SetHue2 gives every piece of the body HueColor = the hue (the
+// second hue is set but no technique draws it - see CLAUDE.md "Body hues").
+void ServerWorkspace::drawTint(CreatureDefinition& d) {
+    ImGui::SeparatorText("Body tint (creature_tint)");
+    const Creature& c = d.creature;
+    int mode = !d.hasTint ? 0 : d.tintHasHue ? 2 : 1;
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 16);
+    if (ImGui::Combo("##tintmode", &mode, "no row (server's choice)\0row: no tint (stock colours)\0row: its own colours\0")) {
+        d.hasTint = mode != 0;
+        d.tintHasHue = mode == 2;
+        if (mode == 2 && d.tintHue == 0) d.tintHue = 0xFF808080u;
+        if (mode != 2) d.tintHasHue2 = false;
+    }
+    // ABGR, red in the low byte (Rasa.NET Color.Hue, as creature_appearance.color).
+    auto colourEdit = [](const char* label, uint32_t& value) {
+        float colour[4] = {float(value & 0xFF) / 255.0f, float((value >> 8) & 0xFF) / 255.0f, float((value >> 16) & 0xFF) / 255.0f,
+                           float((value >> 24) & 0xFF) / 255.0f};
+        if (ImGui::ColorEdit4(label, colour, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_AlphaBar)) {
+            auto byte = [](float v) { return uint32_t(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f); };
+            value = byte(colour[0]) | (byte(colour[1]) << 8) | (byte(colour[2]) << 16) | (byte(colour[3]) << 24);
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("%08x", value);
+    };
+    if (mode == 0) {
+        ImGui::TextDisabled(c.faction == 1 ? "Friendly: the server sends no tint (the model's stock colours)."
+                                           : "Not friendly: the server picks two random colours each time it spawns.");
+    } else if (mode == 1) {
+        ImGui::TextDisabled("Sent as None: the model's stock colours.");
+    } else {
+        colourEdit("Hue##tint1", d.tintHue);
+        ImGui::Checkbox("Own second hue##tint2on", &d.tintHasHue2);
+        if (d.tintHasHue2) {
+            ImGui::SameLine();
+            colourEdit("##tint2", d.tintHue2);
+        } else {
+            ImGui::SameLine();
+            ImGui::TextDisabled("hue2 = the hue again");
+        }
+        ImGui::TextDisabled("The client draws only the first hue (hue2 reaches no shader).");
+    }
+    // Where the client ignores the tint.
+    if (d.hasTint && d.tintHasHue) {
+        const ClassInfo& info = ctx_.classInfo(c.classId);
+        bool equipable = false;
+        if (ctx_.gameData) {
+            try {
+                if (const tr::py::Object* classes = ctx_.gameData->global("generated.client.equipmentdata", "equipableClass"))
+                    equipable = tr::py::dictGet(classes, int64_t(c.classId)) != nullptr;
+            } catch (const std::exception&) {}
+        }
+        const ImVec4 warning(1.0f, 0.6f, 0.4f, 1.0f);
+        if (d.tintHue == 0xFF000000u) ImGui::TextColored(warning, "Opaque black (0, 0, 0, 255): the engine's SetHue2 ignores exactly this colour.");
+        if (equipable) ImGui::TextColored(warning, "The class is an equipable item class: the client ignores the tint.");
+        else if (info.known && tr::toLowerAscii(info.mesh) == "default.geo") ImGui::TextColored(warning, "The class's mesh is default.geo: the client ignores the tint.");
+        else if (!d.appearance.empty())
+            ImGui::TextColored(warning, "An avatar with appearance slots: the tint goes on every piece of the body, and whether it\n"
+                                        "or the swap-set hues win is not traced. The viewport does not draw it on avatars.");
+    }
 }
 
 // creature_class_flag: the selected creature's class flags (shared by every creature of the class).
@@ -3651,6 +3768,7 @@ void ServerWorkspace::drawCreatureEditor(CreatureDefinition& d, bool isNew) {
             ImGui::TextDisabled("the model's own size");
         }
     }
+    if (database_->hasTable("creature_tint")) drawTint(d);
     if (database_->hasTable("creature_class_flag")) drawClassFlags(d);
     if (database_->hasTable("creature_battlecry")) drawBattlecry(d);
     if (database_->hasTable("npc_bark")) drawBarks(d);
@@ -3813,4 +3931,42 @@ void ServerWorkspace::handleShortcuts() {
     if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_D, ImGuiInputFlags_RouteGlobal) && canEditServer() && isSelected(selection_) &&
         selection_.kind != SelectionKind::MapEntity)
         duplicateSelected();
+}
+
+std::vector<int32_t> ServerWorkspace::mapInfoContextIds() const {
+    std::vector<int32_t> ids;
+    if (database_)
+        for (const MapInfo& m : database_->maps()) ids.push_back(m.mapContextId);
+    return ids;
+}
+
+bool ServerWorkspace::addMapInfo(int32_t contextId, const std::string& mapName, int32_t mapVersion, int32_t baseRegion, std::string& error) {
+    if (!hasWritableDatabase()) {
+        error = "no writable World database is open";
+        return false;
+    }
+    try {
+        const DbTable saved = database_->loadTable("map_info");
+        DbTable edited = saved;
+        std::vector<DbValue> row(edited.columns.size());
+        for (size_t k = 0; k < edited.columns.size(); ++k) {
+            const std::string& c = edited.columns[k];
+            if (c == "map_context_id") row[k] = DbValue::integer(contextId);
+            else if (c == "map_name") row[k] = DbValue::text(mapName);
+            else if (c == "map_version") row[k] = DbValue::integer(mapVersion);
+            else if (c == "base_region") row[k] = DbValue::integer(baseRegion);
+            else if (!edited.nullable[k]) row[k] = DbValue::integer(0);      // a column a later Rasa.NET adds: its zero
+        }
+        edited.rows.push_back(row);
+        WorldDatabase::SaveSummary summary;
+        if (!database_->saveTables({{&saved, &edited}}, summary, error)) return false;
+        database_->reload();
+        ctx_.setStatus("Added map_info " + std::to_string(contextId) + " (" + mapName + ")" +
+                           (summary.migration.empty() ? "" : "; migration " + summary.migration),
+                       false);
+        return true;
+    } catch (const std::exception& e) {
+        error = e.what();
+        return false;
+    }
 }

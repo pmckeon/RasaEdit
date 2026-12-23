@@ -89,7 +89,7 @@ void AssetPreview::releaseModel() {
 }
 
 void AssetPreview::releaseTexture() {
-    if (texture_ && device_) SDL_ReleaseGPUTexture(device_, texture_);
+    if (texture_ && device_) gpu::ReleaseTexture(device_, texture_);
     texture_ = nullptr;
     pixels_.clear();
     textureWidth_ = textureHeight_ = 0;
@@ -285,7 +285,7 @@ void AssetPreview::select(EditorContext& ctx, const std::string& name) {
             for (const tr::SfxBeam& b : p.beams)
                 summary_ += "  beam " + b.texture + ", " + (b.durationMs ? std::to_string(b.durationMs) + " ms" : std::string("persistent")) + "\n";
             for (const tr::SfxParticleTowards& t : p.towards)
-                summary_ += "  particles towards " + t.file + (t.sourceTarget == 0 && t.targetTarget == 0 ? "" : " (aimed at another body: not played)") + "\n";
+                summary_ += "  particles towards " + t.file + (t.location == 0 && t.sourceAccessory == 0 ? "" : " (aimed at another body: not played)") + "\n";
             for (const tr::SfxTracer& t : p.tracers)
                 summary_ += "  tracer " + t.asset + " (a trail swept by two moving points: not drawn)\n";
             for (const tr::SfxProjectile& pr : p.projectiles)
@@ -420,7 +420,7 @@ void AssetPreview::select(EditorContext& ctx, const std::string& name) {
 
 // The shown texture for the current mode (ImGui draws textures alpha-blended, so the modes are separate images).
 void AssetPreview::buildTextureView() {
-    if (texture_ && device_) SDL_ReleaseGPUTexture(device_, texture_);
+    if (texture_ && device_) gpu::ReleaseTexture(device_, texture_);
     texture_ = nullptr;
     if (pixels_.empty() || !device_) return;
     std::vector<tr::Rgba8> view = pixels_;
@@ -448,7 +448,10 @@ void AssetPreview::buildTextureView() {
 void AssetPreview::openScene(EditorContext& ctx, const std::string& mesh) {
     releaseModel();
     // The scene: one entity of class 1 at the origin (none for a particle system); everything else empty.
-    if (!renderer_) renderer_ = std::make_unique<Renderer>(ctx.device);
+    if (!renderer_) {
+        renderer_ = createRenderer(ctx.device);
+        renderer_->setDeferred(false);     // RasaEdit draws forward (light and quick); the deferred path is OpenRasa's
+    }
     map_ = std::make_unique<tr::MapBundle>();
     map_->name = "preview";
     if (!mesh.empty()) {
@@ -812,41 +815,41 @@ void AssetPreview::drawModel(EditorContext& ctx) {
     }
 }
 
-void AssetPreview::render(EditorContext&, SDL_GPUCommandBuffer* commands) {
+void AssetPreview::render(EditorContext&, gpu::CommandBuffer* commands) {
     if (kind_ == Kind::Movie) {
         // The movie's picture: a texture of its size, re-uploaded when a new frame was decoded (outside any pass).
         if (!movie_ || movieRgba_.empty() || !device_) return;
         if (!movieTexture_) {
-            SDL_GPUTextureCreateInfo info = {};
-            info.type = SDL_GPU_TEXTURETYPE_2D;
-            info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-            info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+            gpu::TextureCreateInfo info = {};
+            info.type = gpu::TEXTURETYPE_2D;
+            info.format = gpu::TEXTUREFORMAT_R8G8B8A8_UNORM;
+            info.usage = gpu::TEXTUREUSAGE_SAMPLER;
             info.width = uint32_t(movie_->width());
             info.height = uint32_t(movie_->height());
             info.layer_count_or_depth = 1;
             info.num_levels = 1;
-            movieTexture_ = SDL_CreateGPUTexture(device_, &info);
+            movieTexture_ = gpu::CreateTexture(device_, &info);
             movieChanged_ = true;
         }
         if (!movieChanged_ || !movieTexture_) return;
-        SDL_GPUTransferBufferCreateInfo tb = {};
-        tb.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+        gpu::TransferBufferCreateInfo tb = {};
+        tb.usage = gpu::TRANSFERBUFFERUSAGE_UPLOAD;
         tb.size = uint32_t(movieRgba_.size());
-        SDL_GPUTransferBuffer* buffer = SDL_CreateGPUTransferBuffer(device_, &tb);
-        void* mapped = SDL_MapGPUTransferBuffer(device_, buffer, false);
+        gpu::TransferBuffer* buffer = gpu::CreateTransferBuffer(device_, &tb);
+        void* mapped = gpu::MapTransferBuffer(device_, buffer, false);
         std::memcpy(mapped, movieRgba_.data(), movieRgba_.size());
-        SDL_UnmapGPUTransferBuffer(device_, buffer);
-        SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(commands);
-        SDL_GPUTextureTransferInfo from = {};
+        gpu::UnmapTransferBuffer(device_, buffer);
+        gpu::CopyPass* copy = gpu::BeginCopyPass(commands);
+        gpu::TextureTransferInfo from = {};
         from.transfer_buffer = buffer;
-        SDL_GPUTextureRegion to = {};
+        gpu::TextureRegion to = {};
         to.texture = movieTexture_;
         to.w = uint32_t(movie_->width());
         to.h = uint32_t(movie_->height());
         to.d = 1;
-        SDL_UploadToGPUTexture(copy, &from, &to, false);
-        SDL_EndGPUCopyPass(copy);
-        SDL_ReleaseGPUTransferBuffer(device_, buffer);
+        gpu::UploadToTexture(copy, &from, &to, false);
+        gpu::EndCopyPass(copy);
+        gpu::ReleaseTransferBuffer(device_, buffer);
         movieChanged_ = false;
         return;
     }
@@ -924,7 +927,7 @@ void AssetPreview::releaseMovie() {
     movieAudio_ = nullptr;
     if (movieAudioSubsystem_) SDL_QuitSubSystem(SDL_INIT_AUDIO);
     movieAudioSubsystem_ = false;
-    if (movieTexture_ && device_) SDL_ReleaseGPUTexture(device_, movieTexture_);
+    if (movieTexture_ && device_) gpu::ReleaseTexture(device_, movieTexture_);
     movieTexture_ = nullptr;
     movie_.reset();
     moviePath_.clear();

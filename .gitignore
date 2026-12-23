@@ -19,6 +19,4 @@ tools/missioncheck/obj/
 
 # Blender add-on package (made by tools/blender/make_addon_zip.py)
 tools/blender/rasaedit_addon.zip
-
-# Local working notes (kept private)
-CLAUDE.md
+OPEN_ITEMS.md

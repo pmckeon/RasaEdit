@@ -117,9 +117,12 @@ RgbaImage readPng(const Bytes& data) {
         const size_t bit = size_t(x) * depth;
         return (row[bit / 8] >> (8 - depth - bit % 8)) & ((1u << depth) - 1);
     };
+    image.first16.resize(size_t(width) * height);
     for (uint32_t y = 0; y < height; ++y) {
         const uint8_t* row = &rows[y * rowBytes];
         for (uint32_t x = 0; x < width; ++x) {
+            uint16_t& first = image.first16[size_t(y) * width + x];
+            if (depth == 16) first = uint16_t((row[size_t(x) * channels * 2] << 8) | row[size_t(x) * channels * 2 + 1]);
             Rgba8& px = image.pixels[size_t(y) * width + x];
             switch (colourType) {
                 case 0: {
@@ -144,6 +147,7 @@ RgbaImage readPng(const Bytes& data) {
                     px = Rgba8{uint8_t(sample(row, x, 0)), uint8_t(sample(row, x, 1)), uint8_t(sample(row, x, 2)), uint8_t(sample(row, x, 3))};
                     break;
             }
+            if (depth != 16) first = uint16_t(px.red * 257);
         }
     }
     return image;

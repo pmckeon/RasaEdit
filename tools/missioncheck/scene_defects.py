@@ -213,10 +213,94 @@ def experience_unmapped_member(c):  # the Bootcamp experience with a member its 
     c.execute('update mission_experience_binding set bindings=? where experience_key=?', (json.dumps(document), row[0]))
 
 
+# Development 633781a7: a public encounter's squadFollowObjective (Out of Thin Air, 1190).
+def squad_follow_objective(c):     # it names an objective the mission lacks
+    edit_document(c, 1190, lambda d: d['publicEncounter'].update(squadFollowObjective=99))
+
+
+def squad_follow_source(c):        # its radio source is another server event
+    r = enabled_revision(c, 1190)
+    c.execute("update mission_channel_policy set radio_sources=replace(radio_sources, 'squad.follow', 'squad.other') where mission_id=1190 and content_revision=?", (r,))
+
+
+# Development ac4ad95f: the scene parts upstream added in the Plateau / Pools quests.
+def world_intent(kind, change):
+    def edit(d):
+        for s in d['sequences'].values():
+            for i in s.get('world', []):
+                if i['$kind'] == kind:
+                    change(i, d)
+                    return
+    return edit
+
+
+def hide_no_pools(c):              # a hide-spawn-pools operation naming no spawn pool (1975's quiet turned into a hide)
+    edit_document(c, 1994, world_intent('quiet-spawn-pools', lambda i, d: i.update({'$kind': 'hide-spawn-pools', 'spawnPools': []})))
+
+
+def kill_public_spawn(c):          # a kill aimed at an added public-spawn actor (fails the actor check before the kill rule)
+    def change(i, d):
+        d['actors']['bystanders'] = {'kind': 'PublicSpawn', 'templateId': 400301}
+        i['role'] = 'bystanders'
+    edit_document(c, 1975, world_intent('kill', change))
+
+
+def bark_zero(c):                  # a bark naming bark 0
+    edit_document(c, 1975, world_intent('bark', lambda i, d: i.update(barkId=0)))
+
+
+def pose_unknown(c):               # a pose that is no NpcPose
+    edit_document(c, 1975, world_intent('pose', lambda i, d: i.update(pose=12)))
+
+
+def damaged_sequence(c):           # a first-hit sequence that does not exist
+    edit_document(c, 1975, lambda d: d['damagedSequences'].update({k: 999 for k in d['damagedSequences']}))
+
+
+def bound_map_zero(c):             # a scene bound to map 0
+    edit_document(c, 876, lambda d: d.update(boundMapContextId=0))
+
+
+def counter_groups_objective(c):   # counter groups for an objective the mission does not have
+    edit_document(c, 937, lambda d: d['counterGroups'].update({'99': [[1], [2]]}))
+
+
+def take_down_in_scene(c):         # a force field taken down from a scene sequence, not a native action
+    def change(d):
+        for s in d['sequences'].values():
+            s.setdefault('character', []).append({'$kind': 'take-down-field', 'operationKey': 'defect-down', 'destructibleId': 750201})
+            return
+    edit_document(c, 1975, change)
+
+
+def item_counter_objective(c):     # an item's counter naming an objective the mission lacks
+    def change(d):
+        for it in d['items']:
+            if it.get('counterObjectiveId'):
+                it['counterObjectiveId'] = 99
+                return
+    edit_document(c, 855, change)
+
+
+def indicator_map_objective(c):    # indicatorMaps naming an objective the mission lacks (MissionMarkerProjection.Validate)
+    edit_document(c, 378, lambda d: d['indicatorMaps'].update({'99': {'1000000001': 1394}}))
+
+
+def indicator_map_zero(c):         # an indicator map with map id 0
+    edit_document(c, 378, lambda d: d['indicatorMaps']['1'].update({'1000000001': 0}))
+
+
+def indicator_map_indicator(c):    # an indicator map naming an indicator the objective lacks
+    edit_document(c, 378, lambda d: d['indicatorMaps']['1'].update({'777': 1394}))
+
+
 cases = [scene_unmapped_member, scene_required_member, scene_discriminator, scene_value_type, experience_unmapped_member,
          item_drop_objective, action_intent_kind, radio_target_inactive, no_scene_scenario, shareable_scripted, public_spawn_missing, dialogue_branch, radio_offer, radio_requirement, experience_trigger,
          item_intent_key, acceptance_quantity, unknown_script, inconsistent_script, duplicate_operation, timer_target, credit_objective,
-         object_conversation, gameplay_policy, route_actor, quiet_no_pools, wake_pool_zero]
+         object_conversation, gameplay_policy, route_actor, quiet_no_pools, wake_pool_zero, hide_no_pools, kill_public_spawn, bark_zero,
+         pose_unknown, damaged_sequence, bound_map_zero, counter_groups_objective, take_down_in_scene, item_counter_objective,
+         indicator_map_objective, indicator_map_zero, indicator_map_indicator,
+         squad_follow_objective, squad_follow_source]
 
 
 def server_failure(db):

@@ -46,7 +46,7 @@ bool RadarMap::hasTiles(const std::string& radarArchivePath, int32_t mapTemplate
     return archive.find(tr::radarTileName(mapTemplateId, regionId, 0)) != nullptr;
 }
 
-RadarMap::RadarMap(SDL_GPUDevice* device, const std::string& radarArchivePath, int32_t mapTemplateId, int32_t regionId,
+RadarMap::RadarMap(gpu::Device* device, const std::string& radarArchivePath, int32_t mapTemplateId, int32_t regionId,
                    const tr::RadarInfo& info) : device_(device) {
     uint32_t width = 0, height = 0;
     const std::vector<tr::Rgba8> image = buildImage(radarArchivePath, mapTemplateId, regionId, info, 8192, width, height, tilesPresent_);
@@ -59,5 +59,5 @@ RadarMap::RadarMap(SDL_GPUDevice* device, const std::string& radarArchivePath, i
 }
 
 RadarMap::~RadarMap() {
-    if (texture_) SDL_ReleaseGPUTexture(device_, texture_);
+    if (texture_) gpu::ReleaseTexture(device_, texture_);
 }

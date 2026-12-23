@@ -40,6 +40,7 @@ struct ViewSettings {
     bool lightMarkers = false;   // the map's lights as selectable boxes (Client workspace)
     bool soundMarkers = false;   // the map's sound emitters as selectable boxes (Client workspace)
     bool collision = false;      // map entities' collision as the game uses it (SceneView::showCollision)
+    bool walkableMask = false;   // the terrain's walkable mask (SceneView::showWalkableMask)
     bool navMesh = false;        // the server's navmesh for the map (SceneView::showNavMesh)
     float drawDistance = 1200.0f;
     float flySpeed = 20.0f;      // metres per second
@@ -58,7 +59,7 @@ class TextWorkspace;
 
 class EditorContext {
 public:
-    EditorContext(SDL_Window* window, SDL_GPUDevice* device);
+    EditorContext(SDL_Window* window, gpu::Device* device);
     EditorContext(const EditorContext&) = delete;
     EditorContext& operator=(const EditorContext&) = delete;
 
@@ -72,6 +73,8 @@ public:
     // "Open in Text" from another workspace: the language module (dotted) and the entry's id to show in the Text workspace.
     std::string showTextModule;
     int64_t showTextId = -1;
+    // "Cyrillic letters..." in the Text workspace: opens the UI workspace's dialog.
+    bool showCyrillicFont = false;
     // The Text workspace, which holds every pending edit of game.zip's modules (language texts and the client's mission text tables):
     // other panels (the Missions panel's client texts) edit through it, so undo / redo and the save are shared. Set by the Editor.
     TextWorkspace* textWorkspace = nullptr;
@@ -95,7 +98,7 @@ public:
     void showGameFolderDialog();
 
     SDL_Window* const window;
-    SDL_GPUDevice* const device;
+    gpu::Device* const device;
     std::string imguiIniPath;
 
     // Game
@@ -103,6 +106,8 @@ public:
     std::unique_ptr<tr::AssetLibrary> assets;
     std::unique_ptr<tr::GameData> gameData;
     std::vector<std::string> mapNames;
+    std::map<std::string, std::string> mapDisplayNames;   // lower-case folder -> the client's English map name (GameData::mapDisplayNames)
+    std::string mapDisplayName(const std::string& folder) const;   // "" when the client names none
 
     // Open map
     std::string currentMapName;

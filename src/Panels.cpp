@@ -1,3 +1,4 @@
+#include "Gpu.h"
 #include "MarkerColours.h"
 #include "Panels.h"
 
@@ -56,6 +57,7 @@ void drawMarkerLegend() {
     ImGui::SeparatorText("Map entities");
     row(markerColour::placeholder, "Box: no model, or an effect (Placeholders)");
     row(markerColour::light, "Small box: a light of the map's lights.xml (Light markers)");
+    row(markerColour::attachedLight, "Small box: a light attached to a map entity's model or use state (Light markers)");
     row(markerColour::sound, "Small box: a sound emitter of the map's audioemitters.xml (Sound markers)");
     row(markerColour::entityModel, "Overview dot: entity with a model");
     row(markerColour::entityNoMesh, "Overview dot: class without a mesh");
@@ -97,13 +99,27 @@ void MapsPanel::draw(EditorContext& ctx, const char* title) {
     ImGui::SetNextItemWidth(-FLT_MIN);
     ImGui::InputTextWithHint("##mapfilter", "filter maps", filter_, sizeof filter_);
     const std::string needle = tr::toLowerAscii(filter_);
-    if (ImGui::BeginChild("maplist")) {
+    // Each map by the client's name (gamecontextlanguage) and its folder, in two columns that scroll sideways; the filter matches either.
+    const ImGuiTableFlags flags = ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable |
+                                  ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg;
+    if (ImGui::BeginTable("maplist", 2, flags)) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("Folder", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableHeadersRow();
         for (const std::string& name : ctx.mapNames) {
-            if (!containsIgnoreCase(name, needle)) continue;
-            if (ImGui::Selectable(name.c_str(), name == ctx.currentMapName)) ctx.queueMap(name);                     // loaded before the next frame
+            const std::string display = ctx.mapDisplayName(name);
+            if (!containsIgnoreCase(name, needle) && !containsIgnoreCase(display, needle)) continue;
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            if (ImGui::Selectable(((display.empty() ? std::string("-") : display) + "##" + name).c_str(), name == ctx.currentMapName,
+                                  ImGuiSelectableFlags_SpanAllColumns))
+                ctx.queueMap(name);                     // loaded before the next frame
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(name.c_str());
         }
+        ImGui::EndTable();
     }
-    ImGui::EndChild();
     ImGui::End();
 }
 void drawMapInfoPanel(EditorContext& ctx, const char* title) {
@@ -165,7 +181,11 @@ void OverviewPanel::draw(EditorContext& ctx, const char* title, const OverviewLa
             const std::string preview = radarChoice_ < 0 ? "Auto: " + ctx.regionLabel(autoRegion) : ctx.regionLabel(radarChoice_);
             ImGui::SetNextItemWidth(ImGui::GetFontSize() * 16);
             if (ImGui::BeginCombo("##radarregion", preview.c_str())) {
-                if (ImGui::Selectable("Auto: follow the camera", radarChoice_ < 0)) radarChoice_ = -1;
+                if (ImGui::Selectable("Auto: follow the camera", radarChoice_ < 0)) {
+                    radarChoice_ = -1;
+                    backgroundMode_ = 0;
+                    fitPending_ = true;                      // show the whole map of the camera's region
+                }
                 for (int32_t id : ctx.radarRegions) {
                     const std::string label = ctx.regionLabel(id) + (id == 0 ? " (main map)" : "");
                     if (ImGui::Selectable(label.c_str(), radarChoice_ == id)) {
@@ -192,6 +212,9 @@ void OverviewPanel::draw(EditorContext& ctx, const char* title, const OverviewLa
         ImGui::SameLine();
         drawMarkerLegend();
     }
+    // The choice may have changed above: take the radar map again, so this frame's fit uses the chosen region's rectangle.
+    const int32_t chosenRegion = radarChoice_ >= 0 ? radarChoice_ : autoRegion;
+    radar = backgroundMode_ == 0 && chosenRegion >= 0 ? ctx.radarFor(chosenRegion) : nullptr;
     const bool showRadar = backgroundMode_ == 0 && radar;
     const bool showRelief = backgroundMode_ == 1 && ctx.overview;
 
@@ -498,6 +521,7 @@ void ViewportPanel::applyOptions(const ViewSettings& view, SceneView& scene) con
     scene.showLightMarkers = view.lightMarkers && !serverControls_;      // selectable only where map entities are
     scene.showSoundMarkers = view.soundMarkers && !serverControls_;
     scene.showCollision = view.collision;
+    scene.showWalkableMask = view.walkableMask;
     scene.showNavMesh = (view.navMesh && serverControls_) || showServerNavMesh;   // server data: the Server workspace, or the Navmesh workspace's comparison
     scene.showServer = options.showServer;
     scene.showMissionAreas = options.showMissionAreas;
@@ -625,11 +649,16 @@ void ViewportPanel::draw(EditorContext& ctx, const char* title, Selection& selec
                 "Red: a surface the game drops (its bone has no WSName, or the entity's map flag turns surfaces off).\n"
                 "Grey outlines: box / sphere volumes, which the player does not collide with on map objects.\n"
                 "Terrain collides everywhere except its holes and is not drawn here.");
+            ImGui::Checkbox("Walkable mask", &ctx.view.walkableMask);
+            tip("The terrain's walkable flag (m_bWalkable in each terrain sample), painted by the level designers: samples with it\n"
+                "clear are tinted magenta, as the game's own world builder (the Molder) showed them. The client does not use it;\n"
+                "the original server's pathfinding probably did. The Navmesh workspace can build with it (Build > Terrain walkable mask).");
             if (serverControls_) ImGui::Checkbox("Navmesh (server)", &ctx.view.navMesh);
             if (serverControls_ && ImGui::IsItemHovered())
                 ImGui::SetTooltip("Where the server lets creatures walk: Rasa.NET's navmesh for this map (built offline by Rasa.NavMesh\n"
                                   "from the terrain and the map's collision; map edits reach it only after a rebuild).\n"
-                                  "Green: walkable polygons, outer edges brighter. Violet: polygons flagged underground.\n%s",
+                                  "Green: walkable polygons, outer edges brighter. Violet: polygons flagged underground.\n"
+                                  "Cyan arcs: links joining parts of the navmesh that do not touch, a ring at each end.\n%s",
                                   scene.navMeshStatus().c_str());
             if (!serverControls_) {
                 ImGui::SeparatorText("Markers");
@@ -818,7 +847,7 @@ void ViewportPanel::draw(EditorContext& ctx, const char* title, Selection& selec
     // it (15 degrees a notch, 1 with Shift); Delete removes it.
     const float mouseNdcX = (io.MousePos.x - origin.x) / size.x * 2.0f - 1.0f;
     const float mouseNdcY = 1.0f - (io.MousePos.y - origin.y) / size.y * 2.0f;
-    if (editing) {
+    if (editing && !(brush && brush->active())) {     // a brush tool takes the mouse
         if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
             dragCandidate_ = isSelected(selection) && sameSelection(scene.pick(mouseNdcX, mouseNdcY, pickEntities, pickServer), selection) &&
                              hooks->selectedPosition() != nullptr;
@@ -870,7 +899,11 @@ void ViewportPanel::draw(EditorContext& ctx, const char* title, Selection& selec
     if (brushOn) {
         tr::Vec3 rayOrigin, rayDirection, hit;
         scene.viewRay(mouseNdcX, mouseNdcY, rayOrigin, rayDirection);
-        const bool onSurface = hovered && scene.surfacePoint(rayOrigin, rayDirection, rayOrigin.y - 10.0f, hit);
+        const auto onTerrain = [&] {
+            float h = 0;
+            return scene.groundPoint(rayOrigin, rayDirection, -1e7f, hit) && scene.solidTerrainHeight(hit.x, hit.z, h) && std::fabs(hit.y - h) < 1.0f;
+        };
+        const bool onSurface = hovered && (brush->terrainOnly() ? onTerrain() : scene.surfacePoint(rayOrigin, rayDirection, rayOrigin.y - 10.0f, hit));
         if (hovered && io.KeyCtrl && io.MouseWheel != 0.0f)
             brush->setRadius(std::clamp(brush->radius() * std::pow(1.15f, io.MouseWheel), 0.25f, 100.0f));
         if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) brushing_ = true;
@@ -946,7 +979,7 @@ void ViewportPanel::draw(EditorContext& ctx, const char* title, Selection& selec
     ImGui::End();
 }
 
-void ViewportPanel::render(EditorContext& ctx, SDL_GPUCommandBuffer* commands, const Selection& selection) {
+void ViewportPanel::render(EditorContext& ctx, gpu::CommandBuffer* commands, const Selection& selection) {
     if (!visible_ || !ctx.scene || !ctx.renderer) return;
     applyOptions(ctx.view, *ctx.scene);
     ctx.scene->advanceParticles(ImGui::GetIO().DeltaTime);

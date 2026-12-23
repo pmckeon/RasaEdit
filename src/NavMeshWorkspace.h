@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Gpu.h"
 #include "NavMeshBuild.h"
 #include "Panels.h"
 #include "Workspace.h"
@@ -27,7 +28,7 @@ public:
     const char* dockspaceName() const override { return "NavMeshDockSpace"; }
     void buildDefaultLayout(ImGuiID dockspace) override;
     void drawPanels() override;
-    void renderViewport(SDL_GPUCommandBuffer* commands) override;
+    void renderViewport(gpu::CommandBuffer* commands) override;
     void drawEditMenu() override;
     void handleShortcuts() override;
     void onGameOpened() override;
@@ -35,6 +36,7 @@ public:
 
     // Public for the smoke test.
     void startBuild();
+    rasanet::NavMapFixes mapFixes;                     // Rasa.NavMesh's corrections for the open map, read from the Rasa.NET source
     bool building() const { return build_ != nullptr; }
     void pollBuild();                                  // takes a finished build's result
     bool hasResult() const { return result_ != nullptr && result_->ok; }
@@ -123,8 +125,9 @@ private:
     bool saveError_ = false;
     bool showBuilt_ = true;
     char folder_[512] = "";
-    int preset_ = 0;                                   // 0 Rasa.NavMesh defaults, 1 its wilderness profile, 2 custom
+    int preset_ = 0;                                   // 0 Rasa.NavMesh defaults, 1 its wilderness profile, 2 its fine grid, 3 custom
     MapsPanel maps_;
+    OverviewPanel overview_;
     ViewportPanel viewport_{false};
     Selection selection_;
 };

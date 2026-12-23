@@ -2,9 +2,15 @@
 #include "RasaEdit.h"
 #include "Editor.h"
 #include "Renderer.h"
+#include "imgui_impl_gpu.h"
 #include "Version.h"
+#include "image.h"
 
-// Main loop follows imgui 1.92.8's examples/example_sdl3_sdlgpu3.
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+// Main loop follows imgui 1.92.8's examples/example_sdl3_sdlgpu3, on trrender's gpu:: layer (Vulkan) and imgui_impl_gpu.
 // ImGui sizes a TrueType font so its hhea ascent - descent spans the requested pixel size (stb_truetype ScaleForPixelHeight).
 // The CJK system fonts reserve a lot of room above and below their em (Malgun Gothic's ascent - descent is ~1.3 em), so merged at
 // the default font's size their glyphs came out far smaller than the Latin text. This reads that ratio from the font's own tables
@@ -37,10 +43,84 @@ static float fontEmScale(const char* path) {
     return std::clamp(float(ascender - descender) / float(unitsPerEm), 1.0f, 2.0f);
 }
 
+// RASAEDIT_SCREENSHOT: the frame's ImGui draw data drawn a second time into an offscreen texture of the swapchain's format and size,
+// read back and written as a PNG (the swapchain's own images cannot be read). Only the main window: ImGui's own platform windows
+// (panels dragged outside it) are not in it.
+static bool saveWindowPng(gpu::Device* device, gpu::TextureFormat format, uint32_t width, uint32_t height, ImDrawData* drawData,
+                          const std::string& path) {
+    if (width == 0 || height == 0) return false;
+    gpu::TextureCreateInfo info = {};
+    info.type = gpu::TEXTURETYPE_2D;
+    info.format = format;
+    info.usage = gpu::TEXTUREUSAGE_COLOR_TARGET | gpu::TEXTUREUSAGE_SAMPLER;
+    info.width = width;
+    info.height = height;
+    info.layer_count_or_depth = 1;
+    info.num_levels = 1;
+    info.sample_count = gpu::SAMPLECOUNT_1;
+    gpu::Texture* texture = gpu::CreateTexture(device, &info);
+    if (!texture) return false;
+    gpu::TransferBufferCreateInfo tb = {};
+    tb.usage = gpu::TRANSFERBUFFERUSAGE_DOWNLOAD;
+    tb.size = width * height * 4;
+    gpu::TransferBuffer* download = gpu::CreateTransferBuffer(device, &tb);
+    gpu::CommandBuffer* commands = gpu::AcquireCommandBuffer(device);
+    ImGui_ImplGpu_PrepareDrawData(drawData, commands);
+    gpu::ColorTargetInfo target = {};
+    target.texture = texture;
+    target.clear_color = SDL_FColor{0.10f, 0.11f, 0.12f, 1.0f};
+    target.load_op = gpu::LOADOP_CLEAR;
+    target.store_op = gpu::STOREOP_STORE;
+    gpu::RenderPass* pass = gpu::BeginRenderPass(commands, &target, 1, nullptr);
+    ImGui_ImplGpu_RenderDrawData(drawData, commands, pass);
+    gpu::EndRenderPass(pass);
+    gpu::CopyPass* copy = gpu::BeginCopyPass(commands);
+    gpu::TextureRegion from = {};
+    from.texture = texture;
+    from.w = width;
+    from.h = height;
+    from.d = 1;
+    gpu::TextureTransferInfo to = {};
+    to.transfer_buffer = download;
+    gpu::DownloadFromTexture(copy, &from, &to);
+    gpu::EndCopyPass(copy);
+    gpu::Fence* fence = gpu::SubmitCommandBufferAndAcquireFence(commands);
+    gpu::WaitForFences(device, true, &fence, 1);
+    gpu::ReleaseFence(device, fence);
+    const uint8_t* pixels = static_cast<const uint8_t*>(gpu::MapTransferBuffer(device, download, false));
+    const bool bgra = format == gpu::TEXTUREFORMAT_B8G8R8A8_UNORM || format == gpu::TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB;
+    tr::RgbaImage image;
+    image.width = width;
+    image.height = height;
+    image.pixels.resize(size_t(width) * height);
+    for (size_t i = 0; i < image.pixels.size(); ++i) {
+        const uint8_t* p = pixels + i * 4;
+        image.pixels[i].red = bgra ? p[2] : p[0];
+        image.pixels[i].green = p[1];
+        image.pixels[i].blue = bgra ? p[0] : p[2];
+        image.pixels[i].alpha = 255;
+    }
+    gpu::UnmapTransferBuffer(device, download);
+    gpu::ReleaseTransferBuffer(device, download);
+    gpu::ReleaseTexture(device, texture);
+    const tr::Bytes png = tr::writePng(image, false);
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = std::fwrite(png.data(), 1, png.size(), f) == png.size();
+    std::fclose(f);
+    return ok;
+}
+
 int main(int argc, char* argv[])
 {
     (void)argc;
     (void)argv;
+#ifdef __linux__
+    // vcpkg's SDL3 is built with SDL_WAYLAND_LIBDECOR=OFF, so on a Wayland desktop that does not decorate windows itself (GNOME) a window
+    // has no frame - it cannot be moved, resized or closed. X11 first (XWayland there): the desktop draws the frame. SDL_VIDEO_DRIVER
+    // (environment) still picks the driver.
+    if (!SDL_getenv("SDL_VIDEO_DRIVER")) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11,wayland");
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         std::cerr << "Failed to init SDL: " << SDL_GetError() << std::endl;
         return -1;
@@ -48,7 +128,8 @@ int main(int argc, char* argv[])
 
     const float mainScale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
     SDL_Window* window = SDL_CreateWindow("RasaEdit " RASAEDIT_VERSION, int(1280 * mainScale), int(800 * mainScale),
-                                          SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+                                          SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY |
+                                              gpu::RequiredWindowFlags());
     if (!window) {
         std::cerr << "Failed to create window: " << SDL_GetError() << std::endl;
         return -1;
@@ -56,17 +137,18 @@ int main(int argc, char* argv[])
     SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
     SDL_ShowWindow(window);
 
-    SDL_GPUDevice* gpuDevice = createGpuDevice(SDL_GPU_SHADERFORMAT_SPIRV | SDL_GPU_SHADERFORMAT_DXIL | SDL_GPU_SHADERFORMAT_MSL |
-                                               SDL_GPU_SHADERFORMAT_METALLIB, true);
+    // Vulkan (trrender's gpu:: layer); OPENRASA_VULKAN_DEBUG=1 turns on the validation layer when it is installed.
+    gpu::Device* gpuDevice = gpu::CreateDevice(gpu::SHADERFORMAT_SPIRV, false, "vulkan", false);
     if (!gpuDevice) {
-        std::cerr << "Failed to create GPU Device: " << SDL_GetError() << std::endl;
+        std::cerr << "Failed to create the Vulkan device: " << gpu::GetError() << std::endl;
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "RasaEdit", "RasaEdit needs Vulkan, and no Vulkan device could be created.", window);
         return -1;
     }
-    if (!SDL_ClaimWindowForGPUDevice(gpuDevice, window)) {
-        std::cerr << "Failed to claim window: " << SDL_GetError() << std::endl;
+    if (!gpu::ClaimWindowForDevice(gpuDevice, window)) {
+        std::cerr << "Failed to claim window: " << gpu::GetError() << std::endl;
         return -1;
     }
-    SDL_SetGPUSwapchainParameters(gpuDevice, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, SDL_GPU_PRESENTMODE_VSYNC);
+    gpu::SetSwapchainParameters(gpuDevice, window, gpu::SWAPCHAINCOMPOSITION_SDR, gpu::PRESENTMODE_VSYNC);
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -107,18 +189,25 @@ int main(int argc, char* argv[])
             }
     }
 
-    ImGui_ImplSDL3_InitForSDLGPU(window);
-    ImGui_ImplSDLGPU3_InitInfo initInfo = {};
+    ImGui_ImplSDL3_InitForVulkan(window);
+    ImGui_ImplGpu_InitInfo initInfo = {};
     initInfo.Device = gpuDevice;
-    initInfo.ColorTargetFormat = SDL_GetGPUSwapchainTextureFormat(gpuDevice, window);
-    initInfo.MSAASamples = SDL_GPU_SAMPLECOUNT_1;
-    initInfo.SwapchainComposition = SDL_GPU_SWAPCHAINCOMPOSITION_SDR;
-    initInfo.PresentMode = SDL_GPU_PRESENTMODE_VSYNC;
-    ImGui_ImplSDLGPU3_Init(&initInfo);
+    initInfo.ColorTargetFormat = gpu::GetSwapchainTextureFormat(gpuDevice, window);
+    initInfo.MSAASamples = gpu::SAMPLECOUNT_1;
+    initInfo.SwapchainComposition = gpu::SWAPCHAINCOMPOSITION_SDR;
+    initInfo.PresentMode = gpu::PRESENTMODE_VSYNC;
+    ImGui_ImplGpu_Init(&initInfo);
 
     {
         Editor editor(window, gpuDevice);
         io.IniFilename = editor.imguiIniPath();      // layout saved next to the editor's settings
+
+        // Test hooks: RASAEDIT_FRAMES=<n> stops after n drawn frames (no unsaved-changes prompt); RASAEDIT_SCREENSHOT=<file.png>
+        // saves the last drawn frame of the main window (with RASAEDIT_FRAMES: frame n; without it: the frame before quitting).
+        long framesLeft = -1;
+        if (const char* frames = SDL_getenv("RASAEDIT_FRAMES"); frames && *frames) framesLeft = std::max(1L, std::strtol(frames, nullptr, 10));
+        std::string screenshotPath;
+        if (const char* shot = SDL_getenv("RASAEDIT_SCREENSHOT"); shot && *shot) screenshotPath = shot;
 
         bool done = false;
         while (!done) {
@@ -137,7 +226,7 @@ int main(int argc, char* argv[])
             if (editor.quitApproved()) break;
             editor.processPendingActions();          // loads happen here, outside any frame's draw lists
 
-            ImGui_ImplSDLGPU3_NewFrame();
+            ImGui_ImplGpu_NewFrame();
             ImGui_ImplSDL3_NewFrame();
             ImGui::NewFrame();
             editor.drawUi();
@@ -145,39 +234,50 @@ int main(int argc, char* argv[])
 
             ImDrawData* drawData = ImGui::GetDrawData();
             const bool isMinimized = drawData->DisplaySize.x <= 0.0f || drawData->DisplaySize.y <= 0.0f;
-            SDL_GPUCommandBuffer* commandBuffer = SDL_AcquireGPUCommandBuffer(gpuDevice);
+            gpu::CommandBuffer* commandBuffer = gpu::AcquireCommandBuffer(gpuDevice);
             editor.renderViewport(commandBuffer);        // offscreen pass, sampled by the ImGui pass below
-            SDL_GPUTexture* swapchainTexture = nullptr;
-            SDL_WaitAndAcquireGPUSwapchainTexture(commandBuffer, window, &swapchainTexture, nullptr, nullptr);
+            gpu::Texture* swapchainTexture = nullptr;
+            uint32_t swapchainWidth = 0, swapchainHeight = 0;
+            gpu::WaitAndAcquireSwapchainTexture(commandBuffer, window, &swapchainTexture, &swapchainWidth, &swapchainHeight);
             if (swapchainTexture != nullptr && !isMinimized) {
-                ImGui_ImplSDLGPU3_PrepareDrawData(drawData, commandBuffer);
-                SDL_GPUColorTargetInfo target = {};
+                ImGui_ImplGpu_PrepareDrawData(drawData, commandBuffer);
+                gpu::ColorTargetInfo target = {};
                 target.texture = swapchainTexture;
                 target.clear_color = SDL_FColor{0.10f, 0.11f, 0.12f, 1.0f};
-                target.load_op = SDL_GPU_LOADOP_CLEAR;
-                target.store_op = SDL_GPU_STOREOP_STORE;
-                SDL_GPURenderPass* renderPass = SDL_BeginGPURenderPass(commandBuffer, &target, 1, nullptr);
-                ImGui_ImplSDLGPU3_RenderDrawData(drawData, commandBuffer, renderPass);
-                SDL_EndGPURenderPass(renderPass);
+                target.load_op = gpu::LOADOP_CLEAR;
+                target.store_op = gpu::STOREOP_STORE;
+                gpu::RenderPass* renderPass = gpu::BeginRenderPass(commandBuffer, &target, 1, nullptr);
+                ImGui_ImplGpu_RenderDrawData(drawData, commandBuffer, renderPass);
+                gpu::EndRenderPass(renderPass);
             }
             if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
                 ImGui::UpdatePlatformWindows();
                 ImGui::RenderPlatformWindowsDefault();
             }
-            SDL_SubmitGPUCommandBuffer(commandBuffer);
+            gpu::SubmitCommandBuffer(commandBuffer);
+
+            const bool lastFrame = framesLeft == 1 || (framesLeft < 0 && (done || editor.quitApproved()));
+            if (!screenshotPath.empty() && lastFrame && swapchainTexture != nullptr && !isMinimized) {
+                const bool saved = saveWindowPng(gpuDevice, initInfo.ColorTargetFormat, swapchainWidth, swapchainHeight, drawData, screenshotPath);
+                std::printf("RASAEDIT_SCREENSHOT %s: %s (%u x %u)\n", screenshotPath.c_str(), saved ? "saved" : "FAILED", swapchainWidth,
+                            swapchainHeight);
+                std::fflush(stdout);
+                screenshotPath.clear();
+            }
+            if (framesLeft > 0 && --framesLeft == 0) done = true;
         }
 
-        SDL_WaitForGPUIdle(gpuDevice);
+        gpu::WaitForIdle(gpuDevice);
         editor.releaseGpuResources();
         ImGui::SaveIniSettingsToDisk(io.IniFilename);
         io.IniFilename = nullptr;                      // the path string belongs to the editor
     }
 
     ImGui_ImplSDL3_Shutdown();
-    ImGui_ImplSDLGPU3_Shutdown();
+    ImGui_ImplGpu_Shutdown();
     ImGui::DestroyContext();
-    SDL_ReleaseWindowFromGPUDevice(gpuDevice, window);
-    SDL_DestroyGPUDevice(gpuDevice);
+    gpu::ReleaseWindowFromDevice(gpuDevice, window);
+    gpu::DestroyDevice(gpuDevice);
     SDL_DestroyWindow(window);
     SDL_Quit();
     return 0;

@@ -1110,6 +1110,31 @@ ModelImportResult importModelGltf(tr::AssetLibrary& assets, const std::string& p
     for (auto& p : builtPieces) out.pieces.push_back(std::move(p.second));
     if (out.pieces.empty()) warn("the model has no pieces");
 
+    // The game draws a piece only with a technique of its effect for the piece's phase and transform mode (no fallback): e.g. a
+    // mesh skinned in Blender whose material is TRDiffMapDetMapDecMapVertColor (no skinned deferred technique) would be invisible.
+    std::map<std::string, tr::EffectInfo> effectInfos;
+    auto pieceEffectInfo = [&](const std::string& effect) -> const tr::EffectInfo& {
+        auto it = effectInfos.find(lower(effect));
+        if (it == effectInfos.end()) it = effectInfos.emplace(lower(effect), effectInfoFor(assets, effect)).first;
+        return it->second;
+    };
+    auto piecePhaseOf = [&](const tr::GeoFilePiece& piece) {
+        std::string materialPhase;
+        for (const tr::GeoFileParameter& p : piece.parameters)
+            if (p.key == "Phase") materialPhase = p.text;
+        return piecePhase(materialPhase, pieceEffectInfo(piece.effect.text));
+    };
+    for (size_t k = 0; k < out.pieces.size(); ++k) {
+        const tr::GeoFilePiece& piece = out.pieces[k];
+        const tr::EffectInfo& info = pieceEffectInfo(piece.effect.text);
+        if (!info.valid) {
+            warn("piece " + std::to_string(k) + ": effect " + piece.effect.text + " has no compiled file in the archives (the game cannot draw it)");
+            continue;
+        }
+        const std::string problem = pieceTechniqueProblem(info, piecePhaseOf(piece), piece.skinned);
+        if (!problem.empty()) warn("piece " + std::to_string(k) + " (" + piece.effect.text + "): not drawn in game - " + problem);
+    }
+
     // ---- collision ----
     std::string collisionNote;
     // A volume's radius: the bounding sphere about the bone's origin (verified on every shipped volume: BVWS = the farthest vertex,
@@ -1257,7 +1282,9 @@ ModelImportResult importModelGltf(tr::AssetLibrary& assets, const std::string& p
                 const std::string effect = lower(piece.effectName);
                 std::string phase;
                 for (const tr::GeoParameter& p : piece.parameters)
-                    if (p.key == "Phase") phase = lower(p.value);
+                    if (p.key == "Phase") phase = p.value;
+                phase = piecePhase(phase, pieceEffectInfo(piece.effectName));      // the effect's default when the material sets none
+                if (phase == "emissive" || phase == "particle" || phase == "water" || phase == "sky") continue;
                 if (effect.rfind("tradditive", 0) == 0 || effect.rfind("trrefract", 0) == 0 || effect.rfind("trwater", 0) == 0 ||
                     effect.rfind("trsphbillboard", 0) == 0 || phase == "additive" || phase == "translucent" || piece.lod > 0 || piece.swapId == 99)
                     continue;
@@ -1673,10 +1700,14 @@ ModelImportResult importModelGltf(tr::AssetLibrary& assets, const std::string& p
 
 // ---- patch archive ----
 
-std::string patchArchivePath(const std::string& gameRoot) { return (fs::u8path(gameRoot) / "data" / "rasaedit_patch.glm").string(); }
+std::string patchArchivePath(const std::string& gameRoot) { return modcfg::rasaEditArchive(gameRoot); }
 
 std::string addToPatchArchive(const std::string& gameRoot, const std::vector<ImportedFile>& files, tr::AssetLibrary* library) {
+    std::string moved = modcfg::migrateOldPatches(gameRoot);   // data/rasaedit_patch.glm of earlier versions into the mod folder
+    if (!moved.empty()) moved = "; " + moved;
     const std::string path = patchArchivePath(gameRoot);
+    std::error_code dirError;
+    fs::create_directories(fs::u8path(path).parent_path(), dirError);
     std::vector<tr::GlmSource> sources;
     std::set<std::string> names;
     for (const ImportedFile& f : files) {
@@ -1706,16 +1737,28 @@ std::string addToPatchArchive(const std::string& gameRoot, const std::vector<Imp
     const size_t added = names.size();
     if (library) library->rewriteArchive(path, [&] { tr::writeGlmArchive(path, std::move(sources)); });
     else tr::writeGlmArchive(path, std::move(sources));
-    return "wrote " + path + ": " + std::to_string(added) + " file(s) added or replaced, " + std::to_string(kept) + " kept";
+    std::string registered = modcfg::sync(gameRoot);
+    if (!registered.empty()) registered = "; " + registered;
+    return "wrote " + path + ": " + std::to_string(added) + " file(s) added or replaced, " + std::to_string(kept) + " kept" + moved + registered;
 }
 
-// The patch archive's [Paths] entry (GameConfig.h; the first key wins, CLAUDE.md "Which archive wins").
-std::string patchArchiveKey(const std::string& gameRoot) { return gamecfg::entryKey(gameRoot, "Paths", "rasaedit_patch.glm"); }
+// The patch archive's [Paths] entry: a mod key (GameConfig.h modcfg; the first key wins, CLAUDE.md "Which archive wins").
+static std::string patchArchiveValue() {
+    return std::string(modcfg::kFolder) + "/" + modcfg::kRasaEditMod + "/archives/rasaedit_patch.glm";
+}
+
+std::string patchArchiveKey(const std::string& gameRoot) { return modcfg::keyFor(gameRoot, "Paths", patchArchiveValue()); }
 
 bool patchArchiveRegistered(const std::string& gameRoot) { return !patchArchiveKey(gameRoot).empty(); }
 
-bool patchArchiveWins(const std::string& gameRoot) { return gamecfg::entryFirst(gameRoot, "Paths", "rasaedit_patch.glm"); }
+bool patchArchiveWins(const std::string& gameRoot) {
+    const std::string key = patchArchiveKey(gameRoot);
+    return !key.empty() && modcfg::beforeGameKeys(gameRoot, "Paths", key);
+}
 
 std::string registerPatchArchive(const std::string& gameRoot) {
-    return gamecfg::registerFirst(gameRoot, "Paths", "AAA_RasaEdit", "data/rasaedit_patch.glm", "rasaedit_patch.glm");
+    std::string done = modcfg::migrateOldPatches(gameRoot);
+    const std::string synced = modcfg::sync(gameRoot);
+    if (!synced.empty()) done += (done.empty() ? "" : "; ") + synced;
+    return done.empty() ? "tabula_rasa.cfg already names the mods' archives" : done;
 }

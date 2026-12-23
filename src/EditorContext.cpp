@@ -1,3 +1,4 @@
+#include "Gpu.h"
 #include "EditorContext.h"
 #include "RasaNetMapUsables.h"
 
@@ -8,7 +9,7 @@
 
 namespace fs = std::filesystem;
 
-EditorContext::EditorContext(SDL_Window* window_, SDL_GPUDevice* device_) : window(window_), device(device_) {
+EditorContext::EditorContext(SDL_Window* window_, gpu::Device* device_) : window(window_), device(device_) {
     if (char* pref = SDL_GetPrefPath("RasaEdit", "RasaEdit")) {
         settingsPath_ = std::string(pref) + "settings.ini";
         imguiIniPath = std::string(pref) + "imgui.ini";
@@ -24,7 +25,8 @@ EditorContext::EditorContext(SDL_Window* window_, SDL_GPUDevice* device_) : wind
         imguiIniPath = (std::filesystem::path(overridePath).parent_path() / "imgui.ini").string();
     }
     try {
-        renderer = std::make_unique<Renderer>(device);
+        renderer = createRenderer(device);
+        renderer->setDeferred(false);      // RasaEdit draws forward (light and quick); the deferred path is OpenRasa's
     } catch (const std::exception& e) {
         setStatus(std::string("3D viewport unavailable: ") + e.what(), true);
     }
@@ -106,7 +108,7 @@ bool EditorContext::openGame(const std::string& root) {
         std::unique_ptr<tr::GameData> newGameData;
         const std::string gameDataPath = newAssets->gameDataPath();
         std::error_code ec;
-        // Every [Data] zip in the client's import order: a text patch (data/rasaedit_text.zip) is read over game.zip, as in game.
+        // Every [Data] zip in the client's import order: a text patch (mods/rasaedit/data/rasaedit_text.zip) is read over game.zip, as in game.
         if (!gameDataPath.empty() && fs::exists(gameDataPath, ec)) newGameData = std::make_unique<tr::GameData>(newAssets->gameDataPaths());
 
         scene.reset();
@@ -121,6 +123,7 @@ bool EditorContext::openGame(const std::string& root) {
         gameData = std::move(newGameData);
         gameRoot = root;
         mapNames = assets->mapNames();
+        mapDisplayNames = gameData ? gameData->mapDisplayNames() : std::map<std::string, std::string>{};
         setSetting("gameRoot", root);
         setStatus("Opened " + root + (gameData ? "" : "  (no game data zip: class names unavailable)"), !gameData);
         return true;
@@ -292,6 +295,11 @@ RadarMap* EditorContext::radarFor(int32_t regionId) {
         setStatus("Radar map of region " + std::to_string(regionId) + ": " + e.what(), true);
         return nullptr;
     }
+}
+
+std::string EditorContext::mapDisplayName(const std::string& folder) const {
+    const auto it = mapDisplayNames.find(tr::toLowerAscii(folder));
+    return it == mapDisplayNames.end() ? std::string() : it->second;
 }
 
 std::string EditorContext::regionName(int32_t regionId) {

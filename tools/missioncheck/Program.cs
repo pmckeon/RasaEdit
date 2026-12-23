@@ -43,9 +43,15 @@ namespace Harness
                 // (MissionSceneValidation, the script registry and SceneRuntime) and the requirement / item checks.
                 try
                 {
-                    new MissionContentCatalog(new Factory(unit), new Dictionary<uint, Rasa.Structures.Mission>(),
-                        new Dictionary<uint, MissionRewardDefinition>()).Load();
+                    var catalog = new MissionContentCatalog(new Factory(unit), new Dictionary<uint, Rasa.Structures.Mission>(),
+                        new Dictionary<uint, MissionRewardDefinition>());
+                    catalog.Load();
                     Console.WriteLine("catalog check: ok");
+                    // Missions the catalog holds but never offers (Mission.IsOperational false), for the validator's leave-outs and the
+                    // loader's own diagnostics (counter groups); compare.py checks them against the editor's "not operational" lines.
+                    foreach (var mission in catalog.Missions.Values.Where(m => !m.IsOperational && !report.Diagnostics.Any(d => d.MissionId == m.MissionId))
+                                 .OrderBy(m => m.MissionId))
+                        Console.WriteLine($"  not operational {mission.MissionId}: {mission.OperationalDiagnostic}");
                 }
                 catch (Exception e)
                 {
@@ -86,7 +92,9 @@ namespace Harness
                 Teleporters = new TeleporterRepository(context);
                 Spawnpools = new SpawnpoolRepository(context);
                 ItemModules = new ItemModuleRepository(context);     // the validator reads module data since development b22b4a4d
+                WorldDestructibles = new WorldDestructibleRepository(context);   // TakeDownField actions since development ac4ad95f
             }
+            public IWorldDestructibleRepository WorldDestructibles { get; }
             public IItemModuleRepository ItemModules { get; }
             public IActionRepository Actions { get; }
             public IEquipmentRepository Equipment { get; }

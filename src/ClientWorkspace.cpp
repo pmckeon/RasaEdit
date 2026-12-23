@@ -1,5 +1,7 @@
 #include "ClientWorkspace.h"
 
+#include <cstring>
+
 #include "Lookups.h"
 
 #include "imgui_internal.h"   // DockBuilder
@@ -26,6 +28,7 @@ void ClientWorkspace::buildDefaultLayout(ImGuiID dockspace) {
     ImGui::DockBuilderDockWindow("Lights###Client.Lights", bottom);
     ImGui::DockBuilderDockWindow("Sounds###Client.Sounds", bottom);
     ImGui::DockBuilderDockWindow("Collision###Client.Collision", bottom);
+    ImGui::DockBuilderDockWindow("Terrain layers###Client.TerrainLayers", bottom);
     ImGui::DockBuilderDockWindow("PVS###Client.Pvs", right);
     ImGui::DockBuilderDockWindow("Map###Client.Map", right);
     ImGui::DockBuilderDockWindow("Entity###Client.Entity", right);
@@ -35,6 +38,8 @@ void ClientWorkspace::buildDefaultLayout(ImGuiID dockspace) {
 void ClientWorkspace::onGameOpened() {
     selection_ = Selection{};
     visibleEntities_.clear();
+    releaseGpuResources();
+    palette_.reset();
 }
 
 void ClientWorkspace::onMapLoaded() {
@@ -49,6 +54,7 @@ void ClientWorkspace::onMapLoaded() {
     collisionProblems_.clear();
     collisionChecked_ = false;
     collisionEntitiesWith_ = 0;
+    terrainLayersLoaded();
     saved_ = snapshot();
     pvsBuilder_.reset();
     pvsQueue_.clear();
@@ -65,7 +71,8 @@ void ClientWorkspace::onMapLoaded() {
 // ------------------------------------------------------------------------------------------
 ClientWorkspace::MapEdit ClientWorkspace::snapshot() const {
     if (!ctx_.map) return MapEdit{};
-    return MapEdit{ctx_.map->map.entities, ctx_.map->map.generatedAbvs, ctx_.map->lightsXml, ctx_.map->audioEmittersXml};
+    return MapEdit{ctx_.map->map.entities, ctx_.map->map.generatedAbvs, ctx_.map->lightsXml, ctx_.map->audioEmittersXml,
+                   ctx_.map->textureLayers, layerIds_, tribbleBlocks_, paint_};
 }
 
 void ClientWorkspace::restore(const MapEdit& edit) {
@@ -78,6 +85,7 @@ void ClientWorkspace::restore(const MapEdit& edit) {
     const bool emittersDiffer = ctx_.map->audioEmittersXml != edit.emitters;
     ctx_.map->audioEmittersXml = edit.emitters;
     if (emittersDiffer) emittersChanged();
+    restoreTerrainLayers(edit);
     entitiesChanged();
 }
 
@@ -422,6 +430,7 @@ bool ClientWorkspace::saveMap() {
     const bool lightsChanged = ctx_.map->lightsXml != saved_.lights;
     const bool emittersChanged = ctx_.map->audioEmittersXml != saved_.emitters;
     const bool visChanged = pvsChanged_;
+    const bool layersChanged = ctx_.map->terrainArchive && terrainLayersDiffer(snapshot(), saved_);
     std::string error;
     try {
         if (visChanged) {
@@ -448,6 +457,42 @@ bool ClientWorkspace::saveMap() {
             tr::readAudioEmitters(ctx_.map->audioEmittersXml);   // must still parse
             if (!writeFileWithBackup((path.parent_path() / "audioemitters.xml").string(), ctx_.map->audioEmittersXml, error)) throw std::runtime_error(error);
         }
+        if (layersChanged) {
+            // The terrain archive with the new layer list / clutter sets (and the patches when samples were renumbered), read back from a
+            // scratch copy before it replaces the map's. The archive is open (GlmArchive keeps its file), so it is closed for the write.
+            const std::string archivePath = ctx_.map->terrainArchive->path();
+            const uint32_t version = textureLayersVersionFor(ctx_.map->textureLayers, texLayersVersion_);
+            const bool samples = terrainSamplesMoved() || !samePaint(paint_, saved_.paint);   // renumbered or painted
+            const tr::Bytes data = tr::buildGlmArchive(terrainArchiveWithLayers(*ctx_.map->terrainArchive, ctx_.map->terrain, samples,
+                                                                                 ctx_.map->textureLayers, version, tribbleBlocks_, tribbleVersion_));
+            const std::string checkPath = archivePath + ".rasaedit-check";
+            {
+                std::FILE* f = std::fopen(checkPath.c_str(), "wb");
+                if (!f) throw std::runtime_error("cannot write " + checkPath);
+                const size_t written = std::fwrite(data.data(), 1, data.size(), f);
+                std::fclose(f);
+                if (written != data.size()) throw std::runtime_error("short write to " + checkPath);
+                try {
+                    const tr::GlmArchive check(checkPath);
+                    if (tr::readTextureLayers(check).size() != ctx_.map->textureLayers.size() ||
+                        tr::readTribbleSets(check).size() != tribbleBlocks_.size() ||
+                        (samples && tr::readTerrain(check).sampleCount() != ctx_.map->terrain.sampleCount()))
+                        throw std::runtime_error("the written terrain archive does not read back");
+                } catch (...) {
+                    std::error_code ec;
+                    fs::remove(checkPath, ec);
+                    throw;
+                }
+                std::error_code ec;
+                fs::remove(checkPath, ec);
+            }
+            ctx_.map->terrainArchive.reset();
+            const bool ok = writeFileWithBackup(archivePath, data, error);
+            ctx_.map->terrainArchive = std::make_unique<tr::GlmArchive>(archivePath);
+            if (!ok) throw std::runtime_error(error);
+            texLayersVersion_ = version;
+            palette_.reset();                            // this map's own entry is read again
+        }
     } catch (const std::exception& e) {
         ctx_.setStatus(std::string("Saving failed: ") + e.what(), true);
         return false;
@@ -459,7 +504,8 @@ bool ClientWorkspace::saveMap() {
     saved_ = snapshot();
     pvsChanged_ = false;
     pvsSavedVis_ = ctx_.map->vis;
-    ctx_.setStatus(std::string("Saved") + (mapChanged ? " " + path.filename().string() : "") + (visChanged ? " " + path.stem().string() + ".vis" : "") + (lightsChanged ? " lights.xml" : "") + (emittersChanged ? " audioemitters.xml" : "") + " in " +
+    ctx_.setStatus(std::string("Saved") + (mapChanged ? " " + path.filename().string() : "") + (visChanged ? " " + path.stem().string() + ".vis" : "") + (lightsChanged ? " lights.xml" : "") + (emittersChanged ? " audioemitters.xml" : "") +
+                       (layersChanged ? " " + fs::path(ctx_.map->terrainArchive->path()).filename().string() : "") + " in " +
                        path.parent_path().string() + ". The game reads them on the next map load.",
                    false);
     return true;
@@ -513,6 +559,7 @@ void ClientWorkspace::drawPanels() {
     pvsStep();
     drawPvsPanel();
     drawCollisionPanel();
+    drawTerrainLayersPanel();
     drawEntityPanel();
     OverviewLayers layers;
     layers.selection = &selection_;
@@ -536,6 +583,47 @@ void ClientWorkspace::drawPanels() {
         // Preview hook: RASAEDIT_CLIENT_FOCUS=<panel title> brings that panel to the front once (e.g. Lights###Client.Lights).
         static int frame = 0;
         if (const char* focus = std::getenv("RASAEDIT_CLIENT_FOCUS"); focus && *focus && ++frame == 10) ImGui::SetWindowFocus(focus);   // once the layout is built
+        // Preview hook: RASAEDIT_CLIENT_SELECT=<entity index> or lit:<n> (the n-th entity, from 0, that carries attached lights once
+        // its model has loaded) selects that entity, turns Light markers on and looks at it.
+        static bool selectDone = false;
+        if (const char* hook = std::getenv("RASAEDIT_CLIENT_SELECT"); hook && *hook && !selectDone && ctx_.map && ctx_.scene) {
+            long found = -1;
+            if (std::strncmp(hook, "lit:", 4) == 0) {
+                long wanted = std::strtol(hook + 4, nullptr, 10);
+                for (size_t k = 0; k < ctx_.map->map.entities.size() && found < 0; ++k)
+                    if (!ctx_.scene->entityAttachedLights(k).empty() && wanted-- == 0) found = long(k);
+            } else {
+                found = std::strtol(hook, nullptr, 10);
+            }
+            if (found >= 0 && size_t(found) < ctx_.map->map.entities.size()) {
+                selectDone = true;
+                selection_ = Selection{SelectionKind::MapEntity, size_t(found)};
+                ctx_.view.lightMarkers = true;
+                viewport_.focusOn(ctx_, selection_);
+            }
+        }
+        // Preview hook: RASAEDIT_TERRAINPAINT=<layer>,<radius>,<strength>,x,z[,x,z...] paints one stroke of that layer (1-based) once the
+        // map is up and looks at its first point from 40 m (the paint tool is left on).
+        static int paintFrame = 0;
+        if (const char* hook = std::getenv("RASAEDIT_TERRAINPAINT"); hook && *hook && ctx_.map && ctx_.scene && ++paintFrame == 30) {
+            std::vector<float> v;
+            for (const char* p = hook; *p;) {
+                char* end = nullptr;
+                v.push_back(std::strtof(p, &end));
+                if (end == p) break;
+                p = *end == ',' ? end + 1 : end;
+            }
+            if (v.size() >= 5) {
+                selectedLayer_ = int(v[0]) - 1;
+                setBrushToLayer(size_t(v[0]) - 1);
+                paintTool = 1;
+                paintBrush.radius = v[1];
+                paintBrush.strength = v[2];
+                for (size_t k = 3; k + 1 < v.size(); k += 2) paintDab(tr::Vec3{v[k], ctx_.scene->groundHeight(v[k], v[k + 1], 0.0f), v[k + 1]});
+                paintEndStroke();
+                viewport_.goTo(ctx_, tr::Vec3{v[3], ctx_.scene->groundHeight(v[3], v[4], 0.0f), v[4]}, 40.0f);
+            }
+        }
     }
     // Drawn last: on first creation the newest window becomes the selected tab of a shared dock node.
     // New class's bounds once its model is loaded (2.45 maps store per-entity bounds the game culls and picks with).
@@ -550,6 +638,7 @@ void ClientWorkspace::drawPanels() {
                 it = fitBounds_.erase(it);
             } else ++it;
         }
+    viewport_.brush = &paintHook_;
     viewport_.draw(ctx_, "Viewport###Client.Viewport", selection_, true, false, this);
 }
 
@@ -683,7 +772,10 @@ void ClientWorkspace::drawLightInspector(size_t index) {
     if (ImGui::Checkbox("Casts shadows", &shadows)) { beginEdit(); setLightProperty(index, "CastsShadows", shadows ? "true" : "false", "bool"); }
     ImGui::SetItemTooltip("Placed-light shadows are not drawn by the editor (see CLAUDE.md, Placed-light shadows).");
     ImGui::SeparatorText("Placement");
+    // The file's Position (the scene's light sits at Position + WorldOrientation x Offset, SceneView mapLightOffsets).
+    const std::vector<float> filePosition = parseNumbers(tr::LightsDocument(ctx_.map->lightsXml).property(index, "Position"));
     float position[3] = {light.position.x, light.position.y, light.position.z};
+    if (filePosition.size() >= 3) position[0] = filePosition[0], position[1] = filePosition[1], position[2] = filePosition[2];
     ImGui::SetNextItemWidth(fieldWidth * 1.4f);
     if (ImGui::DragFloat3("Position", position, 0.05f, 0, 0, "%.2f")) setLightProperty(index, "Position", tr::LightsDocument::formatVector(position, 3), "string");
     noteIfActivated();
@@ -1205,6 +1297,7 @@ void ClientWorkspace::drawEntityPanel() {
         ImGui::TextDisabled("Local bounds (%.1f %.1f %.1f) - (%.1f %.1f %.1f)", e.bounds.min.x, e.bounds.min.y, e.bounds.min.z,
                             e.bounds.max.x, e.bounds.max.y, e.bounds.max.z);
     drawEntityCollision(index);
+    drawEntityAttachedLights(index);
     if (!e.particles.empty()) {
         ImGui::SeparatorText("Particles");
         for (const tr::MapParticle& p : e.particles)

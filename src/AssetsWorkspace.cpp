@@ -444,7 +444,8 @@ void AssetsWorkspace::drawPending() {
             ctx_.setStatus(log_.back(), true);
         }
     }
-    ImGui::SetItemTooltip("Writes it into data/rasaedit_patch.glm (the Blender panel shows the archive and whether tabula_rasa.cfg names it).");
+    ImGui::SetItemTooltip("Writes it into mods/rasaedit/archives/rasaedit_patch.glm and names that in tabula_rasa.cfg (the Blender panel "
+                          "shows the archive and its [Paths] line).");
     ImGui::SameLine();
     if (ImGui::Button("Discard")) {
         if (previewing_) {

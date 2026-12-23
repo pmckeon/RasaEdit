@@ -54,12 +54,12 @@ UiWorkspace::UiWorkspace(EditorContext& ctx) : Workspace(ctx) {}
 UiWorkspace::~UiWorkspace() = default;
 
 void UiWorkspace::releaseGpuResources() {
-    if (texture_) SDL_ReleaseGPUTexture(ctx_.device, texture_);
+    if (texture_) gpu::ReleaseTexture(ctx_.device, texture_);
     texture_ = nullptr;
-    if (previewTexture_) SDL_ReleaseGPUTexture(ctx_.device, previewTexture_);
+    if (previewTexture_) gpu::ReleaseTexture(ctx_.device, previewTexture_);
     previewTexture_ = nullptr;
     previewLoaded_.clear();
-    if (sampleTexture_) SDL_ReleaseGPUTexture(ctx_.device, sampleTexture_);
+    if (sampleTexture_) gpu::ReleaseTexture(ctx_.device, sampleTexture_);
     sampleTexture_ = nullptr;
     sampleLoaded_.clear();
 }
@@ -199,7 +199,7 @@ void UiWorkspace::beginFrame() {
     options_.editWindows = &editWindows_;
     drawn_ = canvas_.render(branch_, options_, rgba_);
     // Replaced between frames: no draw list of this frame references the old texture yet.
-    if (texture_) SDL_ReleaseGPUTexture(ctx_.device, texture_);
+    if (texture_) gpu::ReleaseTexture(ctx_.device, texture_);
     texture_ = uploadRgbaTexture(ctx_.device, rgba_.data(), uint32_t(canvas_.pixelWidth()), uint32_t(canvas_.pixelHeight()));
 }
 
@@ -226,6 +226,7 @@ void UiWorkspace::drawPanels() {
     drawElementPanel();
     drawProblemsPanel();
     drawDefinitionsPanel();
+    drawCyrillicDialog();
     drawCanvasPanel();                        // last: on first creation it becomes the shared node's visible tab
 }
 
@@ -644,7 +645,16 @@ void UiWorkspace::drawCanvasPanel() {
                 const tr::XmlNode* box = nullptr;
                 for (std::vector<int32_t> p = under; !p.empty() && !box; p.pop_back()) {
                     const tr::XmlNode* n = canvas_.node(p);
-                    if (n && (n->tag == "EditBox" || n->tag == "PasswordBox") && n->attribute("enabled") == "true") box = n;
+                    if (!n || (n->tag != "EditBox" && n->tag != "PasswordBox")) continue;
+                    // The game's load order (composite loader FUN_008ae9c0 loads its children, then the Widget loader runs SetEnabled, which
+                    // enables every child already loaded): a box is enabled by its own attribute or by any ancestor with enabled="true".
+                    bool enabled = n->attribute("enabled") == "true";
+                    for (std::vector<int32_t> a = p; !enabled && a.size() > 1;) {
+                        a.pop_back();
+                        const tr::XmlNode* an = canvas_.node(a);
+                        enabled = an && an->attribute("enabled") == "true";
+                    }
+                    if (enabled) box = n;
                 }
                 if (box != focusedEdit_) {
                     focusedEdit_ = box;

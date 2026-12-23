@@ -28,6 +28,8 @@
     "stb",
     "zlib",
     "sqlite3",
-    "libmariadb"
+    "libmariadb",
+    "volk",
+    "vulkan-memory-allocator"
   ]
 }

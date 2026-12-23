@@ -57,11 +57,11 @@ const EnumList kEvent = {{0, "waypoint acquired"},  {1, "logos acquired"},      
                          {4, "item acquired"},      {5, "item consumed"},         {6, "interaction used"}, {7, "area entered"},
                          {8, "item equipped"},      {9, "ability hit"},           {10, "scenario event"},  {11, "deadline elapsed"},
                          {12, "objective state reached"}, {13, "object hit"},     {14, "creature flag killed"}, {15, "creature class killed"},
-                         {16, "object destroyed"}};
+                         {16, "object destroyed"},       {17, "spawn pool cleared"}, {18, "player detected"}};
 const EnumList kAction = {{1, "reveal objective"},  {2, "activate objective"},    {3, "complete objective"},   {4, "grant reward"},
                           {5, "start scenario"},    {6, "activate spawn group"},  {7, "show indicator"},       {8, "set player flag"},
                           {9, "show ambient conversation"}, {10, "issue mission item"}, {11, "consume mission item"},
-                          {12, "remove mission items"}, {13, "fail related mission"}};
+                          {12, "remove mission items"}, {13, "fail related mission"}, {14, "take down force field"}};
 const EnumList kRewardItem = {{1, "fixed"}, {2, "selectable"}};
 const EnumList kSpawnPolicy = {{0, "ordinary respawn"}, {1, "scenario controlled"}};
 const EnumList kStartPolicy = {{1, "automatic"}, {2, "player triggered"}};
@@ -122,7 +122,7 @@ const std::vector<MissionEditor::TableSpec> kSpecs = {
       F{"scenario_id", "Scenario", K::Int, nullptr, {5}}, F{"spawn_group_id", "Spawn group", K::Int, nullptr, {6}},
       F{"indicator_id", "Indicator", K::Int, nullptr, {7}}, F{"player_flag_id", "Player flag", K::Int, nullptr, {8, 9}},
       F{"player_flag_value", "Flag value", K::Int, nullptr, {8}}, F{"npc_package_id", "NPC package", K::Int, nullptr, {9}},
-      F{"item_intent", "Item intent (JSON)", K::LongText, nullptr, {10, 11, 12, 13}}, F{"comment", "Comment", K::Text}}},
+      F{"item_intent", "Item intent (JSON)", K::LongText, nullptr, {10, 11, 12, 13, 14}}, F{"comment", "Comment", K::Text}}},
     {"mission_indicator", "Indicators", "mission_objective_definition", "indicator_id", nullptr,
      {F{"requirement", "Requirement", K::Enum, &kRequirement}, F{"pos_x", "x", K::Real}, F{"pos_y", "y", K::Real}, F{"pos_z", "z", K::Real},
       F{"radius", "Radius", K::Real}, F{"show_3d_effect", "3D effect", K::Bool}, F{"comment", "Comment", K::Text}}},
@@ -209,7 +209,36 @@ void MissionEditor::load(const WorldDatabase& database) {
     references_ = MissionReferences::load(database);
     placeholderTextId_ = -1;
     teleporters_.clear();
+    spawnPools_.clear();
     modules_.clear();
+    if (database.hasTable("spawnpool")) {
+        // Subjects of the cleared-pool / player-detected events (development ac4ad95f): spawn pool rows by their first creature and map.
+        std::map<int64_t, std::string> creatures;
+        if (database.hasTable("creature")) {
+            const DbTable ct = database.loadTable("creature");
+            const int cid = ct.column("id"), ccomment = ct.column("comment");
+            if (cid >= 0 && ccomment >= 0)
+                for (const auto& r : ct.rows) creatures[r[size_t(cid)].asInt()] = r[size_t(ccomment)].t;
+        }
+        const DbTable sp = database.loadTable("spawnpool");
+        const int id = sp.column("id"), first = sp.column("creature_1_Id"), map = sp.column("map_context_id");
+        for (const auto& r : sp.rows) {
+            if (id < 0) break;
+            const int64_t creature = first >= 0 ? r[size_t(first)].asInt() : 0;
+            const auto name = creatures.find(creature);
+            std::string label = name != creatures.end() && !name->second.empty() ? name->second
+                                : creature != 0                                 ? "creature " + std::to_string(creature)
+                                                                                : std::string("(no creature)");
+            if (map >= 0) {
+                const int64_t m = r[size_t(map)].asInt();
+                std::string mapName = std::to_string(m);
+                for (const MapInfo& info : database.maps())
+                    if (info.mapContextId == m) mapName = info.name;
+                label += "  (" + mapName + ")";
+            }
+            spawnPools_.emplace_back(r[size_t(id)].asInt(), label);
+        }
+    }
     if (database.hasTable("module_class")) {
         const DbTable mc = database.loadTable("module_class");
         const int id = mc.column("id"), comment = mc.column("comment");
@@ -289,6 +318,7 @@ const MissionValidationResult& MissionEditor::validation() {
 void MissionEditor::clear() {
     tables_.clear();
     teleporters_.clear();
+    spawnPools_.clear();
     modules_.clear();
     selectedMission_ = -1;
 }
@@ -1090,6 +1120,8 @@ bool MissionEditor::drawRowFields(EditorContext& ctx, const WorldDatabase& datab
                         case 9: source = lookup::constants(ctx, "generated.client.actiondata"); break;   // action id
                         case 11: case 12: source = local("related_objective_id"); break;                 // this mission's objective
                         case 14: source = lookup::constants(ctx, "generated.client.constant.creatureflag"); break;
+                        case 17: case 18:                                                                // spawn pool (cleared / detected the player)
+                            source = pairsSource(std::make_shared<std::vector<std::pair<int64_t, std::string>>>(spawnPools_)); break;
                         default: named = false; break;                                                   // scenario event ids are plain numbers
                     }
                 } else {

@@ -1,4 +1,5 @@
 // NavMeshWorkspace.cpp - see NavMeshWorkspace.h.
+#include "Gpu.h"
 #include "NavMeshWorkspace.h"
 
 #include "ClientWorkspace.h"
@@ -49,7 +50,9 @@ const Field kFields[] = {
     {"detailSampleDistance", &NavBuildSettings::detailSampleDistance}, {"detailSampleMaxError", &NavBuildSettings::detailSampleMaxError},
     {"terrainStep", nullptr, &NavBuildSettings::terrainStep}, {"terrainMaxSlope", &NavBuildSettings::terrainMaxSlope},
     {"cutTerrainHoles", nullptr, nullptr, &NavBuildSettings::cutTerrainHoles},
-    {"generatedVolumes", nullptr, nullptr, &NavBuildSettings::generatedVolumes}, {"threads", nullptr, &NavBuildSettings::threads},
+    {"walkableMask", nullptr, nullptr, &NavBuildSettings::walkableMask},
+    {"generatedVolumes", nullptr, nullptr, &NavBuildSettings::generatedVolumes},
+    {"mapFixes", nullptr, nullptr, &NavBuildSettings::mapFixes}, {"threads", nullptr, &NavBuildSettings::threads},
 };
 
 std::string serialize(const NavBuildSettings& s) {
@@ -83,6 +86,13 @@ void parse(const std::string& text, NavBuildSettings& s) {
 
 bool sameSettings(const NavBuildSettings& a, const NavBuildSettings& b) { return serialize(a) == serialize(b); }
 
+// The preset a build's settings are (the map corrections' switch and the thread count aside).
+int presetOf(NavBuildSettings s) {
+    s.mapFixes = true;
+    s.threads = 0;
+    return sameSettings(s, rasaNavMeshDefaults()) ? 0 : sameSettings(s, rasaWildernessProfile()) ? 1 : sameSettings(s, rasaFineProfile()) ? 2 : 3;
+}
+
 bool sameStrokes(const std::vector<NavBrushStroke>& a, const std::vector<NavBrushStroke>& b) {
     if (a.size() != b.size()) return false;
     for (size_t k = 0; k < a.size(); ++k) {
@@ -100,7 +110,7 @@ const Vec4f kPath{1.0f, 0.95f, 0.2f, 1};               // the path test's route
 
 NavMeshWorkspace::NavMeshWorkspace(EditorContext& ctx) : Workspace(ctx) {
     parse(ctx_.setting("navBuildSettings"), settings);
-    preset_ = sameSettings(settings, rasaNavMeshDefaults()) ? 0 : sameSettings(settings, rasaWildernessProfile()) ? 1 : 2;
+    preset_ = presetOf(settings);
     std::snprintf(folder_, sizeof folder_, "%s", outputFolder().c_str());
 }
 
@@ -126,7 +136,8 @@ void NavMeshWorkspace::buildDefaultLayout(ImGuiID dockspace) {
     ImGui::DockBuilderDockWindow("Maps###Nav.Maps", left);
     ImGui::DockBuilderDockWindow("Exclusions###Nav.Exclusions", leftBottom);
     ImGui::DockBuilderDockWindow("Brush###Nav.Brush", leftBottom);
-    ImGui::DockBuilderDockWindow("Viewport###Nav.Viewport", centre);
+    ImGui::DockBuilderDockWindow("Viewport###Nav.Viewport", centre);      // first docked = the visible tab
+    ImGui::DockBuilderDockWindow("Overview###Nav.Overview", centre);
     ImGui::DockBuilderDockWindow("Build###Nav.Build", right);
     ImGui::DockBuilderDockWindow("Result###Nav.Result", rightBottom);
     ImGui::DockBuilderDockWindow("Path test###Nav.Path", rightBottom);
@@ -148,6 +159,7 @@ void NavMeshWorkspace::onMapLoaded() {
     if (ctx_.scene) ctx_.scene->setBuiltNavMesh(nullptr);
     clearPaths();
     excluded.clear();
+    overview_.onMapLoaded(ctx_);
     builtExcluded_.clear();
     exclusionsStatus_.clear();
     strokes.clear();
@@ -156,7 +168,9 @@ void NavMeshWorkspace::onMapLoaded() {
     pendingTiles_.clear();
     current_ = NavBrushStroke{};
     strokesStatus_.clear();
+    mapFixes = rasanet::NavMapFixes{};
     if (ctx_.map) {
+        mapFixes = rasanet::navMapFixes(rasanet::findSource(ctx_.setting("rasaNetSource"), ctx_.setting("database")), ctx_.map->name);
         const std::string path = exclusionsFile(outputFolder());
         std::error_code ec;
         if (fs::is_regular_file(fs::u8path(path), ec)) loadExclusions(path, exclusionsStatus_);
@@ -437,13 +451,27 @@ void NavMeshWorkspace::startBuild() {
     std::vector<std::string> meshes;
     meshes.reserve(ctx_.map->map.entities.size());
     for (const tr::MapEntity& e : ctx_.map->map.entities) meshes.push_back(ctx_.gameData->classMeshName(e.classId));
-    input_ = std::make_shared<const NavInput>(gatherNavInput(*ctx_.map, meshes, *ctx_.assets, settings, excluded));
-    builtSettings_ = settings;
+    // The corrections' fine tiles are numbered on Rasa.NavMesh's tile grid: its origin from the server's .nav, when there is one.
+    const NavBuildSettings used = settingsForMap(settings, &mapFixes);
+    tr::Vec3 origin;
+    bool haveOrigin = false;
+    if (settings.mapFixes && !mapFixes.fineTiles.empty() && ctx_.scene) {
+        std::error_code ec;
+        const std::string path = ctx_.scene->navMeshPath();
+        if (!path.empty() && fs::is_regular_file(fs::u8path(path), ec)) {
+            try {
+                origin = tr::readNavMeshFile(path).origin;
+                haveOrigin = true;
+            } catch (const std::exception&) {}
+        }
+    }
+    input_ = std::make_shared<const NavInput>(gatherNavInput(*ctx_.map, meshes, *ctx_.assets, used, excluded, &mapFixes, haveOrigin ? &origin : nullptr));
+    builtSettings_ = used;
     builtExcluded_ = excluded;
     builtStrokes_ = strokes;
     pendingTiles_.clear();                              // the whole build takes every stroke
     patching_ = false;
-    build_ = std::make_unique<NavMeshBuild>(input_, settings, ctx_.map->hasTerrain ? &ctx_.map->terrain : nullptr, strokes);
+    build_ = std::make_unique<NavMeshBuild>(input_, builtSettings_, ctx_.map->hasTerrain ? &ctx_.map->terrain : nullptr, strokes);
     saveMessage_.clear();
 }
 
@@ -601,11 +629,23 @@ void NavMeshWorkspace::drawPanels() {
     drawPathPanel();
     drawExclusionsPanel();
     drawBrushPanel();
+    // The map from above (radar / relief, the camera's arrow; a double-click flies the 3D view there or to a map entity, which a click
+    // selects - for the exclusions as in the viewport).
+    OverviewLayers layers;
+    layers.selection = &selection_;
+    layers.selectEntities = true;
+    layers.position = [this](const Selection& s, tr::Vec3& p) {
+        if (s.kind != SelectionKind::MapEntity || !ctx_.map || s.index >= ctx_.map->map.entities.size()) return false;
+        p = ctx_.map->map.entities[s.index].location;
+        return true;
+    };
+    layers.showInViewport = [this](const Selection& s) { viewport_.focusOn(ctx_, s); };
+    overview_.draw(ctx_, "Overview###Nav.Overview", layers);
     viewport_.brush = &brushHook_;
     viewport_.draw(ctx_, "Viewport###Nav.Viewport", selection_, true, false, nullptr);    // a click selects a map entity      // drawn last (see Workspace)
 }
 
-void NavMeshWorkspace::renderViewport(SDL_GPUCommandBuffer* commands) {
+void NavMeshWorkspace::renderViewport(gpu::CommandBuffer* commands) {
     if (!ctx_.scene) return;
     ctx_.scene->showBuiltNavMesh = showBuilt_;
     ctx_.scene->navExcludedEntities = showExclusionMarks_ ? &excludedIndices_ : nullptr;
@@ -629,18 +669,33 @@ void NavMeshWorkspace::drawBuildPanel() {
     }
     ImGui::TextWrapped("Builds %s's navmesh from what the client collides with: the terrain (holes cut out), the map entities' walkable "
                        "surfaces placed as the client places them, and the generated collision volumes.", ctx_.map->name.c_str());
-    const char* presets[] = {"Rasa.NavMesh defaults", "Rasa.NavMesh wilderness-horizontal-v1", "Custom"};
+    const char* presets[] = {"Rasa.NavMesh defaults", "Rasa.NavMesh wilderness-horizontal-v1", "Rasa.NavMesh fine grid", "Custom"};
     ImGui::SetNextItemWidth(-FLT_MIN);
-    if (ImGui::Combo("##preset", &preset_, presets, 3)) {
+    if (ImGui::Combo("##preset", &preset_, presets, 4)) {
         const int threads = settings.threads;
+        const bool fixes = settings.mapFixes;
         if (preset_ == 0) settings = rasaNavMeshDefaults();
         if (preset_ == 1) settings = rasaWildernessProfile();
+        if (preset_ == 2) settings = rasaFineProfile();
         settings.threads = threads;
+        settings.mapFixes = fixes;
         saveSettings();
     }
-    ImGui::SetItemTooltip("Rasa.NavMesh's BuildSettings: its defaults (every map), or the profile it offers for Concordia Wilderness "
-                          "(--profile wilderness-horizontal-v1: 0.2 m cells, 256-cell tiles).");
+    ImGui::SetItemTooltip("Rasa.NavMesh's BuildSettings: its defaults (every map), the profile it offers for Concordia Wilderness "
+                          "(--profile wilderness-horizontal-v1: 0.2 m cells, 256-cell tiles), or the fine grid it uses where a map's passages "
+                          "break apart (0.2 m cells, short edges).");
     bool changed = false;
+    ImGui::BeginDisabled(build_ != nullptr);
+    changed |= ImGui::Checkbox("Rasa.NET's corrections for this map", &settings.mapFixes);
+    ImGui::EndDisabled();
+    ImGui::SetItemTooltip("Rasa.NavMesh corrects some maps where the ordinary build leaves parts no path joins (its MapNavFixes.cs, read\n"
+                          "from the Rasa.NET source): a finer grid for the map or some tiles, terrain left out over tunnel mouths, and links.");
+    if (!mapFixes.error.empty()) ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "%s", mapFixes.error.c_str());
+    else if (mapFixes.source.empty()) ImGui::TextDisabled("No corrections read: the Rasa.NET source was not found, or is an older one.");
+    else if (!mapFixes.found) ImGui::TextDisabled("This map has none.");
+    else
+        ImGui::TextDisabled("%s%zu fine tiles, %zu terrain cuts, %zu links", mapFixes.fine ? "the whole map on the fine grid, " : "",
+                            mapFixes.fineTiles.size(), mapFixes.terrainCuts.size(), mapFixes.offMeshLinks.size());
     const float width = ImGui::GetFontSize() * 7;
     auto real = [&](const char* label, float& v, float speed, float lo, float hi, const char* format, const char* tip) {
         ImGui::SetNextItemWidth(width);
@@ -683,12 +738,16 @@ void NavMeshWorkspace::drawBuildPanel() {
     changed |= ImGui::Checkbox("Cut terrain holes", &settings.cutTerrainHoles);
     ImGui::SetItemTooltip("Leave out terrain quads holding a hole sample (flag 0 clear: cave mouths, the openings over caves). Rasa.NavMesh "
                           "feeds them as ground, which lays sheets over cave maps.");
+    changed |= ImGui::Checkbox("Terrain walkable mask", &settings.walkableMask);
+    ImGui::SetItemTooltip("Feed terrain quads holding an unwalkable sample (the terrain's m_bWalkable flag clear, painted by the level "
+                          "designers) as obstacles: solid, never walked on. Not in Rasa.NavMesh. The viewport's Layers > \"Walkable mask\" "
+                          "shows the flag.");
     changed |= ImGui::Checkbox("Generated collision volumes", &settings.generatedVolumes);
     ImGui::SetItemTooltip("The .map's generated ABVs (boxes, cylinders, capsules, spheres), which the client collides with.");
     integer("Threads (0 = all)", settings.threads, 0, 256, nullptr);
     ImGui::EndDisabled();
     if (changed) {
-        preset_ = sameSettings(settings, rasaNavMeshDefaults()) ? 0 : sameSettings(settings, rasaWildernessProfile()) ? 1 : 2;
+        preset_ = presetOf(settings);
         saveSettings();
     }
     ImGui::Separator();
@@ -710,8 +769,11 @@ void NavMeshWorkspace::drawBuildPanel() {
                 ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "       %zu excluded entities have nothing solid to cut (effect pieces only, or no model)",
                                    in.excludedWithoutSolid.size());
         }
-        ImGui::TextDisabled("Input: terrain %zu triangles (%zu steep quads left out, %zu hole quads cut)", in.terrainTriangles, in.steepTerrainQuads,
-                            in.holeQuads);
+        ImGui::TextDisabled("Input: terrain %zu triangles (%zu steep quads left out, %zu hole quads cut, %zu unwalkable quads as obstacles)",
+                            in.terrainTriangles, in.steepTerrainQuads, in.holeQuads, in.unwalkableQuads);
+        if (in.terrainCutTriangles || !in.fineRects.empty() || !in.offMeshLinks.empty())
+            ImGui::TextDisabled("       corrections: %zu terrain triangles left out, %zu fine tiles, %zu links", in.terrainCutTriangles, in.fineRects.size(),
+                                in.offMeshLinks.size());
         ImGui::TextDisabled("       surfaces %zu triangles on %zu entities, %zu generated volumes (%zu triangles)", in.surfaceTriangles,
                             in.entitiesWithSurfaces, in.volumes, in.volumeTriangles);
         if (in.unnamedSurfaceBones || in.entitiesIgnored)
@@ -748,6 +810,7 @@ void NavMeshWorkspace::drawResultPanel() {
         const NavMeshBuild::Result& r = *result_;
         ImGui::Text("%zu tiles with polygons (of %zu x %zu), %zu polygons (%zu underground), %.1f s", r.tilesWithPolys, r.tilesX, r.tilesZ, r.polygons,
                     r.underground, r.seconds);
+        if (r.fineTiles || r.links) ImGui::Text("Rasa.NET's corrections: %zu tiles on the fine grid, %zu links.", r.fineTiles, r.links);
         if (r.failedTiles) ImGui::TextColored(ImVec4(1, 0.6f, 0.3f, 1), "%zu tiles failed in Recast (left out).", r.failedTiles);
         ImGui::Text("%zu excluded entities, %zu brush strokes in this build.", builtExcluded_.size(), builtStrokes_.size());
         if (builtExcluded_ != excluded)

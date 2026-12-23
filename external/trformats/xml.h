@@ -8,6 +8,7 @@
 #include "trformats.h"
 
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -22,8 +23,8 @@ struct XmlNode {
     // tag (= sourceTagEnd when self-closing). Lets an editor splice the source text and leave everything else byte-identical.
     size_t sourceStart = 0, sourceTagEnd = 0, sourceEnd = 0;
     bool selfClosing = false;
-    std::string attribute(const std::string& name) const;            // "" if absent
-    bool hasAttribute(const std::string& name) const;
+    const std::string& attribute(std::string_view name) const;       // "" if absent
+    bool hasAttribute(std::string_view name) const;
     const XmlNode* child(const std::string& name) const;              // the first child with that tag
 };
 

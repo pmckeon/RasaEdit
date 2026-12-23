@@ -1,13 +1,15 @@
 #pragma once
 
 // The checks Rasa.NET runs on the World database's mission content when the Game server starts (Rasa.Game, upstream development
-// 5047942: MissionContentCatalog -> MissionContentLoader + MissionContentValidator, with MissionObjectiveRuntimeAnalyzer and
-// MissionProgressRuleAuthoring), ported so the editor can show what the server would do with the content before it is saved:
+// 5047942, brought up to ac4ad95f: MissionContentCatalog -> MissionContentLoader + MissionContentValidator, with
+// MissionObjectiveRuntimeAnalyzer and MissionProgressRuleAuthoring), ported so the editor can show what the server would do with the content before it is saved:
 //   - a start-up error: the server throws and does not start (no enabled mission, two enabled revisions of one mission, a JSON
 //     column it cannot read, an aggregate counter that conflicts, an object conversation on a class that cannot talk);
 //   - a diagnostic on a mission: the server leaves that mission out (MissionDefinitionCatalog skips missions with diagnostics);
 //     on a required mission (requirement 1) it also never reports ready (Server.LogMissionValidationAndCheckReadiness), and
 //     required missions that need an inactive one are reported too ("required-chain-inactive").
+//   - not operational (ac4ad95f): scene counterGroups that do not part the objective's scene set; the loader marks the mission
+//     not operational - never offered, no effect on readiness or on the required chain (MissionDiagnostic::notOperational).
 //   - the catalog's scene phase (MissionContentCatalog.Load after the validator): each enabled revision's mission_scene_binding
 //     document (MissionSceneValidation.Validate / ValidateDialogueActions / ValidateSharing, script registry, public spawns, credit,
 //     mission items and their drops, dialogue topics, object conversations, SceneRuntime on every sequence), the enabled
@@ -34,6 +36,7 @@ struct MissionDiagnostic {
     std::string revision;
     int64_t objectiveId = -1, transitionId = -1, triggerId = -1, actionId = -1, scenarioId = -1, stepId = -1;
     bool startup = false;                // the server does not start at all
+    bool notOperational = false;         // the loader's (no validator diagnostic): the mission is never offered, readiness unaffected
 };
 
 // The World tables the checks look ids up in.
@@ -47,6 +50,11 @@ struct MissionReferences {
     std::set<int64_t> creatureFlagIds;               // creature_class_flag.flag_id (every flag some class carries)
     std::set<std::pair<int64_t, int64_t>> npcPackageRows;   // npc_package: (id = creature id, package_id)
     std::set<int64_t> spawnPoolIds;                  // spawnpool.id (scene public spawns)
+    std::map<int64_t, std::pair<int64_t, int64_t>> spawnPools;   // spawnpool: id -> (mode, map_context_id) (cleared-pool rules)
+    bool hasSpawnPools = false;                      // the table could be read (else cleared-pool rules are not checked)
+    struct Destructible { int64_t classId = 0, mapContextId = 0; bool sealed = false; };
+    std::map<int64_t, Destructible> destructibles;   // world_destructible by id (TakeDownField actions)
+    bool hasDestructibles = false;
     std::set<int64_t> itemTemplateIds;               // itemtemplate.id
     std::map<int64_t, int64_t> itemClassStackSizes;  // itemclass: id -> stack_size
     std::map<int64_t, std::pair<int64_t, int64_t>> moduleClasses;  // module_class: id -> (variant_id, class_set_id); first row of an id
@@ -76,3 +84,6 @@ struct JsonValue;
 // (experience: a MissionExperienceDefinition) - unmapped members, wrong value types, discriminators, required members, the
 // constructors that throw; "" when it can. MissionContentLoader / MissionContentCatalog stop the server on such a document.
 std::string missionSceneReadError(const JsonValue& document, bool experience);
+// ForceFields.ClassOf (Rasa.NET): the entity classes the server runs as force fields - the classes a take-down-field action and a
+// control point's force field link (control_point_link kind 8) can name.
+bool isMissionForceFieldClass(int64_t classId);

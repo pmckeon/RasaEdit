@@ -123,3 +123,38 @@ def enum_items(data, list_name):
         items = [("", "(no RasaEdit schema found)", "")]
     _enum_items[list_name] = items
     return items
+
+def piece_phase(data, effect_name, material_phase):
+    """The phase a piece is drawn in, lower case: the material's Phase, else the effect's default (schema 2+); "" = opaque (deferred)."""
+    e = effect(data, effect_name)
+    phase = (material_phase or (e.get("defaultPhase", "") if e else "") or "").lower()
+    return "" if phase == "opaque" else phase
+
+
+def technique_problem(data, effect_name, material_phase, skinned):
+    """Why the game would not draw a piece of this effect (RasaEdit's pieceTechniqueProblem), or "" - the engine has no fallback when
+    the effect has no technique for the piece's render mode and transform mode. "" too when the schema has no technique table (an
+    older schema) or the effect is unknown."""
+    e = effect(data, effect_name)
+    if not e or "techniques" not in e or not e.get("compiled", True):
+        return ""
+    transform = 1 if skinned else 0
+    modes = {int(t[0]) for t in e["techniques"] if len(t) >= 2 and int(t[1]) == transform}
+    kind = "skinned" if skinned else "static"
+    phase = piece_phase(data, effect_name, material_phase)
+    if phase == "flora":
+        return "" if modes & {0, 5} else "the effect has no technique for %s pieces" % kind
+    if phase == "":
+        return "" if 5 in modes else "the effect has no deferred technique for %s pieces" % kind
+    return "" if 0 in modes else "the effect has no forward technique for %s pieces, which its \"%s\" phase needs" % (kind, phase)
+
+
+def casts_no_shadow(data, effect_name, material_phase, skinned):
+    """An opaque (deferred-phase) piece whose effect has no shadow technique: it casts no shadow. Forward phases cast none anyway."""
+    if piece_phase(data, effect_name, material_phase) != "":
+        return False
+    e = effect(data, effect_name)
+    if not e or "techniques" not in e or not e.get("compiled", True):
+        return False
+    transform = 1 if skinned else 0
+    return not any(int(t[0]) == 1 and int(t[1]) == transform for t in e["techniques"] if len(t) >= 2)

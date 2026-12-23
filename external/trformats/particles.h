@@ -2,11 +2,12 @@
 //
 // Chunk file (CHNKBLXX, chunks as in .geo). Layouts from tabula_rasa.exe's unserializers (pfx*::Unserialize, names from
 // the RTTI and Property_pfx* strings) and verified 2026-10-10: every byte of all 2,097 files is consumed.
-//   PSYS v4 { u8 enabled, u32 n, n x (group, operator), BBOX, f32, u32 }  (v2: no enabled byte; v1: no BBOX / tail)
+//   PSYS v4 { u8 enabled, u32 n, n x (group, operator), BBOX, f32 warmupInterval, u32 warmupCount }  (v2: no enabled byte; v1: no
+//             BBOX / tail)
 //   group: PGRP (pfxParticleGroup) or PGRS { PGRP, u8 sortOrder } (pfxParticleGroupSorted)
 //   PGRP v8 { u8 enabled, cstr name, u32 zBias, u32 maxParticles, u8 primitive, u8 referenceFrame,
-//             u32 D3D SrcBlend, u32 DestBlend, u32 BlendOp, u8 UNKNOWN, [primitive 2..4: ISTR texture, u32 billboard] }
-//         v7 without the UNKNOWN byte, v6 without enabled, v5 without name, v4 { u32 maxParticles, u8 primitive,
+//             u32 D3D SrcBlend, u32 DestBlend, u32 BlendOp, u8 fogEnabled, [primitive 2..4: ISTR texture, u32 billboard] }
+//         v7 without the fogEnabled byte, v6 without enabled, v5 without name, v4 { u32 maxParticles, u8 primitive,
 //         u8 referenceFrame, 3 x u32 blend, [ISTR, u32] }.
 //   Operators (pfxParticleOperator) and generators (pfxFloat/Point/ColorGenerator) are chunks; see the kinds below.
 //   Operators of chunk version >= 2 (VORT >= 3) start with u8 enabled.
@@ -171,7 +172,11 @@ struct ParticleGroup {
     uint32_t sourceBlend = 5;               // D3DBLEND (5 SRCALPHA)
     uint32_t destinationBlend = 2;          // D3DBLEND (2 ONE, 6 INVSRCALPHA)
     uint32_t blendOperation = 1;            // D3DBLENDOP (1 ADD, 3 REVSUBTRACT)
-    uint8_t unknownFlag = 0;                // v8 only; UNKNOWN (perhaps FogEnabled)
+    // v8 only. pfxParticleGroup::Serialize (2007 PDB 0x0095fdc0) writes GetFogEnabled here; SetFogEnabled stores it into the
+    // effect's FogIsEnabled parameter - which no shader, expression or pass state of any PalParticleSystem*.fxc reads (checked
+    // 2026-11-04: sprite / aligned / oriented effects always fog in the vertex shader from gFogDensity / gFogStartDist, FOGENABLE 0;
+    // point / line effects never fog). So it has no effect in the game. 1 in 1,582 of 4,076 v8 groups.
+    uint8_t fogEnabled = 0;
     std::string texture;
     uint32_t billboard = 3;                 // X 0, Y 1, Z 2, Camera 3: the sprite's plane is across that axis
     bool sorted = false;                    // PGRS
@@ -187,8 +192,18 @@ struct ParticleSystem {
     uint32_t version = 0;
     bool enabled = true;
     std::vector<ParticleGroup> groups;
-    float warmupInterval = 0;               // PSYS tail f32 (reading UNVERIFIED; 0 in 1,973 files)
-    uint32_t warmupCount = 0;               // PSYS tail u32 (reading UNVERIFIED)
+    // PSYS tail = pfxParticleSystem m_warmupInterval / m_warmupCount (2007 PDB Unserialize 0x00972c80; 0 in 1,973 files).
+    // pfxParticleSystem::Warmup (0x009718c0) would run warmupCount x Update(warmupInterval) but nothing calls it in the 2007
+    // build, and retail's system update has one caller, the per-frame SceneParticle step: the game never warms systems up.
+    float warmupInterval = 0;
+    uint32_t warmupCount = 0;
+    // The PSYS's BBOX chunk = the system's culling shape (pfxParticleSystem::Unserialize reads it into the body's phyBoundingBox; retail
+    // 0x00584303: a radius at or below 0.5 becomes a sphere of radius 1 about the stored centre). v2: u8 isEmpty, min, max, centre,
+    // radius (v1: no isEmpty byte). hasBounds false: v1 files (no BBOX).
+    bool hasBounds = false;
+    bool boundsEmpty = false;
+    Vec3 boundsMin{0, 0, 0}, boundsMax{0, 0, 0}, boundsCentre{0, 0, 0};
+    float boundsRadius = 0;
     uint32_t stateCount = 0;                // generators + operators (their stateSlot values are 0 .. stateCount - 1)
 };
 
@@ -203,17 +218,39 @@ ParticleSystem readParticleSystem(const Bytes& data);
 // Traced 2026-10-28 (trigger FUN_0075f1c0, product TRasa::SfxAccessoryProduct FUN_007745b0): the u8 after the animation (+ 0x1c) is the
 // connection point the accessory hangs on (type 1, usage 1, FUN_00924880; 0 = the body's root), the v2+ u8 (+ 0xc) the target mode the
 // trigger walks (FUN_007552e0, as SfxParticleAttach's target), the v5+ u8 (+ 0x20) the ComputeGfxBody selector (FUN_007554c0: the
-// accessory of that body it hangs on). The accessory is connected with a gfxConnection (FUN_00626610 / FUN_005e2b80). The other
-// unnamed fields (v2 asset after the animation, v4 assets, v7 bool, v8 f32: compared with the body's relevance) are NOT decoded.
+// accessory of that body it hangs on). The accessory is connected with a gfxConnection (FUN_00626610 / FUN_005e2b80).
+// Its life (traced 2026-10-31, TRasa::SfxAccessoryProduct, the 2007 build's names; event offsets from the unserializer FUN_0075fdd0 and
+// the trigger's pushes at 0x0075f4be): three phases, each an animation (event + 0x28 / + 0x40 / + 0x58 -> product + 0x30 / + 0x3c /
+// + 0x48) with a second asset (+ 0x34 / + 0x4c / + 0x64 -> + 0x54 / + 0x60 / + 0x6c, BlendAnimationIn's last argument; its role is NOT
+// traced). It starts in the first phase that has an animation (0, else 1, else 2; FUN_00589a50 = the asset is set). PlayAnimForPhase
+// (FUN_00774bd0) blends the phase's animation in (blend DAT_00bc79b8, weight 1), looping only in phase 1; the time left (+ 0x78) =
+// the animation's length, 1 for phase 1, 0 for a phase without an animation. Update (FUN_00774d30), once the animation is loaded:
+// outside phase 1 the time left drops by the frame's ms; at < 1 the next phases are played until one has time left - phase 1 then
+// stays (looping) until the package stops -, and past phase 2 the accessory is removed (Cleanup FUN_007750c0). Stop (FUN_00774d90):
+// phase 2 is played (outside it), and with no fade (third argument 0) the accessory is removed at once. So an accessory without any
+// animation goes at its first update. The v3+ bool (+ 0x24, product + 0x24) is `follow`: UpdateBodies (FUN_00774fd0) runs the
+// connection's update (phyCPConnection::Update, FUN_005e2b80) at the product's first update (argument 1) and afterwards only while it
+// is set - without it the accessory stays where it was first placed, its own animation playing from there (the flare of
+// vfx_flaregun.pkg: left in the air at the muzzle, not swung with the hand). The v7 bool and v8 f32: bodyScale / minRelevance.
 // `PFXA` and `SLIT` are decoded too (below).
 struct SfxAccessory {
     uint32_t marker = 0;         // the first u8 (+ 8): the marker that fires it (see SfxPackage)
     std::string mesh;            // e.g. arch_hum_outpost_waypoint_fx.geo
-    std::string animation;       // played on it (e.g. arch_hum_outpost_waypoint.anm)
+    std::string animation;       // + 0x28: phase 0, played once (e.g. arch_hum_outpost_waypoint.anm)
     uint32_t contactPoint = 0;   // + 0x1c
     uint32_t target = 0;         // + 0xc (v2+)
     uint32_t accessory = 0;      // + 0x20 (v5+)
-    std::string animation2;      // the v2+ asset after it (often the same animation)
+    std::string loopAnimation;   // + 0x40 (v2+): phase 1, looped until the package stops (often the phase-0 animation)
+    std::string endAnimation;    // + 0x58 (v2+): phase 2, played once, then the accessory is removed
+    std::string phaseAsset0, phaseAsset1, phaseAsset2;   // + 0x34 / + 0x4c / + 0x64 (v4+): each phase's second asset (role not traced)
+    bool follow = false;         // + 0x24 (v3+): follows its connection point every frame (else placed once)
+    // + 0x25 (v7+): when the connection is updated (the first update, then every frame with follow), the accessory takes its body's
+    // uniform scale (UpdateBodies FUN_00774fd0: matTransform::SetScale from the body node's + 0xb8); otherwise it keeps scale 1 (the
+    // connection's own, phyCPConnection::Update).
+    bool bodyScale = false;
+    // + 0x7c (v8+; constructor 0x0075f110: 5.0 from 0x00bc5998): the trigger (FUN_0075f1c0) makes the accessory only while the body's
+    // relevance (SceneBody + 0xe4) is at least min(the SFX threshold settings + 0x140, this), or when the phase-1 asset (+ 0x40) is set.
+    float minRelevance = 5.0f;
     std::string package;         // v3+ nested package (e.g. a light), "" if none
     uint32_t version = 0;
 };
@@ -234,7 +271,7 @@ struct SfxParticleAttach {
     uint32_t target = 0;
     uint32_t contactPoint = 0;
     uint32_t accessory = 0;                      // + 0x20 (see above)
-    bool flag = false;                           // v2 (+ 0x25): the trigger then calls FUN_008003e0 on the body (NOT decoded)
+    bool flag = false;                           // v2 (+ 0x25): hue - the source body's hue onto the system, as PFXT's + 0x29 (none shipped)
 };
 // One keyed track of an `SLIT` light event (FUN_00759c80): u8 loop, f32 uiMax, u32 n, n x (f32 seconds, f32 value).
 // Evaluated by FUN_00848c40: linear between keys, the time clamped to the last key; it never reads uiMax (an editor
@@ -294,17 +331,17 @@ struct SfxBeam {
 };
 // `BEAM` beam v1-7 (TRasa::SfxBeamEvent, unserializer FUN_0076ffd0, trigger FUN_0076f100, product TRasa::SfxBeamProduct; traced
 // 2026-10-28): u8 marker (+ 8), asset texture (+ 0xc), u32 durationMs (+ 0x18), [v2+: u8 accessory (+ 0x1c, the source end's
-// ComputeGfxBody selector)], u8 sourceContactPoint (+ 0x20), u8 targetContactPoint (+ 0x24), [v4+: f32 TileRate, AnimRate (+ 0x28 /
+// ComputeGfxBody selector)], u8 startContactPoint (+ 0x20), u8 endContactPoint (+ 0x24), [v4+: f32 TileRate, AnimRate (+ 0x28 /
 // + 0x2c)], f32 noise speed, noise amplitude, width (+ 0x30 / + 0x34 / + 0x38), [v3+: u8 branchChance / 100 (+ 0x3c)], [v5+: u32
 // tileOncePerSegment (+ 0x40), u32 maxSubdivisions (+ 0x44)], [v6+: u8 x3 / 100 branchLength, branchDecay, branchPull (+ 0x48 ..
 // + 0x50)], [v7: u8 chain (+ 0x54)]. The trigger walks the package's target list with sub-mode 2 (FUN_007552e0 case 0: the body
-// paired with every target, hits and misses): a bolt from the source end (the body or its accessory, at sourceContactPoint) to the
-// target's targetContactPoint - for a miss (flag 0) a random point within the target's bounds radius r around it ((2u - 1) r, u r,
+// paired with every target, hits and misses): a bolt from the source end (the body or its accessory, at startContactPoint) to the
+// target's endContactPoint - for a miss (flag 0) a random point within the target's bounds radius r around it ((2u - 1) r, u r,
 // (2u - 1) r with FUN_007880d0 randoms) -, built by FUN_0076ea10 as the accessory beam's segments; with `chain` each later bolt starts
 // at the previous target's point (chain lightning). All bolts of one firing become one beam (FUN_007f0f20 with the texture, duration /
 // 1000, TileRate, AnimRate, noise speed, amplitude, width, tileOncePerSegment). The fields mean what SfxBeam's do (see Beams.h).
 struct SfxTargetBeam {
-    SfxBeam beam;                                // contactPoint1 = sourceContactPoint, contactPoint2 = targetContactPoint
+    SfxBeam beam;                                // contactPoint1 = startContactPoint, contactPoint2 = endContactPoint
     uint32_t accessory = 0;
     bool chain = false;
 };
@@ -315,6 +352,48 @@ struct SfxTargetBeam {
 // (FUN_007779b0, TRasa::SfxAnimateOpacityProduct) per selected body that multiplies the body's opacity by the curve (see
 // SceneView::bodyOpacity). Object uses are state TRANSITIONS (usabledata.specialFX with a previous state other than 97: dropships,
 // deaths); the character select's vfx_tierselect_recruit.pkg fades each new mannequin in with it.
+// `CAM!` camera shake v1 (TRasa::SfxCameraShakeEvent, unserializer FUN_007585e0 / 2007 0x0081c8a0, trigger FUN_00758360; constructor
+// defaults target 2, near 1 m / 0.5, far 8 m / 0): u8 marker (+ 8), u8 target (+ 0xc, the package's target mode), f32 nearDist (+ 0x10),
+// nearMag, farDist, farMag. The trigger hands each target body's position (scene node + 0xa0) to the callback the game client installs
+// (GameClient::Initialize: FUN_004d7e70): d = |the current manifestation's body - that point|; nothing at d >= farDist; magnitude =
+// nearMag at d <= nearDist, else nearMag + (d - nearDist) (farMag - nearMag) / (farDist - nearDist); above 0 -> UserController::ShakeCamera
+// (FUN_004f5d60; Normal mode applies it only with User.Camera.CameraShake on).
+struct SfxCameraShake {
+    uint32_t marker = 0, target = 2;
+    float nearDist = 1.0f, nearMag = 0.5f, farDist = 8.0f, farMag = 0.0f;
+};
+// `HUEB` hue body v1 (TRasa::SfxHueBodyEvent, factory 0x00753cd0, unserializer FUN_00769080, trigger FUN_00768cf0 -> product
+// TRasa::SfxHueBodyProduct FUN_00778010, vtable 0x00bfd89c; traced 2026-11-04): u8 marker (+ 8), u8 target (+ 0xc), u32 durationMs (+ 0x10;
+// 0 = until the package stops), u32 r, g, b (+ 0x14 / 0x18 / 0x1c, x 1/255; alpha 1). The product keeps the HueColor of the body's pieces
+// in the groups "flesh", "hair" and "facedetails_hair", collects the swap ids of its other pieces and HueSwapsets each of those with the
+// colour (flesh keeps its kept colour); Update does nothing; Stop (FUN_00778670) puts every collected swap set back. Shipped: 2 events,
+// vfx_enemy_halo_blue / _red.pkg (blue 0 0 255 / red 255 0 0, marker 0, target 0, duration 0) - the families
+// EFFECT_CREATURE_LT_VISUAL_BLUE / RED.
+struct SfxHueBody {
+    uint32_t marker = 0, target = 0;
+    uint32_t durationMs = 0;
+    uint32_t r = 0, g = 0, b = 0;
+};
+// `SCRF` screen filter v1 (TRasa::SfxScreenFilterEvent, factory 0x00753de0 -> constructor FUN_0076bb30, unserializer FUN_0076c470,
+// trigger FUN_0076bf00; traced 2026-11-04): u8 marker (+ 8), u32 type (+ 0xc: the filter, below), u32 (+ 0x10),
+// u32 technique (+ 0x14; constructor 0), u32 variant (+ 0x18; constructor 2), u32 durationMs (+ 0x1c; constructor 500, 0 = until the
+// package stops), f32 (+ 0x20; constructor 1, not read by the product), asset overlay texture (+ 0x24; detail_standin_02.dds), asset
+// distortion texture (+ 0x30; normal_standin.dds), curves (loop, min, max, keys - as TRN2's) Intensity, Alpha, Distortion, OverlayAlpha.
+// The trigger walks the package's hit targets (target mode 2) and makes a product (TRasa::SfxScreenFilterProduct FUN_0077b1f0, update
+// FUN_0077b330) only for the current manifestation's body (callback DAT_00d451a8; the event's + 0xbc flag, never read from the file,
+// lifts that). The product adds a PostEffect-phase effect by type: 0 'PXNM' PostEffect_NormalScreenFilter, 1 'PXGS' GreyScale, 2 'PXWH'
+// White, 3 'PXRD' Red (FUN_0087ca10 registers the four; base modes 0 1 2 3, matched to each pixel shader's arithmetic) through
+// FUN_0084d590: TRPostFX_ScreenFilter.fx, technique = + 0x14 (0 SRCALPHA / INVSRCALPHA, 1 SRCALPHA / ONE), int Mode = base + 4 x + 0x18
+// (psShader[Mode]: + 0x18 = 0 the overlay multiplies the frame, 1 adds to it, 2 adds as a detail map, (o - 0.5) x 2), OverlayTexture /
+// DistortTexture; each frame the curves at the product's elapsed seconds into Intensity / Alpha / Distortion / OverlayAlpha. Shipped:
+// 4 events - the flashbang / magnesium flash / lightbender quills: White, add, additive, 2.5 s; vfx_game_effect_stun.pkg: GreyScale,
+// detail, blended, endless.
+struct SfxScreenFilter {
+    uint32_t marker = 0, type = 0, value10 = 0, technique = 0, variant = 2, durationMs = 500;
+    float value20 = 1.0f;
+    std::string overlay, distort;
+    SfxCurve intensity, alpha, distortion, overlayAlpha;
+};
 struct SfxOpacity {
     uint32_t version = 0;
     uint32_t marker = 0, target = 0;
@@ -371,16 +450,53 @@ struct SfxTracer {
     uint32_t value28 = 0;                        // + 0x28, ms (use NOT traced)
     uint32_t contactPoint1 = 28, contactPoint2 = 29;
 };
-// `PFXT` particles towards v1-2 (TRasa::SfxParticleTowardsEvent, unserializer FUN_00768ab0, trigger FUN_00768190): u8 marker (+ 8),
-// asset .pfx (+ 0xc), u8 sourceTarget (+ 0x18), u8 sourceContactPoint (+ 0x1c), u8 targetTarget (+ 0x20), u8 targetContactPoint (+ 0x24),
-// [v2: u8 flag (+ 0x29)]. The trigger starts the system at the source body's connection point, turned to face the target body's
-// connection point (D3DXQuaternionRotationMatrix of a look-at from source to target); 0 = the body itself.
+// `PFXT` particles towards v1-2 (TRasa::SfxParticleTowardsEvent, unserializer FUN_00768ab0, trigger FUN_00768190, read in the
+// assembly 2026-11-01): u8 marker (+ 8), asset .pfx (+ 0xc), u8 location (+ 0x18: the target mode, walked with sub-mode 2 - one
+// instance per target of the mode, the package's body paired with it; none without targets), u8 startContactPoint (+ 0x1c, on the
+// source), u8 sourceAccessory (+ 0x20, ComputeGfxBody's selector on the package's body), u8 endContactPoint (+ 0x24, on the target),
+// [v2: u8 hue (+ 0x29): the source body's hue onto the system - traced 2026-11-01: 0x008003e0 takes the first piece of the source gfx body outside the "flesh" group with a HueColor parameter (its colour as set, GetColor adds the 0.5 back; none: (0, 0, 0, 1)), FUN_00867900 multiplies its alpha by the SceneBody's four opacity factors and FUN_005849c0 stores it in every group (+ 0x1a0), which the three vertex fills multiply into each particle's colour; NO shipped event sets it (0 of 199; PFXA's + 0x25 the same, 0 of 3,583) - OpenRasa SceneView::hueTint]. Per pair the system is added STATIC
+// (ParticleSystemManager::AddParticleStatic, world space, not following) at the start point, turned by StoreLookDir towards the end
+// point (0: the body's position); a missing connection point or scene skips it; below the SFX relevance threshold it plays only when
+// the event's + 0x28 is set - the last system it started was endless (flag 0x40000; slot 5 0x007687e0 returns it).
 struct SfxParticleTowards {
     uint32_t version = 0;
     uint32_t marker = 0;
     std::string file;
-    uint32_t sourceTarget = 0, sourceContactPoint = 0, targetTarget = 0, targetContactPoint = 0;
-    bool flag29 = false;
+    uint32_t location = 0, startContactPoint = 0, sourceAccessory = 0, endContactPoint = 0;
+    bool hue = false;
+};
+// `PFX ` particle event v1-2 (TRasa::SfxParticleEvent; unserializer FUN_00759450, trigger FUN_00758870; members named by the 2007
+// build's PDB, read 2026-11-02): u8 marker (+ 8), asset .pfx (+ 0xc), u8 location (+ 0x18, m_location: the target mode the trigger
+// walks), u8 startCp (+ 0x1c), u8 accessoryCp (+ 0x20, ComputeGfxBody's selector), u8 endCp (+ 0x24), u8 orientation (+ 0x28,
+// eOrientation), [v2: u8 hue (+ 0x2d, as PFXA's)]. Per instance, by orientation: 0 eDefault - attached to startCp on the package's
+// body or the accessory accessoryCp picks (AddParticleToCP, not frozen; a missing point skips it), as PFXA; 1 eSurface - on the
+// instance body's ground (ParticleSystemManager::AddParticleToSurface, see SfxParticleAtBody); 2 eTowardsOther - static at startCp,
+// turned towards endCp on the paired target (as PFXT; a missing point skips it); other values make nothing. No shipped package has one;
+// the engine itself makes them (EntityBody.AttachParticleAtCPs).
+struct SfxParticle {
+    uint32_t version = 0;
+    uint32_t marker = 0;
+    std::string file;
+    uint32_t location = 0, startContactPoint = 0, accessory = 0, endContactPoint = 0, orientation = 0;
+    bool hue = false;
+};
+// `PFXP` particle at a position v1-2 (TRasa::SfxParticlePositionEvent; unserializer FUN_0075c1c0, trigger FUN_0075bbc0) and `PFXS`
+// particle on a surface v1-2 (TRasa::SfxParticleSurfaceEvent; FUN_0076b9b0, FUN_0076b350); read 2026-11-02: u8 marker (+ 8), asset
+// .pfx (+ 0xc), u8 location (+ 0x18, m_location: the target mode), [v2: u8 hue (+ 0x1d)]. Per instance body (the package's body for
+// mode 0, else each target of the mode, FUN_007552e0): PFXP adds the system static at the body node's position and rotation
+// (AddParticleStatic; it does not follow); PFXS calls AddParticleToSurface (FUN_007d90c0, 2007 0x008730b0): a pick (FUN_008035b0: the
+// terrain segment, then the scene's bodies, type 5) from the body's position + 0.5 m up (double 0x00c2b4c0) straight down (0x00c2b50c),
+// 100 m long (0x00bc79e4); the system at the BODY's position, rotated by GraphicsUtil::RotateFromTo (FUN_00801570, the shortest arc)
+// from (0, 1, 0) to the pick's normal ((0, 1, 0) without a hit), scaled by the body node's uniform scale (+ 0xb8), static. Both play
+// only while the body's relevance is above 4 (0x00bc5434) or the system is endless (flag 0x40000), as AddParticleToCP. Shipped: PFXP
+// 2, PFXS 11.
+struct SfxParticleAtBody {
+    uint32_t version = 0;
+    uint32_t marker = 0;
+    std::string file;
+    uint32_t location = 0;
+    bool surface = false;                        // PFXS (else PFXP)
+    bool hue = false;
 };
 // `PROJ` projectile v2-9 (TRasa::SfxProjectileEvent, unserializer FUN_00762700, trigger FUN_00760f70; the members named by the 2007
 // build's PDB, TRasa::SfxProjectileEvent 0x7c bytes): u8 marker (+ 8), asset projectile (+ 0x10, m_projectileId: the projectile's mesh),
@@ -406,6 +522,18 @@ struct SfxProjectile {
     std::string animationPackage, loopAnimationPackage;
     float gravity = 0;                           // m_gravity
     std::string arrivalPackage;                  // m_arrivalPackageId
+};
+// `TCKL` culling shape tickle v1-3 (TRasa::SfxCullingShapeTickleEvent; retail factory 0x00753be0, unserializer 0x0075b960, trigger
+// 0x0075b610 -> product 0x00771ad0 / Update 0x00771c70; traced 2026-12-15): u8 marker (+ 8); v3 only: u32 maxCount (+ 0xc), u32 intervalMs
+// (+ 0x10). v1 / v2 read the marker only (the 2007 build's v2 frame limit u32 is skipped by retail) and keep the factory's 0 / 2000. The
+// product re-measures its body's culling shape at once and then every intervalMs (Update: elapsed starts at the interval; at or past it:
+// every piece's shape rebuilt from the current pose (FUN_005dc570 -> FUN_005d9fc0), the body container re-files the body, elapsed 0,
+// count + 1; done when maxCount != 0 and count reaches it; elapsed += the frame's ms), while the body lives. Shipped: 103 events - death,
+// spawn and a few ability packages; v3 mostly 0 / 2000, a few 1 / 2000, 0 / 1100, 0 / 500, 0 / 100.
+struct SfxCullingShapeTickle {
+    uint32_t marker = 0;
+    uint32_t maxCount = 0;          // 0 = no limit
+    uint32_t intervalMs = 2000;
 };
 struct SfxTimer {
     uint32_t marker = 0;
@@ -470,12 +598,18 @@ struct SfxPackage {
     std::vector<SfxBeam> beams;
     std::vector<SfxTargetBeam> targetBeams;      // `BEAM`
     std::vector<SfxOpacity> opacities;
+    std::vector<SfxCameraShake> cameraShakes;   // `CAM!`
+    std::vector<SfxHueBody> hueBodies;           // `HUEB`
+    std::vector<SfxScreenFilter> screenFilters;  // `SCRF`
     std::vector<SfxTransporter> transporters;
     std::vector<SfxSound> sounds;
     std::vector<SfxTimer> timers;
     std::vector<uint32_t> stops;                 // `STOP` events' markers
+    std::vector<SfxCullingShapeTickle> tickles;  // `TCKL`
     std::vector<SfxTracer> tracers;
     std::vector<SfxParticleTowards> towards;
+    std::vector<SfxParticle> plainParticles;     // `PFX `
+    std::vector<SfxParticleAtBody> bodyParticles; // `PFXP`, `PFXS`
     std::vector<SfxProjectile> projectiles;
 };
 SfxPackage readSfxPackage(const Bytes& data);

@@ -20,7 +20,9 @@
 #include "assetlibrary.h"
 #include "navmesh.h"
 #include "trformats.h"
+#include "RasaNetMapUsables.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -51,12 +53,20 @@ struct NavBuildSettings {
     int terrainStep = 2;                        // heightmap samples per terrain quad
     float terrainMaxSlope = 60.0f;              // steeper terrain triangles are not fed
     bool cutTerrainHoles = true;                // the client's holes (flag 0 clear) cut out
+    bool walkableMask = false;                  // terrain quads holding an unwalkable sample (m_bWalkable clear) fed as obstacles
     bool generatedVolumes = true;               // the .map's generated ABVs
+    bool mapFixes = true;                       // Rasa.NavMesh's corrections for the map (rasanet::NavMapFixes)
     int threads = 0;                            // 0 = the hardware's
 };
 // Rasa.NavMesh's BuildSettings defaults and its "wilderness-horizontal-v1" profile (BuildSettings.WildernessHorizontal).
 NavBuildSettings rasaNavMeshDefaults();
 NavBuildSettings rasaWildernessProfile();
+// Its fine grid (BuildSettings.Fine: 0.2 m cells, 2 m edges, half the height error), which MapNavFixes uses for whole maps or tiles.
+NavBuildSettings rasaFineProfile();
+// `settings` on the fine grid: the grid, region, edge and detail values of rasaFineProfile, the agent and input options kept.
+NavBuildSettings onFineGrid(const NavBuildSettings& settings);
+// The settings a map is built with: on the fine grid when its fixes say so for the whole map.
+NavBuildSettings settingsForMap(const NavBuildSettings& settings, const rasanet::NavMapFixes* fixes);
 
 // The triangles fed to Recast. Terrain triangles come first, then entity surfaces and generated volumes.
 struct NavInput {
@@ -64,7 +74,7 @@ struct NavInput {
     std::vector<int> triangles;                 // 3 indices each
     std::vector<uint8_t> obstacle;              // per triangle: 1 = never walkable (an excluded entity's: NPCs go around it)
     size_t terrainTriangles = 0, surfaceTriangles = 0, volumeTriangles = 0;
-    size_t steepTerrainQuads = 0, holeQuads = 0;
+    size_t steepTerrainQuads = 0, holeQuads = 0, unwalkableQuads = 0;
     size_t entitiesWithSurfaces = 0, entitiesIgnored = 0, unnamedSurfaceBones = 0, volumes = 0;
     size_t excludedEntities = 0, obstacleTriangles = 0;
     // Excluded entities' footprints: the triangles of their solid pieces (as drawn, placed in the world), each cutting the navmesh
@@ -73,6 +83,11 @@ struct NavInput {
     std::vector<float> cutRanges;               // 2 floats per cut triangle: the entity's min y, max y
     size_t cutEntities = 0;                     // excluded entities with solid pieces
     std::vector<uint64_t> excludedWithoutSolid; // excluded entities with nothing to cut (only effect pieces, or no model)
+    // Rasa.NavMesh's corrections for the map (NavBuildSettings::mapFixes): terrain left out, links, and the world rectangles (min x,
+    // min z, max x, max z) of the tiles built on the fine grid.
+    size_t terrainCutTriangles = 0;
+    std::vector<std::pair<tr::Vec3, tr::Vec3>> offMeshLinks;
+    std::vector<std::array<float, 4>> fineRects;
     tr::Bounds bounds;
     bool empty() const { return triangles.empty(); }
 };
@@ -81,8 +96,12 @@ struct NavInput {
 // never walkable (Recast area RC_NULL_AREA), and the plan of their solid pieces is cut out of the navmesh (whatever lies under or
 // on the model within its height): creatures path around them, not over them. Solid = not an effect piece (TRAdditive*, TRRefract,
 // TRWater*, TRSphBillboard, Additive / Translucent phase) and full detail (LOD 0, not swap 99) - generateCollision's rule.
+// `fixes` = Rasa.NavMesh's corrections for the map (nullptr = none). Their fine tiles are numbered on Rasa.NavMesh's own tile grid,
+// whose origin (the server's .nav origin, `gridOrigin`) need not be this input's: nullptr = taken to be the same. A map with an entry
+// also takes its terrain heights as Rasa.NavMesh reads them (serverHeight in NavMeshBuild.cpp).
 NavInput gatherNavInput(const tr::MapBundle& map, const std::vector<std::string>& entityMeshes, const tr::AssetLibrary& assets,
-                        const NavBuildSettings& settings, const std::set<uint64_t>& excluded = {});
+                        const NavBuildSettings& settings, const std::set<uint64_t>& excluded = {},
+                        const rasanet::NavMapFixes* fixes = nullptr, const tr::Vec3* gridOrigin = nullptr);
 // Whether a model has a solid piece (so excluding its entity cuts something).
 bool hasSolidPieces(const std::string& mesh, const tr::AssetLibrary& assets);
 
@@ -116,6 +135,8 @@ public:
         tr::NavMesh mesh;
         size_t tilesX = 0, tilesZ = 0, tilesWithPolys = 0, polygons = 0, underground = 0, failedTiles = 0;
         std::set<int> failedTileIndices;
+        size_t fineTiles = 0;                   // tiles on the fine grid (NavInput::fineRects)
+        size_t links = 0;                       // off-mesh links in the mesh
         size_t tilesRebuilt = 0;                // a patch: the tiles built again (the rest copied from the previous result)
         double seconds = 0;
         std::vector<std::string> log;

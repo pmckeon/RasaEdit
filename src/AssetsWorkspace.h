@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Gpu.h"
 #include "AssetPreview.h"
 #include "BlenderPanel.h"
 #include "ModelAnimations.h"
@@ -22,7 +23,7 @@ public:
     const char* dockspaceName() const override { return "AssetsDockSpace"; }
     void buildDefaultLayout(ImGuiID dockspace) override;
     void drawPanels() override;
-    void renderViewport(SDL_GPUCommandBuffer* commands) override { preview_.render(ctx_, commands); }
+    void renderViewport(gpu::CommandBuffer* commands) override { preview_.render(ctx_, commands); }
     void releaseGpuResources() { preview_.release(); }
     void onGameOpened() override;
     void showAsset(const std::string& name);         // selects it (the list re-read: new names included) and previews it

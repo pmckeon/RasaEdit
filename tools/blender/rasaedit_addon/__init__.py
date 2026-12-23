@@ -23,7 +23,7 @@ every glTF export; RasaEdit writes the .mkr).
 bl_info = {
     "name": "RasaEdit Tabula Rasa models",
     "author": "RasaEdit",
-    "version": (0, 2, 2),
+    "version": (0, 2, 3),
     "blender": (4, 2, 0),
     "location": "File > Import / Export > Tabula Rasa model (RasaEdit); 3D view sidebar > RasaEdit",
     "description": "Import and export Tabula Rasa models exchanged with RasaEdit (glTF)",
@@ -300,8 +300,23 @@ def check_scene(scene):
             continue
         if not o.data.uv_layers:
             warnings.append("%s: no UV map (its textures have nothing to follow)" % o.name)
+        skinned_mesh = deform_bone_names(o)[0] is not None
         for slot in o.material_slots:
             material = slot.material
+            if material is not None and sch is not None:
+                # The game draws a piece only with a technique of its effect for its phase and transform mode (no fallback).
+                rm_check = rasa_data(material, "rasaMaterial")
+                effect_check = rm_check.get("effect", "") if rm_check else material.get("rasaEffect", schema.DEFAULT_EFFECT)
+                phase_check = ""
+                for entry in (rm_check or {}).get("parameters", []):
+                    if len(entry) >= 3 and entry[0] == "Phase" and isinstance(entry[2], str):
+                        phase_check = entry[2]
+                problem = schema.technique_problem(sch, effect_check, phase_check, skinned_mesh)
+                if problem:
+                    warnings.append("%s / material %s (%s): not drawn in game - %s" % (o.name, material.name, effect_check, problem))
+                elif schema.casts_no_shadow(sch, effect_check, phase_check, skinned_mesh):
+                    notes.append("%s / material %s (%s): casts no shadow in game (the effect has no shadow technique for %s pieces)" %
+                                 (o.name, material.name, effect_check, "skinned" if skinned_mesh else "static"))
             if material is None:
                 notes.append("%s: an empty material slot - the default effect is used" % o.name)
             elif rasa_data(material, "rasaMaterial") is None and "rasaMaterial" in material.keys():

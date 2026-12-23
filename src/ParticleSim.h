@@ -61,6 +61,8 @@ public:
     bool worldBounds(tr::Vec3& centre, float& radius) const;
     const tr::ParticleSystem& system() const { return *system_; }
     const Mat4& world() const { return world_; }
+    // The system's frame moved (it follows a sky layer's node); object-space particles move with it, world-space ones keep where they were emitted.
+    void setWorld(const Mat4& world) { world_ = world; }
     // Appends group g's quads as world-space triangles (6 vertices per particle).
     void buildQuads(size_t group, const tr::Vec3& cameraRight, const tr::Vec3& cameraUp, std::vector<MeshVertex>& out) const;
     // Generators the simulation could not evaluate (GEOG without a model) - for the status line.

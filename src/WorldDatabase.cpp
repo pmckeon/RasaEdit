@@ -99,6 +99,7 @@ const char* spawnAnimationName(int32_t animType) {
         case 0: return "none";
         case 1: return "hostile dropship";
         case 2: return "friendly dropship";
+        case 3: return "from orbit";
         default: return "unknown";
     }
 }
@@ -112,6 +113,7 @@ const char* controlPointLinkKindName(int32_t kind) {
         case 5: return "Boss";
         case 6: return "Clan lockbox";
         case 7: return "Service NPC pool";
+        case 8: return "Force field";
         default: return "unknown";
     }
 }
@@ -243,6 +245,7 @@ void WorldDatabase::loadCreatures() {
     vendorItems_.clear();
     barks_.clear();
     scales_.clear();
+    tints_.clear();
     itemTemplates_.clear();
     creatureBattlecries_.clear();
     classBattlecries_.clear();
@@ -322,6 +325,28 @@ void WorldDatabase::loadCreatures() {
         for (auto& [id, c] : creatures_)
             if (const auto it = scales_.find(id); it != scales_.end() && it->second > 0) c.scale = float(it->second);
     }
+    if (hasTable("creature_tint") && requireColumns("creature_tint", {"id", "hue", "hue2"})) {
+        Statement s(db_, "SELECT id, hue, hue2 FROM creature_tint");
+        while (s.step()) {
+            TintRow t;
+            t.hasHue = !s.isNull(1);
+            if (t.hasHue) t.hue = uint32_t(s.integer(1));
+            t.hasHue2 = !s.isNull(2);
+            if (t.hasHue2) t.hue2 = uint32_t(s.integer(2));
+            tints_[s.int32(0)] = t;
+        }
+        auto apply = [&](Creature& c) {
+            const auto it = tints_.find(c.id);
+            if (it == tints_.end()) return;
+            c.hasTint = true;
+            c.tintHasHue = it->second.hasHue;
+            c.tintHue = it->second.hue;
+            c.tintHasHue2 = it->second.hasHue2;
+            c.tintHue2 = it->second.hue2;
+        };
+        for (Creature& c : creatureList_) apply(c);
+        for (auto& [id, c] : creatures_) apply(c);
+    }
     if (requireColumns("creature_appearance", {"id", "slot_id", "class_id", "color"})) {
         Statement s(db_, "SELECT id, slot_id, class_id, color FROM creature_appearance ORDER BY id, slot_id");
         while (s.step()) appearances_[s.int32(0)].push_back(AppearanceSlot{s.int32(1), s.int32(2), uint32_t(s.integer(3))});
@@ -350,6 +375,7 @@ void WorldDatabase::loadCreatures() {
 }
 
 void WorldDatabase::loadGlobals() {
+    maps_.clear();                    // reload() runs this again (after migrations): the rows were appended a second time
     if (requireColumns("map_info", {"map_context_id", "map_name", "map_version", "base_region"})) {
         Statement s(db_, "SELECT map_context_id, map_name, map_version, base_region FROM map_info ORDER BY map_name");
         while (s.step()) maps_.push_back(MapInfo{s.int32(0), s.text(1), s.int32(2), s.int32(3)});
@@ -461,6 +487,10 @@ bool sameCreatureDefinition(const CreatureDefinition& a, const CreatureDefinitio
     if (a.vendorItems != b.vendorItems) return false;
     if (a.barks != b.barks) return false;
     if (a.hasScale != b.hasScale || (a.hasScale && a.scale != b.scale)) return false;
+    if (a.hasTint != b.hasTint ||
+        (a.hasTint && (a.tintHasHue != b.tintHasHue || (a.tintHasHue && a.tintHue != b.tintHue) || a.tintHasHue2 != b.tintHasHue2 ||
+                       (a.tintHasHue2 && a.tintHue2 != b.tintHue2))))
+        return false;
     if (a.hasBattlecry != b.hasBattlecry || (a.hasBattlecry && a.battlecryPackage != b.battlecryPackage)) return false;
     if (a.appearance.size() != b.appearance.size()) return false;
     for (size_t k = 0; k < a.appearance.size(); ++k)
@@ -704,6 +734,13 @@ std::vector<CreatureDefinition> WorldDatabase::creatureDefinitions() const {
         if (const auto it = vendorItems_.find(c.id); it != vendorItems_.end()) d.vendorItems = it->second;
         if (const auto it = barks_.find(c.id); it != barks_.end()) d.barks = it->second;
         if (const auto it = scales_.find(c.id); it != scales_.end()) { d.hasScale = true; d.scale = it->second; }
+        if (const auto it = tints_.find(c.id); it != tints_.end()) {
+            d.hasTint = true;
+            d.tintHasHue = it->second.hasHue;
+            d.tintHue = it->second.hue;
+            d.tintHasHue2 = it->second.hasHue2;
+            d.tintHue2 = it->second.hue2;
+        }
         if (const auto it = creatureBattlecries_.find(c.id); it != creatureBattlecries_.end()) { d.hasBattlecry = true; d.battlecryPackage = it->second; }
         out.push_back(std::move(d));
     }
@@ -899,6 +936,27 @@ bool WorldDatabase::saveCreatures(const std::vector<CreatureDefinition>& saved, 
                     ++(hadScale ? summary.updated : summary.inserted);
                 } else if (!d.hasScale && hadScale) {
                     Statement s(db_, "DELETE FROM creature_scale WHERE id = ?1");
+                    s.bindInt(1, c.id);
+                    s.run(db_);
+                    ++summary.deleted;
+                }
+            }
+            // creature_tint (key: id): a row while the creature has one; hue / hue2 NULL where unset.
+            if (hasTable("creature_tint")) {
+                const bool hadTint = b && b->hasTint;
+                const bool tintChanged = d.hasTint && hadTint &&
+                                         (b->tintHasHue != d.tintHasHue || (d.tintHasHue && b->tintHue != d.tintHue) ||
+                                          b->tintHasHue2 != d.tintHasHue2 || (d.tintHasHue2 && b->tintHue2 != d.tintHue2));
+                if (d.hasTint && (!hadTint || tintChanged)) {
+                    Statement s(db_, hadTint ? "UPDATE creature_tint SET hue = ?2, hue2 = ?3 WHERE id = ?1"
+                                             : "INSERT INTO creature_tint (id, hue, hue2) VALUES (?1, ?2, ?3)");
+                    s.bindInt(1, c.id);
+                    if (d.tintHasHue) s.bindInt(2, int64_t(d.tintHue)); else s.bindNull(2);
+                    if (d.tintHasHue2) s.bindInt(3, int64_t(d.tintHue2)); else s.bindNull(3);
+                    s.run(db_);
+                    ++(hadTint ? summary.updated : summary.inserted);
+                } else if (!d.hasTint && hadTint) {
+                    Statement s(db_, "DELETE FROM creature_tint WHERE id = ?1");
                     s.bindInt(1, c.id);
                     s.run(db_);
                     ++summary.deleted;
@@ -1185,8 +1243,9 @@ WorldContent WorldDatabase::loadMap(int32_t mapContextId) {
     if (hasTable("world_destructible") &&
         requireColumns("world_destructible", {"id", "map_context_id", "class_id", "pos_x", "pos_y", "pos_z", "rotation", "hit_points", "creature_id",
                                               "creature_count", "side", "comment"})) {
-        Statement s(db_, "SELECT id, class_id, map_context_id, pos_x, pos_y, pos_z, rotation, comment, hit_points, creature_id, creature_count, side "
-                         "FROM world_destructible WHERE map_context_id = ?1 ORDER BY id");
+        const bool sealed = hasColumn("world_destructible", "sealed");
+        Statement s(db_, std::string("SELECT id, class_id, map_context_id, pos_x, pos_y, pos_z, rotation, comment, hit_points, creature_id, creature_count, side, ") +
+                             (sealed ? "sealed" : "0") + " FROM world_destructible WHERE map_context_id = ?1 ORDER BY id");
         s.bindInt(1, mapContextId);
         while (s.step()) {
             PlacedObject o{ObjectKind::WorldDestructible, s.integer(0), s.int32(1), s.int32(2), s.vec3(3), s.real(6), s.text(7)};
@@ -1195,6 +1254,7 @@ WorldContent WorldDatabase::loadMap(int32_t mapContextId) {
             d.creatureId = s.integer(9);
             d.creatureCount = s.integer(10);
             d.side = s.integer(11);
+            d.sealed = s.integer(12) != 0;
             content.objects.push_back(o);
         }
     }
@@ -1279,7 +1339,9 @@ WorldContent WorldDatabase::loadMap(int32_t mapContextId) {
     // NPC squads (Rasa.NET upstream ec5d1916): every type, this map's paths, their points and this map's spawns. run / engage_range /
     // arrival came in later migrations than the tables.
     if (hasTable("npc_squad_type") && requireColumns("npc_squad_type", {"id", "name", "formation", "spacing", "engage_range"})) {
-        Statement s(db_, "SELECT id, name, formation, spacing, engage_range FROM npc_squad_type ORDER BY id");
+        const bool tether = hasColumn("npc_squad_type", "tether"), bystander = hasColumn("npc_squad_type", "leader_bystander");
+        Statement s(db_, std::string("SELECT id, name, formation, spacing, engage_range, ") + (tether ? "tether" : "0") + ", " +
+                             (bystander ? "leader_bystander" : "0") + " FROM npc_squad_type ORDER BY id");
         while (s.step()) {
             SquadType t;
             t.id = s.integer(0);
@@ -1287,6 +1349,8 @@ WorldContent WorldDatabase::loadMap(int32_t mapContextId) {
             t.formation = s.int32(2);
             t.spacing = s.real(3);
             t.engageRange = s.real(4);
+            t.tether = s.real(5);
+            t.leaderBystander = s.integer(6) != 0;
             content.squadTypes.push_back(t);
         }
         if (hasTable("npc_squad_member") && requireColumns("npc_squad_member", {"type_id", "slot", "creature_id", "min_count", "max_count"})) {
@@ -1380,7 +1444,8 @@ bool sameMembers(const SquadType& a, const SquadType& b) {
     return true;
 }
 bool sameTypeRow(const SquadType& a, const SquadType& b) {
-    return a.id == b.id && a.name == b.name && a.formation == b.formation && a.spacing == b.spacing && a.engageRange == b.engageRange;
+    return a.id == b.id && a.name == b.name && a.formation == b.formation && a.spacing == b.spacing && a.engageRange == b.engageRange &&
+           a.tether == b.tether && a.leaderBystander == b.leaderBystander;
 }
 bool same(const SquadPath& a, const SquadPath& b) { return a.id == b.id && a.name == b.name && a.mode == b.mode; }
 bool same(const SquadPathPoint& a, const SquadPathPoint& b) {
@@ -1402,7 +1467,7 @@ bool same(const UsableSettings& a, const UsableSettings& b) {
            a.actionArg == b.actionArg;
 }
 bool same(const DestructibleSettings& a, const DestructibleSettings& b) {
-    return a.hitPoints == b.hitPoints && a.creatureId == b.creatureId && a.creatureCount == b.creatureCount && a.side == b.side;
+    return a.hitPoints == b.hitPoints && a.creatureId == b.creatureId && a.creatureCount == b.creatureCount && a.side == b.side && a.sealed == b.sealed;
 }
 bool same(const ContainerSettings& a, const ContainerSettings& b) {
     if (a.lootProfileKey != b.lootProfileKey || a.cipherLevel != b.cipherLevel || a.resetSeconds != b.resetSeconds || a.items.size() != b.items.size())
@@ -2154,6 +2219,8 @@ bool WorldDatabase::save(const WorldContent& saved, const WorldContent& edited, 
                         columns.push_back(c);
                 if (o.kind == ObjectKind::WorldDestructible)
                     for (const char* c : {"hit_points", "creature_id", "creature_count", "side"}) columns.push_back(c);
+                const bool sealedColumn = o.kind == ObjectKind::WorldDestructible && hasColumn("world_destructible", "sealed");
+                if (sealedColumn) columns.push_back("sealed");
                 std::string sql;
                 if (o.id == 0) {
                     std::string names, values;
@@ -2187,6 +2254,7 @@ bool WorldDatabase::save(const WorldContent& saved, const WorldContent& edited, 
                 if (o.kind == ObjectKind::WorldDestructible) {
                     const DestructibleSettings& d = o.destructible;
                     for (int64_t v : {d.hitPoints, d.creatureId, d.creatureCount, d.side}) s.bindInt(n++, v);
+                    if (sealedColumn) s.bindInt(n++, d.sealed ? 1 : 0);
                 }
                 if (o.id != 0) s.bindInt(n, o.id);
                 s.run(db_);
@@ -2259,13 +2327,21 @@ bool WorldDatabase::save(const WorldContent& saved, const WorldContent& edited, 
                 const bool rowSame = before && sameTypeRow(*before, t), membersSame = before && sameMembers(*before, t);
                 if (rowSame && membersSame) continue;
                 if (!rowSame) {
-                    Statement s(db_, before ? "UPDATE npc_squad_type SET name = ?2, formation = ?3, spacing = ?4, engage_range = ?5 WHERE id = ?1"
-                                            : "INSERT INTO npc_squad_type (id, name, formation, spacing, engage_range) VALUES (?1, ?2, ?3, ?4, ?5)");
+                    // tether / leader_bystander (development ac4ad95f) only where the columns exist.
+                    const bool tether = hasColumn("npc_squad_type", "tether"), bystander = hasColumn("npc_squad_type", "leader_bystander");
+                    const std::string extraSet = std::string(tether ? ", tether = ?6" : "") + (bystander ? ", leader_bystander = ?7" : "");
+                    const std::string extraNames = std::string(tether ? ", tether" : "") + (bystander ? ", leader_bystander" : "");
+                    const std::string extraValues = std::string(tether ? ", ?6" : "") + (bystander ? ", ?7" : "");
+                    Statement s(db_, before ? "UPDATE npc_squad_type SET name = ?2, formation = ?3, spacing = ?4, engage_range = ?5" + extraSet + " WHERE id = ?1"
+                                            : "INSERT INTO npc_squad_type (id, name, formation, spacing, engage_range" + extraNames +
+                                                  ") VALUES (?1, ?2, ?3, ?4, ?5" + extraValues + ")");
                     s.bindInt(1, t.id);
                     s.bindText(2, t.name);
                     s.bindInt(3, t.formation);
                     s.bindReal(4, t.spacing);
                     s.bindReal(5, t.engageRange);
+                    if (tether) s.bindReal(6, t.tether);
+                    if (bystander) s.bindInt(7, t.leaderBystander ? 1 : 0);
                     s.run(db_);
                 }
                 if (!membersSame) {

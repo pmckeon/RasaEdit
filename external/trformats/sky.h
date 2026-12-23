@@ -113,9 +113,14 @@ struct PlacedLight {
     bool isStatic = true;
     // RenderMode (lights.xml / .ltmp: 1 in 5,309 map lights, 2 in 575, 0 in 8). Mode 1 lights are deferred only: in the fountain
     // trace (tabula_rasa.2.trace) the forward-drawn rocks 1105 / 1106, 7.5 m inside Light_31's 10 m range (mode 1), were drawn with
-    // no point light although their pass allows one - so mode-1 lights do not light forward pieces. Modes 0 / 2 are taken as
-    // forward too (UNVERIFIED).
+    // no point light although their pass allows one - so mode-1 lights do not light forward pieces. The modes are the 2007 PDB's
+    // TRasa::Light::RenderMode: 0 kRenderMode_Legacy (forward / fallback only), 1 kRenderMode_Deferred, 2 kRenderMode_All, 3 None
+    // (LightMaster::SubmitToDisplayList takes a light in a deferred frame only at 1 / 2). Which forward pieces a mode 0 / 2 light
+    // reaches: TRasa::LightTriage (traced 2026-11-04) - point lights only, at most 3 a body by Priority then distance.
     uint32_t renderMode = 1;
+    // Priority (TRasa::Light m_priority, the constructor's 1.0): orders only the forward triage (LightTriage::AddLegacyLight /
+    // LegacyDataCmp: higher first, then nearer). Map points: 1.0 x 4,496, 0.5 x 106, 2.0 x 60.
+    float priority = 1.0f;
     // Shadows (tabula_rasa.exe FUN_00809bf0 / FUN_00809690 and the lights' shadow variants, traced 2026-10-17): visibility =
     // 1 - ShadowOpacity x occlusion; g_ShadowSoftness = ShadowSoftness; map sizes by ShadowQuality (FUN_00808b70, see CLAUDE.md).
     uint32_t shadowQuality = 0;
@@ -129,6 +134,7 @@ struct PlacedLight {
     float range = 10;
     float falloffPercent = 1;
     Quat worldOrientation;            // WorldOrientation (spot / plane), else LocalOrientation (point lights), x y z w
+    bool hasWorldOrientation = false; // WorldOrientation given (the light's world node, node 3 - LightImplSpot::SetWorldOrientation)
     Quat localOrientation;            // LocalOrientation alone: the light's child-node rotation (templates on contact points)
     std::string globeMap;             // GlobeMapFile: a cube map the light projects around itself ("" = none)
     float coneAngle = 45;             // spot, degrees
@@ -150,15 +156,19 @@ struct PlacedLight {
 // modifier sets a light property, replacing it (slot 28 of each modifier class):
 //   Intensity = Intensity1 + w (Intensity2 - Intensity1); Color = lerp(Color1, Color2, w) (endpoint order by analogy);
 //   LocalOrientation = rotation about RotationAxis by clamp(w 2 pi, 0, 2 pi); Offset = lerp(Offset1, Offset2, w)
-//   (UNVERIFIED endpoint order). LightID 0 is skipped (FUN_007df550). Range / cone / penumbra / back-colour modifiers
-//   exist in the exe but are not read here.
+//   (UNVERIFIED endpoint order). LightID 0 is skipped (FUN_007df550). Also read (2007 build with its PDB, 2026-11-01; no shipped
+//   lights.xml or .ltmp uses them): ConeAngleModifier / PenumbraAngleModifier (properties Angle1 / Angle2; Execute = Angle1 +
+//   w (Angle2 - Angle1) into ConeAngle / PenumbraAngle) and BackColorModifier (registered as a subclass of ColorModifier -
+//   RegisterInheritance in _register_class_BackColorModifier, no properties of its own - so Color1 / Color2 and ColorModifier's
+//   lerp, hooked to the light's colour property "BackColor").
 struct LightModifierTrack {
-    enum class Kind : uint8_t { Intensity, Color, Rotation, Position, Range, Other };
+    enum class Kind : uint8_t { Intensity, Color, Rotation, Position, Range, ConeAngle, PenumbraAngle, BackColor, Other };
     Kind kind = Kind::Other;
     bool enabled = true;
     float intensity1 = 0, intensity2 = 0;
     float range1 = 0, range2 = 0;     // RangeModifier: Range = Range1 + w (Range2 - Range1) (FUN_00458ce0, bound to "Range" by FUN_00458c10)
-    Vec3 colour1, colour2;
+    float angle1 = 0, angle2 = 0;     // ConeAngleModifier / PenumbraAngleModifier: Angle1 / Angle2, degrees as the light stores them
+    Vec3 colour1, colour2;            // ColorModifier and BackColorModifier
     Vec3 axis{0, 1, 0};
     Vec3 offset1, offset2;
     std::vector<std::pair<float, float>> keys;    // (time in seconds, weight), in file order

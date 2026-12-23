@@ -114,8 +114,12 @@ void AnimationLinkFinder::indexModels(tr::AssetLibrary& assets, double budgetMs)
         const std::string& name = modelQueue_[modelCursor_++];
         // The `anim` property only (the .anm a model plays); same-named files are not a link.
         try {
-            for (const tr::GeoProperty& p : tr::readGeo(assets.read(name)).properties)
-                if (lower(p.key) == "anim" && !p.value.empty()) animProperty_[lower(p.value)].push_back(name);
+            // "<animation>[,<marker file>]" (animPropertyAnimation); only the header is read (properties come before the pieces).
+            for (const tr::GeoProperty& p : tr::readGeoHeader(assets.read(name)).properties)
+                if (lower(p.key) == "anim") {
+                    const std::string animation = lower(animPropertyAnimation(p.value));
+                    if (!animation.empty()) animProperty_[animation].push_back(name);
+                }
         } catch (const std::exception&) {
         }
         if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() > budgetMs) return;

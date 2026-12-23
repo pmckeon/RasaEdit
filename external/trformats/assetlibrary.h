@@ -27,6 +27,15 @@
 
 namespace tr {
 
+// The archive table's lock: std::shared_mutex, except when built for Windows XP (_WIN32_WINNT below Vista: OpenRasa's XP build, MSVC v141),
+// whose std::shared_mutex calls the Vista SRW lock functions directly and would keep the program from starting there;
+// std::shared_timed_mutex is built on std::mutex / std::condition_variable, which have XP fallbacks.
+#if defined(_WIN32) && defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0600
+using SharedMutex = std::shared_timed_mutex;
+#else
+using SharedMutex = std::shared_mutex;
+#endif
+
 // Minimal reader for the client's INI-style .cfg files: [Section], key = "value", '#' comments.
 class ConfigFile {
 public:
@@ -49,6 +58,8 @@ private:
 // Texture03 but not Mesh10; AAA_RasaEdit39 beats every stock key.
 std::vector<std::string> configKeyOrder(const std::vector<std::string>& keys);
 uint32_t configKeyHash(const std::string& key);
+// The bucket a key falls in once the section holds keyCount distinct keys (buckets come out in index order).
+uint32_t configKeyBucket(const std::string& key, size_t keyCount);
 
 struct AssetLocation {
     bool inArchive = false;
@@ -102,6 +113,7 @@ public:
     // Maps.
     std::vector<std::string> mapNames() const;                       // folder names under the Maps directory
     std::string mapFolder(const std::string& mapName) const;         // "" if absent; case-insensitive
+    std::string mapsDirectory() const;                                // the [Paths] Maps folder ("" if none) - where a new map goes
     std::string terrainArchivePath(const std::string& mapName) const; // "" for interior-only maps
     std::string radarArchivePath(const std::string& mapName) const;   // "" if absent
     std::string gameDataPath() const;                                 // [Data] GameData, absolute
@@ -123,7 +135,7 @@ private:
     std::vector<LooseDirectory> loose_;
     std::unordered_map<std::string, AssetLocation> index_;          // lower-case name -> location
     std::vector<std::string> warnings_;
-    mutable std::shared_mutex mountMutex_;                           // archives_ / index_: shared by reads, exclusive while rewriting
+    mutable SharedMutex mountMutex_;                                 // archives_ / index_: shared by reads, exclusive while rewriting
     mutable std::mutex overridesMutex_;
     std::unordered_map<std::string, std::pair<std::string, Bytes>> overrides_;   // lower-case name -> (name, data)
 };

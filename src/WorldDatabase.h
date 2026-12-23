@@ -43,7 +43,7 @@ struct SpawnSlot {
 };
 
 // spawnpool. mode: 0 automatic, 1 control point, 2 scripted. animType: 0 none, 1 hostile (Bane)
-// dropship, 2 friendly dropship.
+// dropship, 2 friendly dropship, 3 down from orbit (each creature plays its class's birth; Rasa.NET SpawnPoolManager.AnimFromOrbit).
 struct SpawnPool {
     int64_t id = 0;
     int32_t mode = 0;
@@ -127,6 +127,9 @@ struct SquadType {
     int32_t formation = 0;                // 0 wedge, 1 column, 2 line
     double spacing = 3;                   // metres; 0 = 3 (NpcSquads.DefaultSpacing)
     double engageRange = 0;               // metres; 0 = each creature's own aggro range
+    // (development ac4ad95f; NOT NULL, default 0 - written only where the columns exist)
+    double tether = 0;                    // how far from its leader a member goes in a fight, metres; 0 = no tether (leashed from home)
+    bool leaderBystander = false;         // the leader takes up no fight and stands while the members fight by him (NpcSquads)
     std::vector<SquadMember> members;     // sorted by slot
 };
 struct SquadPath {
@@ -182,6 +185,14 @@ struct Creature {
     // creature_scale (Rasa.NET upstream CreatureScaleEntry, ec5d1916): the size of its body as a factor of its model's; the client
     // sizes the model with it (Recv_BodyAttributes scale, body.SetScale) and plays its walk at 1 / scale of its speed. 1 without a row.
     float scale = 1.0f;
+    // creature_tint (Rasa.NET upstream CreatureTintEntry, development f9130175): the row's own body tints, sent as BodyAttributes hue /
+    // hue2 (Creature.TintAtSpawn). hasTint false = no row: Rasa.NET gives a FRIENDLY creature none and any other two random colours.
+    // A row with no hue = no tint (the model's stock colours); hue2 unset = the hue again. Colours ABGR as creature_appearance.color.
+    bool hasTint = false;
+    bool tintHasHue = false;
+    uint32_t tintHue = 0;
+    bool tintHasHue2 = false;
+    uint32_t tintHue2 = 0;
 };
 int32_t creatureAction(const Creature& creature, int index);   // index 0-7
 int32_t& creatureAction(Creature& creature, int index);
@@ -314,6 +325,9 @@ struct DestructibleSettings {
     int64_t creatureId = 0;              // a creature spawner's creature (creature.id)
     int64_t creatureCount = 0;           // how many come out at a time
     int64_t side = 0;                    // a force field's side: 0 the class's default (Bane's), 1 AFS, 2 Bane
+    // A force field players cannot shoot down; a mission's TakeDownField action takes it down for good in one copy of the map (a squad's
+    // instance). Nothing for a row that is no force field. (development ac4ad95f; written only where the column exists)
+    bool sealed = false;
 };
 
 // control_point columns beyond the common ones (Rasa.NET ControlPointEntry; both NOT NULL): the client's entity id of the point's
@@ -418,6 +432,12 @@ struct CreatureDefinition {
     // (Rasa.NET: earlier migrations' preloaders insert creature by its entity's columns).
     bool hasScale = false;
     double scale = 1.0;
+    // creature_tint (f9130175): as Creature::hasTint / tintHue... (only where the table exists).
+    bool hasTint = false;
+    bool tintHasHue = false;
+    uint32_t tintHue = 0;
+    bool tintHasHue2 = false;
+    uint32_t tintHue2 = 0;
 };
 
 struct ItemTemplateInfo {                            // itemtemplate + itemtemplate_itemclass (read-only)
@@ -650,6 +670,8 @@ private:
     std::unordered_map<int32_t, std::vector<int32_t>> vendorItems_;
     std::unordered_map<int32_t, std::vector<int32_t>> barks_;               // npc_bark: creature id -> bark ids, ascending
     std::unordered_map<int32_t, double> scales_;                            // creature_scale: creature id -> scale
+    struct TintRow { bool hasHue = false; uint32_t hue = 0; bool hasHue2 = false; uint32_t hue2 = 0; };
+    std::unordered_map<int32_t, TintRow> tints_;                            // creature_tint: creature id -> its row
     std::unordered_map<int32_t, ItemTemplateInfo> itemTemplates_;
     std::unordered_map<int32_t, int32_t> creatureBattlecries_;              // creature_battlecry scope 2: creature id -> package
     std::map<int32_t, int32_t> classBattlecries_;                            // scope 1: class id -> package

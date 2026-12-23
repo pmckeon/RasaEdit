@@ -1,3 +1,4 @@
+#include "Gpu.h"
 #include "Editor.h"
 #include "Version.h"
 
@@ -5,14 +6,15 @@
 
 #include <cstdlib>   // DockBuilderGetNode
 
-Editor::Editor(SDL_Window* window, SDL_GPUDevice* device)
+Editor::Editor(SDL_Window* window, gpu::Device* device)
     : context_(std::make_unique<EditorContext>(window, device)),
       client_(std::make_unique<ClientWorkspace>(*context_)),
       ui_(std::make_unique<UiWorkspace>(*context_)),
       text_(std::make_unique<TextWorkspace>(*context_)),
       server_(std::make_unique<ServerWorkspace>(*context_)),
       assets_(std::make_unique<AssetsWorkspace>(*context_)),
-      navmesh_(std::make_unique<NavMeshWorkspace>(*context_)) {
+      navmesh_(std::make_unique<NavMeshWorkspace>(*context_)),
+      newMap_(std::make_unique<NewMapDialog>(*context_, *server_)) {
     context_->textWorkspace = text_.get();
     const std::string workspace = context_->setting("workspace");
     active_ = workspace == "client"   ? static_cast<Workspace*>(client_.get())
@@ -104,9 +106,15 @@ void Editor::drawUi() {
         text_->showEntry(context_->showTextModule, context_->showTextId);
         context_->showTextModule.clear();
     }
+    if (context_->showCyrillicFont) {                   // "Cyrillic letters..." from the Text workspace
+        setActive(ui_.get());
+        ui_->openCyrillicDialog();
+        context_->showCyrillicFont = false;
+    }
     active_->beginFrame();
     active_->handleShortcuts();
     drawMenuBar();
+    newMap_->draw();
     drawUnsavedPrompt();
     const ImGuiID dockspace = ImGui::GetID(active_->dockspaceName());
     if (resetLayout_ || ImGui::DockBuilderGetNode(dockspace) == nullptr) active_->buildDefaultLayout(dockspace);   // first use, or View > Reset
@@ -153,6 +161,9 @@ void Editor::drawMenuBar() {
         if (ImGui::MenuItem("Open Server Database...")) server_->showDatabaseDialog();
         if (ImGui::MenuItem("Connect to MySQL Database...")) server_->showMySqlDialog();
         ImGui::SeparatorText("Client");
+        if (ImGui::MenuItem("New Map...", nullptr, false, context_->assets && context_->gameData)) newMap_->open();
+        ImGui::SetItemTooltip("A new, empty map: terrain from a height map or flat, the client's tables (in RasaEdit's text patch) and,\n"
+                              "with a World database open, its map_info row.");
         if (ImGui::MenuItem("Save Map Changes", nullptr, false, client_->hasUnsavedChanges())) client_->saveMap();
         if (ImGui::MenuItem("Save UI Layout", nullptr, false, ui_->hasUnsavedChanges())) ui_->saveChanges();
         if (ImGui::MenuItem("Save Text Changes", nullptr, false, text_->hasUnsavedChanges())) text_->saveChanges();
@@ -217,11 +228,12 @@ void Editor::drawMenuBar() {
     ImGui::EndMainMenuBar();
 }
 
-void Editor::renderViewport(SDL_GPUCommandBuffer* commands) { active_->renderViewport(commands); }
+void Editor::renderViewport(gpu::CommandBuffer* commands) { active_->renderViewport(commands); }
 
 void Editor::releaseGpuResources() {
     ui_->releaseGpuResources();
     assets_->releaseGpuResources();
+    client_->releaseGpuResources();
     context_->releaseGpuResources();
 }
 

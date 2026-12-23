@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Gpu.h"
 #include "UiCanvas.h"
 #include "UiSchema.h"
 #include "Workspace.h"
@@ -30,7 +31,7 @@ public:
     void buildDefaultLayout(ImGuiID dockspace) override;
     void beginFrame() override;
     void drawPanels() override;
-    void renderViewport(SDL_GPUCommandBuffer*) override {}
+    void renderViewport(gpu::CommandBuffer*) override {}
     void onGameOpened() override;
     void releaseGpuResources();
     bool hasUnsavedChanges() const override { return doc_ && doc_->modified(); }
@@ -81,6 +82,12 @@ public:
     std::string addDefinitionChild(tr::UiSection section, const std::vector<int32_t>& parent);    // a FontRange, a track's frame
     std::string removeDefinitionChild(tr::UiSection section, const std::vector<int32_t>& path);
     std::string addAnimationTrack(size_t index, const std::string& track);
+    // Cyrillic letters (U+0400 - U+052F), which the game's own fonts lack: every font whose other-script range (MS UI Gothic, whose
+    // Cyrillic is as wide as its kanji) draws them gets a range of their own in this face, styled like the font's Latin letters and sized
+    // so that no line grows taller. "" puts the ranges back together. One undo step; returns the refusal, `changed` the number of fonts.
+    std::string setCyrillicFace(const std::string& face, size_t& changed);
+    std::string cyrillicFace() const;                       // the face set by it ("" = none; "(mixed)" when the fonts differ)
+    void openCyrillicDialog() { openCyrillic_ = true; }
     std::string definitionId(tr::UiSection section, size_t index) const;
     struct Reference {
         bool templates = false;
@@ -141,6 +148,7 @@ private:
     void drawColourSwatch(const float rgba[4]);
     void drawTextureSample(size_t index);
     void drawFontSample(size_t index);
+    void drawCyrillicDialog();
     void drawAnimationSample(size_t index);
     void showSample(const std::string& key);   // the sample texture, once it holds `key`, fitted to the panel's width
     void validateNow();
@@ -186,7 +194,7 @@ private:
     bool revealSelection_ = false;          // open the tree down to the selection and scroll to it, once
     std::vector<uint8_t> rgba_;
     std::vector<UiCanvas::DrawnWidget> drawn_;
-    SDL_GPUTexture* texture_ = nullptr;
+    gpu::Texture* texture_ = nullptr;
     int zoom_ = 0;                          // 0 fit, 1 50 %, 2 100 %, 3 200 %, 4 zoomScale_ (Ctrl + wheel)
     float zoomScale_ = 1.0f;                // screen pixels per canvas pixel for zoom_ 4
     ImVec2 canvasScroll_{};                 // set before the canvas's next frame after a wheel zoom, so the point under the cursor stays
@@ -225,7 +233,7 @@ private:
     tr::UiSection referencesSection_ = tr::UiSection::Widgets;
     std::string referencesId_;
     std::string previewWanted_, previewLoaded_;
-    SDL_GPUTexture* previewTexture_ = nullptr;
+    gpu::Texture* previewTexture_ = nullptr;
     int32_t previewWidth_ = 0, previewHeight_ = 0;
     bool regionDragging_ = false;
     ImVec2 regionDragStart_{};
@@ -247,8 +255,11 @@ private:
     UiCanvas sampleCanvas_;
     SampleRequest sampleWanted_;
     std::string sampleLoaded_;
-    SDL_GPUTexture* sampleTexture_ = nullptr;
+    gpu::Texture* sampleTexture_ = nullptr;
     int32_t sampleWidth_ = 0, sampleHeight_ = 0;
+    bool openCyrillic_ = false;
+    int cyrillicChoice_ = 0;
+    std::string cyrillicError_;
     char fontSampleText_[256] = "The quick brown fox jumps over the lazy dog. 0123456789";
     int sampleScale_ = 1;                   // 0: 1280 x 960 (1 pixel per unit), 1: 1080 lines (1.125), 2: 1440 lines (1.5)
     bool animPlaying_ = true;

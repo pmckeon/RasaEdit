@@ -42,7 +42,7 @@ public:
     // own-animation index is being built. Call after select, again when the list grows.
     void setAnimationModels(EditorContext& ctx, const std::vector<ModelUse>& models, bool stillLooking);
     void draw(EditorContext& ctx);                                // inside the details child window
-    void render(EditorContext& ctx, SDL_GPUCommandBuffer* commands);   // records the model preview (after draw)
+    void render(EditorContext& ctx, gpu::CommandBuffer* commands);   // records the model preview (after draw)
     void release();                                               // GPU and audio resources (game closed / shutdown)
     const std::string& name() const { return name_; }
     const std::string& summary() const { return summary_; }
@@ -128,10 +128,10 @@ private:
     SoundPlayer packageSound_;
 
     // Texture: decoded top level and the texture shown.
-    SDL_GPUDevice* device_ = nullptr;
+    gpu::Device* device_ = nullptr;
     std::vector<tr::Rgba8> pixels_;
     uint32_t textureWidth_ = 0, textureHeight_ = 0;
-    SDL_GPUTexture* texture_ = nullptr;
+    gpu::Texture* texture_ = nullptr;
     int textureMode_ = 0;                     // 0 colour over checkerboard, 1 colour opaque, 2 alpha
     float textureZoom_ = 0;                   // 0 = fit
 
@@ -159,5 +159,5 @@ private:
     bool moviePlaying_ = false, movieMuted_ = false;
     std::vector<uint8_t> movieRgba_;
     bool movieChanged_ = false;
-    SDL_GPUTexture* movieTexture_ = nullptr;
+    gpu::Texture* movieTexture_ = nullptr;
 };

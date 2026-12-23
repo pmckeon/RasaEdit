@@ -73,21 +73,40 @@ void TextWorkspace::onGameOpened() {
     redo_.clear();
     version_ = savedVersion_ = 0;
     languages_.clear();
+    language_.clear();
     missionReferences_.clear();
     if (!ctx_.gameData) return;
+    scanLanguages();
+    buildMissionReferences();
+}
+
+void TextWorkspace::scanLanguages() {
     std::set<std::string> found;
-    for (const std::string& name : ctx_.gameData->moduleNames()) {
-        if (name.compare(0, std::strlen(kPrefix), kPrefix) != 0) continue;
+    const auto add = [&](const std::string& name) {
+        if (name.compare(0, std::strlen(kPrefix), kPrefix) != 0) return;
         const std::string rest = name.substr(std::strlen(kPrefix));
         const size_t dot = rest.find('.');
         if (dot != std::string::npos) found.insert(rest.substr(0, dot));
-    }
+    };
+    if (ctx_.gameData)
+        for (const std::string& name : ctx_.gameData->moduleNames()) add(name);
+    for (const auto& e : edited_) add(e.first);          // a language made and not saved yet
     languages_.assign(found.begin(), found.end());
-    std::string language = ctx_.setting("textLanguage", "english");
+    std::string language = language_.empty() ? ctx_.setting("textLanguage", "english") : language_;
     if (!found.count(language)) language = found.count("english") ? "english" : (languages_.empty() ? "" : languages_.front());
-    language_.clear();
     setLanguage(language);
-    buildMissionReferences();
+}
+
+std::set<std::string> TextWorkspace::languageModuleNames(const std::string& language) const {
+    std::set<std::string> names;
+    const std::string prefix = std::string(kPrefix) + language + ".";
+    const auto add = [&](const std::string& name) {
+        if (name.compare(0, prefix.size(), prefix) == 0 && name.find('.', prefix.size()) == std::string::npos) names.insert(name);
+    };
+    if (ctx_.gameData)
+        for (const std::string& name : ctx_.gameData->moduleNames()) add(name);
+    for (const auto& e : edited_) add(e.first);
+    return names;
 }
 
 void TextWorkspace::setLanguage(const std::string& language) {
@@ -107,8 +126,7 @@ void TextWorkspace::scanModules() {
     modules_.clear();
     if (!ctx_.gameData) return;
     const std::string prefix = std::string(kPrefix) + language_ + ".";
-    for (const std::string& name : ctx_.gameData->moduleNames()) {
-        if (name.compare(0, prefix.size(), prefix) != 0 || name.find('.', prefix.size()) != std::string::npos) continue;
+    for (const std::string& name : languageModuleNames(language_)) {
         const py::Object* lookup = lookupOf(name);
         if (!lookup || lookup->kind != py::Kind::Dict) continue;            // __init__ and modules without a lookup table
         ModuleInfo m;
@@ -127,27 +145,33 @@ void TextWorkspace::scanModules() {
     }
 }
 
-const py::Object* TextWorkspace::lookupOf(const std::string& module) const {
+const py::Object* TextWorkspace::lookupOf(const std::string& module, const std::string& table) const {
     const auto it = edited_.find(module);
-    if (it != edited_.end()) return py::dictGet(it->second.get(), "lookup");
+    if (it != edited_.end()) return py::dictGet(it->second.get(), table);
     if (!ctx_.gameData || !ctx_.gameData->hasModule(module)) return nullptr;
     try {
-        return ctx_.gameData->global(module, "lookup");
+        return ctx_.gameData->global(module, table);
     } catch (const std::exception&) {
         return nullptr;
     }
 }
 
-py::Object& TextWorkspace::editableLookup(const std::string& module) {
+// A copy of a module's globals, edits included.
+py::Ref TextWorkspace::copyOfModule(const std::string& module) const {
+    const auto it = edited_.find(module);
+    const py::Object& globals = it != edited_.end() ? *it->second : ctx_.gameData->module(module);
+    py::Ref copy = py::makeDict();
+    for (const auto& e : globals.entries) py::dictPut(*copy, e.first, py::deepCopy(e.second));
+    return copy;
+}
+
+py::Object& TextWorkspace::editableTable(const std::string& module, const std::string& table) {
     auto it = edited_.find(module);
-    if (it == edited_.end()) {
-        // A copy of the game's globals; the cached original stays as it is until the save.
-        const py::Object& globals = ctx_.gameData->module(module);
-        py::Ref copy = py::makeDict();
-        for (const auto& e : globals.entries) py::dictPut(*copy, e.first, py::deepCopy(e.second));
-        it = edited_.emplace(module, copy).first;
-    }
-    return *const_cast<py::Object*>(py::dictGet(it->second.get(), "lookup"));
+    // The game's cached original stays as it is until the save.
+    if (it == edited_.end()) it = edited_.emplace(module, copyOfModule(module)).first;
+    const py::Object* found = py::dictGet(it->second.get(), table);
+    if (!found) throw tr::FormatError(module + " has no table " + table);
+    return *const_cast<py::Object*>(found);
 }
 
 int TextWorkspace::moduleIndex(const std::string& module) const {
@@ -165,14 +189,14 @@ const py::Object* TextWorkspace::valueOf(const ModuleInfo& m, int64_t id, int ge
     return m.gendered ? py::dictGetTuple(lookup, {id, gender}) : py::dictGet(lookup, id);
 }
 
-void TextWorkspace::put(const std::string& module, const py::Ref& key, const py::Ref& value) {
-    py::Object& lookup = editableLookup(module);
+void TextWorkspace::put(const std::string& module, const py::Ref& key, const py::Ref& value, const std::string& table) {
+    py::Object& lookup = editableTable(module, table);
     if (value) py::dictPut(lookup, key, value);
     else py::dictRemove(lookup, *key);
 }
 
 void TextWorkspace::record(Step step, bool coalesce) {
-    if (step.changes.empty()) return;
+    if (step.changes.empty() && step.created.empty() && step.replaced.empty()) return;
     // Typing in one field extends the step it began (one undo for a whole edit of a text).
     if (coalesce && !undo_.empty() && undo_.back().label == step.label && undo_.back().changes.size() == step.changes.size()) {
         for (size_t k = 0; k < step.changes.size(); ++k) undo_.back().changes[k].after = step.changes[k].after;
@@ -183,12 +207,21 @@ void TextWorkspace::record(Step step, bool coalesce) {
 }
 
 void TextWorkspace::applyStep(const Step& step, bool forward) {
-    if (forward)
-        for (const Change& c : step.changes) put(c.module, c.key, c.after);
-    else
-        for (auto it = step.changes.rbegin(); it != step.changes.rend(); ++it) put(it->module, it->key, it->before);
+    if (forward) {
+        for (const auto& m : step.created) edited_[m.first] = m.second;
+        for (const auto& m : step.replaced) edited_[m.module] = m.after;
+        for (const Change& c : step.changes) put(c.module, c.key, c.after, c.table);
+    } else {
+        for (auto it = step.changes.rbegin(); it != step.changes.rend(); ++it) put(it->module, it->key, it->before, it->table);
+        for (const auto& m : step.replaced) {
+            if (m.before) edited_[m.module] = m.before;
+            else edited_.erase(m.module);
+        }
+        for (const auto& m : step.created) edited_.erase(m.first);
+    }
     ++version_;
     rowsDirty_ = true;
+    if (!step.created.empty()) scanLanguages();
     scanModules();
 }
 
@@ -243,16 +276,16 @@ void TextWorkspace::editEntries(const std::string& label, const std::vector<Entr
     step.label = label;
     for (const EntryEdit& e : edits) {
         if (!ctx_.gameData->hasModule(e.module) && !edited_.count(e.module)) continue;
-        const py::Object* lookup = lookupOf(e.module);
+        const py::Object* lookup = lookupOf(e.module, e.table);
         py::Ref before = lookup ? py::dictGetRef(*lookup, *e.key) : nullptr;   // owned: values are replaced, never changed in place
-        step.changes.push_back(Change{e.module, e.key, before, e.value});
-        put(e.module, e.key, e.value);
+        step.changes.push_back(Change{e.module, e.key, before, e.value, e.table});
+        put(e.module, e.key, e.value, e.table);
     }
     record(std::move(step), coalesce);
     coalescing_ = false;
 }
 
-const py::Object* TextWorkspace::currentLookup(const std::string& module) const { return lookupOf(module); }
+const py::Object* TextWorkspace::currentLookup(const std::string& module, const std::string& table) const { return lookupOf(module, table); }
 
 std::string TextWorkspace::missionText(int64_t id) const {
     const py::Object* lookup = lookupOf(std::string(kPrefix) + "english.missiontextlanguage");
@@ -419,8 +452,8 @@ void TextWorkspace::drawSaveTarget() {
     ImGui::SetNextItemWidth(-FLT_MIN);
     if (ImGui::BeginCombo("##saveTo", game ? "game.zip (overwrite)" : kTextPatchName)) {
         if (ImGui::Selectable(kTextPatchName, !game)) ctx_.setSetting("textSave", "patch");
-        ImGui::SetItemTooltip("A patch zip beside game.zip that tabula_rasa.cfg's [Data] loads first: only the edited modules, game.zip "
-                              "untouched. Undo by removing its [Data] line or the file.");
+        ImGui::SetItemTooltip("A patch zip in RasaEdit's client mod folder, mods/rasaedit/data, that tabula_rasa.cfg's [Data] loads before "
+                              "game.zip: only the edited modules, game.zip untouched. Undo by deleting the file (or mods/rasaedit).");
         if (ImGui::Selectable("game.zip (overwrite)", game)) ctx_.setSetting("textSave", "game");
         ImGui::SetItemTooltip("Rewrite game.zip itself (the first save keeps game.zip.rasaedit-original). A module the patch zip also "
                               "holds cannot be saved this way - the game would still read the patch's.");
@@ -485,6 +518,21 @@ void TextWorkspace::drawTexts() {
         ImGui::EndCombo();
     }
     ImGui::SameLine();
+    {
+        bool offered = languageInOptions(language_);
+        const bool english = language_ == "english";
+        ImGui::BeginDisabled(english);
+        if (ImGui::Checkbox("Enabled in Options Menu", &offered)) {
+            std::string error;
+            if (!setLanguageInOptions(language_, offered, error)) ctx_.setStatus(error, true);
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip(english ? "English stays on: the client falls back to it"
+                                      : "Players can choose %s under Options > Language.\nSwitching it on also fills in any text it lacks, in English.",
+                              language_.c_str());
+    }
+    drawLanguageButtons();
     const float addWidth = ImGui::CalcTextSize("Add entry").x + ImGui::GetStyle().FramePadding.x * 2;
     ImGui::SetNextItemWidth(std::max(ImGui::GetFontSize() * 8, ImGui::GetContentRegionAvail().x - addWidth - ImGui::GetStyle().ItemSpacing.x));
     if (ImGui::InputTextWithHint("##filter", "Search text, or an id (#id: the id only)", filter_, sizeof filter_)) rowsDirty_ = true;
@@ -708,6 +756,7 @@ void TextWorkspace::revertChanges() {
     undo_.clear();
     redo_.clear();
     version_ = savedVersion_ = 0;
+    scanLanguages();
     scanModules();
     rowsDirty_ = true;
 }
@@ -715,17 +764,31 @@ void TextWorkspace::revertChanges() {
 bool TextWorkspace::saveToGameZip() const { return ctx_.setting("textSave") == "game"; }
 
 std::string TextWorkspace::patchZipPath() const {
-    if (!ctx_.gameData) return {};
-    return (std::filesystem::path(ctx_.gameData->path()).parent_path() / kTextPatchName).string();
+    if (!ctx_.assets) return {};
+    return textpatch::path(ctx_.assets->root());
 }
 
 std::string TextWorkspace::patchState() const {
     if (!ctx_.assets) return {};
     const std::string root = ctx_.assets->root();
-    const std::string key = gamecfg::entryKey(root, "Data", kTextPatchName);
-    if (key.empty()) return "not in tabula_rasa.cfg yet - the first save adds it to [Data]";
-    if (!gamecfg::entryFirst(root, "Data", kTextPatchName)) return "in [Data] as " + key + ", but not before game.zip - the next save fixes the key";
-    return "loaded before game.zip ([Data] " + key + ")";
+    if (modcfg::disabled(root, modcfg::kRasaEditMod)) return "mods/mods.cfg disables the rasaedit mod (-rasaedit) - the game ignores the patch";
+    const std::string value = std::string(modcfg::kFolder) + "/" + modcfg::kRasaEditMod + "/data/" + kTextPatchName;
+    const std::string key = modcfg::keyFor(root, "Data", value);
+    if (key.empty()) return "mods/rasaedit/data/" + std::string(kTextPatchName) + " - not in tabula_rasa.cfg yet, the first save adds it to [Data]";
+    if (!modcfg::beforeGameKeys(root, "Data", key)) return "in [Data] as " + key + ", but not before game.zip - the next save fixes the key";
+    return "mods/rasaedit/data/" + std::string(kTextPatchName) + ", loaded before game.zip ([Data] " + key + ")";
+}
+
+// The edits are in the game data now. A module the save added is not taken out of the archive again, so where a step made one the
+// history ends here.
+void TextWorkspace::finishSave() {
+    edited_.clear();
+    savedVersion_ = version_;
+    const auto makes = [](const Step& s) { return !s.created.empty() || !s.replaced.empty(); };
+    if (std::any_of(undo_.begin(), undo_.end(), makes) || std::any_of(redo_.begin(), redo_.end(), makes)) {
+        undo_.clear();
+        redo_.clear();
+    }
 }
 
 bool TextWorkspace::saveChanges() {
@@ -738,15 +801,19 @@ bool TextWorkspace::saveChanges() {
         std::map<std::string, std::string> sources;                 // zip path without extension -> module source
         for (const auto& e : edited_) {
             const std::string entry = data.moduleEntryName(e.first);
-            if (entry.empty()) continue;
-            sources[entry.substr(0, entry.rfind('.'))] = py::moduleSource(*e.second);
+            std::string stem = entry.substr(0, entry.rfind('.'));
+            if (entry.empty()) {                                     // a module the game does not have yet (a new language's)
+                stem = e.first;
+                std::replace(stem.begin(), stem.end(), '.', '/');
+            }
+            sources[stem] = py::moduleSource(*e.second);
             updated[e.first] = e.second;
         }
 
         if (saveToGameZip()) {
             // Overwrite game.zip itself (the user's choice): each module as source, its compiled copies dropped.
             for (const auto& u : updated)
-                if (data.moduleArchivePath(u.first) != data.path())
+                if (!data.moduleArchivePath(u.first).empty() && data.moduleArchivePath(u.first) != data.path())
                     throw tr::FormatError(u.first + " comes from " + fs::path(data.moduleArchivePath(u.first)).filename().string() +
                                           ", which the game reads before game.zip - an edit in game.zip would not show; save to the patch zip");
             tr::ZipArchive archive(data.path());
@@ -754,6 +821,11 @@ bool TextWorkspace::saveChanges() {
             std::vector<std::string> remove;
             for (const auto& [stem, source] : sources) {
                 replace[stem + ".py"] = tr::Bytes(source.begin(), source.end());
+                // A new language's folder is a package of its own: Python wants an __init__ in it.
+                const std::string init = stem.substr(0, stem.rfind('/') + 1) + "__init__.", initLower = lowerAscii(init);
+                if (std::none_of(archive.entries().begin(), archive.entries().end(),
+                                 [&](const tr::ZipEntry& z) { return lowerAscii(z.name).compare(0, initLower.size(), initLower) == 0; }))
+                    replace[init + "py"] = tr::Bytes{};
                 // Python's zip import takes a compiled module before the source: drop every compiled copy.
                 for (const tr::ZipEntry& z : archive.entries())
                     if (lowerAscii(z.name) == lowerAscii(stem + ".pyo") || lowerAscii(z.name) == lowerAscii(stem + ".pyc")) remove.push_back(z.name);
@@ -777,34 +849,37 @@ bool TextWorkspace::saveChanges() {
             fs::rename(temp, path, ec);
             if (ec) throw tr::FormatError("cannot replace " + path.string() + " (is the game running?): " + ec.message());
             data.reloadArchive(updated);
-            edited_.clear();
-            savedVersion_ = version_;
+            finishSave();
             scanModules();
             rowsDirty_ = true;
             ctx_.setStatus("Saved " + std::to_string(updated.size()) + " text module(s) to " + path.filename().string(), false);
             return true;
         }
 
-        // The patch zip (default): data/rasaedit_text.zip, which tabula_rasa.cfg's [Data] puts on Python's path before game.zip
+        // The patch zip (default): mods/rasaedit/data/rasaedit_text.zip (RasaEdit's client mod folder), which tabula_rasa.cfg's [Data] puts on Python's path before game.zip
         // (trmain.GetDataPaths; VERIFIED in game 2026-10-19, CLAUDE.md "A separate Python patch zip works"). Python 2.4 binds a package
         // to the first path entry that has it, so every package level the patch holds gets an __init__.py that adds the same folder
         // of game.zip to the package's path - modules the patch lacks still load from game.zip. game.zip is not touched.
+        std::string moved;
+        if (savePathForTests_.empty() && ctx_.assets) moved = modcfg::migrateOldPatches(ctx_.assets->root());
         const fs::path patch = savePathForTests_.empty() ? fs::path(patchZipPath()) : fs::path(savePathForTests_);
-        textpatch::write(patch.string(), fs::path(data.path()).filename().string(), sources);
+        if (patch.empty()) throw tr::FormatError("no game folder");
+        textpatch::write(patch.string(), sources);
         if (!savePathForTests_.empty()) {
             savedVersion_ = version_;
             ctx_.setStatus("Saved " + std::to_string(updated.size()) + " text module(s) to " + savePathForTests_, false);
             return true;
         }
         std::string registered;
+        if (!moved.empty()) registered = "; " + moved;
         if (ctx_.assets)
-            if (const std::string done = textpatch::registerInConfig(ctx_.assets->root(), patch.string()); !done.empty()) registered = "; " + done;
+            if (const std::string done = textpatch::registerInConfig(ctx_.assets->root()); !done.empty()) registered += "; " + done;
         std::vector<std::string> paths{patch.string()};
+        const fs::path oldPatch = fs::path(data.path()).parent_path() / kTextPatchName;   // moved away by migrateOldPatches
         for (const std::string& path : data.archivePaths())
-            if (fs::path(path) != patch) paths.push_back(path);
+            if (fs::path(path) != patch && fs::path(path) != oldPatch) paths.push_back(path);
         data.reloadArchives(paths, updated);
-        edited_.clear();
-        savedVersion_ = version_;
+        finishSave();
         scanModules();
         rowsDirty_ = true;
         ctx_.setStatus("Saved " + std::to_string(updated.size()) + " text module(s) to " + patch.filename().string() + registered, false);

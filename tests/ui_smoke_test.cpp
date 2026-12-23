@@ -2,13 +2,16 @@
 // real Editor with both workspaces, and the GPU viewport on any Vulkan driver (e.g. lavapipe).
 // Settings come from RASAEDIT_SETTINGS if set (use one that names a COPY of the database: the test saves), else the SDL
 // pref folder (settings.ini: gameRoot, database, map = adv_foreas_concordia_wilderness, workspace = server).
+#include "Gpu.h"
 #include <fstream>                   // before the defines below: the STL's streams must keep their access levels
 #include <mutex>
 #include <chrono>
 #define _ALLOW_KEYWORD_MACROS                // MSVC STL (xkeycheck.h) otherwise rejects the two defines below
 #define private public                       // the test inspects workspace internals
 #define protected public
+#include "TextCsv.h"
 #include "Editor.h"
+#include "GameConfig.h"
 #include "ModelExchange.h"
 #include "assetlibrary.h"
 #include "geofile.h"
@@ -23,6 +26,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <vector>
 #include <cstdlib>
@@ -51,7 +55,7 @@ static bool dockspaceExists(const char* name) {
     return exists;
 }
 
-static void frames(Editor& editor, SDL_GPUDevice* device, int count) {
+static void frames(Editor& editor, gpu::Device* device, int count) {
     for (int k = 0; k < count; ++k) {
         ImGuiIO& io = ImGui::GetIO();
         io.DeltaTime = 1.0f / 60.0f;
@@ -59,35 +63,35 @@ static void frames(Editor& editor, SDL_GPUDevice* device, int count) {
         ImGui::NewFrame();
         editor.drawUi();
         ImGui::Render();
-        SDL_GPUCommandBuffer* commands = SDL_AcquireGPUCommandBuffer(device);
+        gpu::CommandBuffer* commands = gpu::AcquireCommandBuffer(device);
         editor.renderViewport(commands);
-        SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(commands);
-        SDL_WaitForGPUFences(device, true, &fence, 1);
-        SDL_ReleaseGPUFence(device, fence);
+        gpu::Fence* fence = gpu::SubmitCommandBufferAndAcquireFence(commands);
+        gpu::WaitForFences(device, true, &fence, 1);
+        gpu::ReleaseFence(device, fence);
     }
 }
 
 // Writes "<w> <h>\n" then RGBA rows; returns how many distinct colours the image has (0 on failure).
-static size_t saveTexture(SDL_GPUDevice* device, SDL_GPUTexture* texture, uint32_t w, uint32_t h, const char* path) {
-    SDL_GPUTransferBufferCreateInfo info = {};
-    info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+static size_t saveTexture(gpu::Device* device, gpu::Texture* texture, uint32_t w, uint32_t h, const char* path) {
+    gpu::TransferBufferCreateInfo info = {};
+    info.usage = gpu::TRANSFERBUFFERUSAGE_DOWNLOAD;
     info.size = w * h * 4;
-    SDL_GPUTransferBuffer* download = SDL_CreateGPUTransferBuffer(device, &info);
-    SDL_GPUCommandBuffer* commands = SDL_AcquireGPUCommandBuffer(device);
-    SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(commands);
-    SDL_GPUTextureRegion source = {};
+    gpu::TransferBuffer* download = gpu::CreateTransferBuffer(device, &info);
+    gpu::CommandBuffer* commands = gpu::AcquireCommandBuffer(device);
+    gpu::CopyPass* copy = gpu::BeginCopyPass(commands);
+    gpu::TextureRegion source = {};
     source.texture = texture;
     source.w = w;
     source.h = h;
     source.d = 1;
-    SDL_GPUTextureTransferInfo destination = {};
+    gpu::TextureTransferInfo destination = {};
     destination.transfer_buffer = download;
-    SDL_DownloadFromGPUTexture(copy, &source, &destination);
-    SDL_EndGPUCopyPass(copy);
-    SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(commands);
-    SDL_WaitForGPUFences(device, true, &fence, 1);
-    SDL_ReleaseGPUFence(device, fence);
-    const uint32_t* pixels = static_cast<const uint32_t*>(SDL_MapGPUTransferBuffer(device, download, false));
+    gpu::DownloadFromTexture(copy, &source, &destination);
+    gpu::EndCopyPass(copy);
+    gpu::Fence* fence = gpu::SubmitCommandBufferAndAcquireFence(commands);
+    gpu::WaitForFences(device, true, &fence, 1);
+    gpu::ReleaseFence(device, fence);
+    const uint32_t* pixels = static_cast<const uint32_t*>(gpu::MapTransferBuffer(device, download, false));
     std::vector<uint32_t> colours(pixels, pixels + size_t(w) * h);
     if (FILE* f = std::fopen(path, "wb")) {
         std::fprintf(f, "%u %u\n", w, h);
@@ -96,18 +100,314 @@ static size_t saveTexture(SDL_GPUDevice* device, SDL_GPUTexture* texture, uint32
     } else {
         std::printf("cannot write %s\n", path);
     }
-    SDL_UnmapGPUTransferBuffer(device, download);
-    SDL_ReleaseGPUTransferBuffer(device, download);
+    gpu::UnmapTransferBuffer(device, download);
+    gpu::ReleaseTransferBuffer(device, download);
     std::sort(colours.begin(), colours.end());
     return size_t(std::unique(colours.begin(), colours.end()) - colours.begin());
 }
-static void saveViewport(EditorContext& ctx, SDL_GPUDevice* device, const char* path) {
+static void saveViewport(EditorContext& ctx, gpu::Device* device, const char* path) {
     saveTexture(device, ctx.renderer->colourTarget(), ctx.renderer->width(), ctx.renderer->height(), path);
+}
+
+// The UI workspace's "Cyrillic letters": every font gets a range of its own for them, and the original comes back byte for byte.
+void cyrillicFontTests(Editor& editor, gpu::Device* device, const std::filesystem::path& folder) {
+    UiWorkspace& ui = *editor.ui_;
+    editor.setActive(&ui);
+    frames(editor, device, 3);
+    if (!ui.document()) {
+        check(false, "Cyrillic letters: UI layout loaded");
+        return;
+    }
+    std::error_code ec;
+    const std::filesystem::path copy = folder / "cyrillic_ui.xml";
+    std::filesystem::copy_file(ui.filePath_, copy, std::filesystem::copy_options::overwrite_existing, ec);
+    ui.setFilePathForTests(copy.string());
+    const std::string start = ui.document()->text();
+    const float scales[] = {1.0f, 1.125f, 1.5f, 2.25f};
+    const auto lineOf = [&](const tr::UiFont& f, float scale) {
+        int32_t line = 0;
+        for (const tr::UiFontRange& r : f.ranges) line = std::max(line, ui.sampleCanvas_.faceLineHeight(r.face, int32_t(r.pointSize), scale));
+        return line;
+    };
+    std::map<std::string, std::vector<int32_t>> heights;            // each font's line height before
+    for (const auto& [id, f] : ui.uiExport()->fonts)
+        for (const float s : scales) heights[id].push_back(lineOf(f, s));
+    // A Russian line drawn the game's way: how wide it comes out (and an image of it, kept in the folder).
+    const auto draw = [&](const char* font, const char* file) {
+        tr::XmlNode sample;
+        sample.tag = "Text";
+        sample.attributes = {{"fontId", font}, {"sizeW", "600"}, {"sizeH", "40"}};
+        UiCanvas::Options o;
+        std::vector<uint8_t> px;
+        ui.sampleCanvas_.renderDetached(sample, 675, 45, 1.125f, o,
+                                        "\xD0\x97\xD0\xB0\xD0\xB4\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xB2\xD1\x8B\xD0\xBF\xD0\xBE\xD0\xBB\xD0\xBD\xD0\xB5\xD0\xBD\xD0\xBE - Mission complete 0123", px);
+        std::ofstream(folder / file, std::ios::binary).write(reinterpret_cast<const char*>(px.data()), std::streamsize(px.size()));
+        int width = 0;
+        for (size_t k = 0; k + 3 < px.size(); k += 4)
+            if (px[k] > 128) width = std::max(width, int((k / 4) % 675) + 1);
+        return width;
+    };
+    const int wideConduit = draw("Fonts.A_Conduit_14", "conduit_before.rgba"), wideEuro = draw("Fonts.Euro_12_BS", "euro_before.rgba");
+    size_t changed = 0;
+    check(!ui.setCyrillicFace("No Such Font", changed).empty() && changed == 0 && ui.document()->text() == start,
+          "Cyrillic letters: a font this computer lacks is refused");
+    check(ui.cyrillicFace().empty(), "Cyrillic letters: none set at the start");
+    const std::string refusal = ui.setCyrillicFace("Arial", changed);
+    std::printf("      Arial: %zu fonts changed %s\n", changed, refusal.c_str());
+    check(refusal.empty() && changed == 52 && ui.cyrillicFace() == "Arial", "Cyrillic letters: Arial in every font with a fallback");
+    size_t wrong = 0, taller = 0;
+    for (const auto& [id, f] : ui.uiExport()->fonts) {
+        const auto faceOf = [&](uint32_t c) { const tr::UiFontRange* r = f.rangeFor(c); return r ? r->face : std::string(); };
+        if (faceOf(0x400) != "Arial" || faceOf(0x44F) != "Arial" || faceOf(0x52F) != "Arial") ++wrong;
+        if (f.ranges.size() > 1 && (faceOf(0x3FF) != "MS UI Gothic" || faceOf(0x530) != "MS UI Gothic" || faceOf(0xAC00) != "MS UI Gothic")) ++wrong;
+        for (uint32_t c = 0; c <= 65535; ++c) {                   // exactly one range for every character
+            int n = 0;
+            for (const tr::UiFontRange& r : f.ranges) n += r.begin <= c && c <= r.end ? 1 : 0;
+            if (n != 1) {
+                ++wrong;
+                break;
+            }
+        }
+        for (size_t k = 0; k < 4; ++k)
+            if (lineOf(f, scales[k]) > heights[id][k]) {
+                const tr::UiFontRange* own = f.rangeFor(0x410);
+                if (!own || own->pointSize > 7) ++taller;           // 7 is the smallest size the game draws
+                std::printf("      taller: %s at %.3f: %d -> %d\n", id.c_str(), double(scales[k]), heights[id][k], lineOf(f, scales[k]));
+                break;
+            }
+    }
+    check(wrong == 0, "Cyrillic letters: Cyrillic in Arial, everything else as before, no gap or overlap");
+    check(taller <= 1, ("Cyrillic letters: lines keep their height, but for fonts already at the smallest size (" + std::to_string(taller) + " taller)").c_str());
+    const int conduit = draw("Fonts.A_Conduit_14", "conduit_after.rgba"), euro = draw("Fonts.Euro_12_BS", "euro_after.rgba");
+    std::printf("      sample line: Conduit 14 %d -> %d pixels, Eurostile 12 %d -> %d\n", wideConduit, conduit, wideEuro, euro);
+    check(conduit > 100 && conduit < wideConduit && euro > 100 && euro < wideEuro, "Cyrillic letters: the text is drawn, and narrower");
+    const std::string arial = ui.document()->text();
+    ui.setCyrillicFace("Arial", changed);
+    check(changed == 0 && ui.document()->text() == arial, "Cyrillic letters: setting it again changes nothing");
+    check(ui.setCyrillicFace("Tahoma", changed).empty() && changed == 52 && ui.cyrillicFace() == "Tahoma", "Cyrillic letters: another font");
+    ui.runEdit([&] { ui.document()->undo(); });
+    check(ui.document()->text() == arial, "Cyrillic letters: one undo step");
+    check(ui.saveChanges(), "Cyrillic letters: saved");
+    ui.loadExport();
+    check(ui.document()->text() == arial && ui.cyrillicFace() == "Arial", "Cyrillic letters: read back from the saved file");
+    check(ui.setCyrillicFace("", changed).empty() && changed == 52 && ui.document()->text() == start,
+          "Cyrillic letters: the game's font again, byte for byte");
+    editor.context_->showCyrillicFont = true;                       // the Text workspace's button
+    editor.setActive(editor.text_.get());
+    frames(editor, device, 3);
+    check(editor.active_ == &ui && ImGui::IsPopupOpen("Cyrillic letters", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel),
+          "Cyrillic letters: the Text workspace's button opens the dialog");
+    ui.revertChanges();
+    ui.setFilePathForTests("");
+}
+
+// The Text workspace's new languages and CSV export / import: RUSSIAN (an id the client reserves) made, undone and redone, every text
+// translated through a CSV file, saved to a patch zip and to a copy of game.zip and read back. Writes only to `folder`.
+static void textLanguageTests(Editor& editor, gpu::Device* device, const std::filesystem::path& folder) {
+    namespace fs = std::filesystem;
+    namespace py = tr::py;
+    EditorContext& ctx = *editor.context_;
+    TextWorkspace& text = *editor.text_;
+    editor.setActive(&text);
+    frames(editor, device, 2);
+    fs::create_directories(folder);
+    const auto has = [&](const char* l) { return std::find(text.languages().begin(), text.languages().end(), l) != text.languages().end(); };
+    const std::string ids = "generated.client.languageidentifiers", prefix = "generated.client.language.";
+
+    // The CSV form.
+    {
+        const std::vector<textcsv::Row> rows = {{"a", "b;c", "d,e"}, {"say \"hi\"", "two\nlines", ""}, {" padded ", "\xD0\x96", "tab\there"}};
+        bool same = textcsv::read(textcsv::write(rows, ',')) == rows && textcsv::read(textcsv::write(rows, ';')) == rows;
+        check(same, "csv: quotes, line breaks and separators come back, comma and semicolon");
+        bool guards = true;
+        for (const char* s : {"+5 Body", "=x", "-", "@a", "1/2", "007", "'1/2", "''=x", "'90s", "plain", "", "'"})
+            guards = guards && textcsv::unguard(textcsv::guard(s)) == s;
+        check(guards && textcsv::guard("+5 Body") == "'+5 Body" && textcsv::guard("1/2") == "'1/2" && textcsv::guard("'90s") == "'90s",
+              "csv: texts a spreadsheet would compute are guarded and come back");
+        const auto fits = [](const char* a, const char* b) { return textcsv::placeholderProblem(a, b).empty(); };
+        check(fits("%(amount)s of %(name)s", "%(name)s: %(amount)s") && fits("%s hits %d", "%s: %d") && fits("50% damage", "50% \xD1\x83") &&
+                  fits("100%% of %s", "%s 100%%") && !fits("%(amount)s", "%(amuont)s") && !fits("%s hits %d", "%d: %s") && !fits("%s", "x") &&
+                  !fits("%s", "%s 5% \xD1\x83"),
+              "csv: placeholders that do not fit are found");
+        bool refused = false;
+        try { textcsv::read("module,id\n\xCF\xF0"); } catch (const std::exception&) { refused = true; }
+        check(refused, "csv: a file that is not UTF-8 is refused");
+    }
+
+    // Every shipped language exported and imported again changes nothing.
+    {
+        bool still = true;
+        for (const std::string& language : std::vector<std::string>(text.languages())) {
+            text.setLanguage(language);
+            size_t rows = 0;
+            const std::string csv = text.exportCsv("", false, ',', &rows);
+            const auto report = text.importCsv(csv);
+            still = still && report.error.empty() && report.language == language && !report.changed && report.problems.empty() && rows > 1000 &&
+                    report.unchanged + report.blank == rows && text.exportCsv("", false, ',') == csv;
+            std::printf("  %s: %zu rows, %zu unchanged, %zu blank, %zu changed, %zu problems %s\n", language.c_str(), rows, report.unchanged,
+                        report.blank, report.changed, report.problems.size(), report.problems.empty() ? "" : report.problems[0].c_str());
+        }
+        check(still && !text.hasUnsavedChanges(), "text csv: each language exported and imported again is unchanged");
+    }
+    text.setLanguage("english");
+    const size_t englishModules = text.modules().size();
+
+    // A new language.
+    std::string error;
+    check(!text.createLanguage("english", "x", error) && !text.createLanguage("Po land", "x", error) && !text.createLanguage("POLISH", "", error) &&
+              !text.hasUnsavedChanges(),
+          "language: a name in use, a bad name and a missing display name are refused");
+    bool reserved = false;
+    for (const auto& l : text.reservedLanguages()) reserved = reserved || (l.name == "RUSSIAN" && l.id == 10 && !l.displayName.empty());
+    check(reserved, "language: Russian is offered as id 10");
+    const auto flag = [&](const char* table, int64_t id) { return py::asInt(py::dictGet(text.currentLookup(ids, table), id), -1); };
+    check(text.createLanguage("russian", "\xD0\xA0\xD1\x83\xD1\x81\xD1\x81\xD0\xBA\xD0\xB8\xD0\xB9", error) && has("russian") &&
+              text.modules().size() == englishModules && flag("activelookup", 10) == 1 && flag("activelookup", 2) == 0 &&
+              text.text(prefix + "russian.missiontextlanguage", 737, 1, 0) == ctx.gameData->missionText(737, 1),
+          "language: Russian made with every English module, switched on");
+    text.undo();
+    check(!has("russian") && flag("activelookup", 10) == 0 && !text.currentLookup(prefix + "russian.missiontextlanguage"),
+          "language: one undo takes it away");
+    check(text.createLanguage("Polish", "Polski", error) && flag("activelookup", 11) == 1 &&
+              py::asString(py::dictGet(text.currentLookup(ids, "byvalue"), 11)) == "POLISH" &&
+              py::asInt(py::dictGet(text.currentLookup(ids, "invlookup"), "POLISH")) == 11,
+          "language: a name the client does not know gets the next id");
+    text.undo();
+    check(text.createLanguage("RUSSIAN", "\xD0\xA0\xD1\x83\xD1\x81\xD1\x81\xD0\xBA\xD0\xB8\xD0\xB9", error), "language: Russian made again");
+    text.undo();
+    text.redo();
+    check(has("russian"), "language: redo brings it back");
+    text.setLanguage("russian");
+    frames(editor, device, 2);
+
+    // Every text translated in a semicolon file (as Excel writes it on a Russian system).
+    size_t rowCount = 0;
+    const std::string blankCsv = text.exportCsv("", true, ';', &rowCount);
+    std::vector<textcsv::Row> rows = textcsv::read(blankCsv);
+    bool empty = rows.size() == rowCount + 1 && rows[0].back() == "russian";
+    for (size_t r = 1; r < rows.size(); ++r) {
+        empty = empty && rows[r][5].empty();
+        rows[r][5] = textcsv::guard("\xD0\x96 " + textcsv::unguard(rows[r][4]));
+    }
+    check(empty && rowCount > 40000, "text csv: a new language exports with an empty column to fill in");
+    const std::string translated = textcsv::write(rows, ';');
+    const auto start = std::chrono::steady_clock::now();
+    const auto report = text.importCsv(translated);
+    std::printf("  import of %zu rows: %.2f s, %zu changed, %zu problems %s\n", rowCount,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(), report.changed, report.problems.size(),
+                report.problems.empty() ? "" : report.problems[0].c_str());
+    check(report.error.empty() && report.changed == rowCount && report.problems.empty() && text.exportCsv("", false, ';') == translated,
+          "text csv: a whole translation imported, exported the same");
+    size_t left = 1;
+    text.exportCsv("", true, ',', &left);
+    check(left == 0, "text csv: nothing is left to translate");
+    text.undo();
+    text.exportCsv("", true, ',', &left);
+    check(left == rowCount, "text csv: the import is one undo step");
+    text.redo();
+
+    // Rows that cannot go in are left out, the others are taken.
+    {
+        int64_t withPlaceholder = -1;
+        for (const auto& e : ctx.gameData->global(prefix + "english.tooltiplanguage", "lookup")->entries)
+            if (py::asString(e.second.get()).find("%(amount)s") != std::string::npos) withPlaceholder = py::asInt(e.first.get());
+        const auto mixed = text.importCsv("module,id,gender,part,russian,notes\nmissiontext,737,female,1,\xD0\xAF,n\nmissiontext,99999999,both,1,x,\n"
+                                          "tooltip," + std::to_string(withPlaceholder) + ",,1,%(wrong)s,\nnosuch,1,,1,x,\nmissiontext,737,male,1,,\n");
+        check(withPlaceholder >= 0 && mixed.changed == 1 && mixed.blank == 1 && mixed.problems.size() == 3 &&
+                  text.text(prefix + "russian.missiontextlanguage", 737, 2, 0) == "\xD0\xAF" &&
+                  text.text(prefix + "russian.missiontextlanguage", 737, 1, 0) != "\xD0\xAF",
+              "text csv: unknown ids, modules and broken placeholders are left out and listed");
+        check(!text.importCsv("module,id,gender,part,klingon\nmissiontext,737,both,1,x\n").error.empty(), "text csv: an unknown language is refused");
+        text.undo();
+    }
+
+    // The Options menu switch: Korean / Japanese (public test only as shipped), Chinese (26 modules short), English stays.
+    {
+        const uint64_t before = text.version_;
+        const auto count = [&](const char* l) {
+            text.setLanguage(l);
+            return text.modules().size();
+        };
+        check(text.languageInOptions("english") && text.languageInOptions("french") && text.languageInOptions("russian") &&
+                  !text.languageInOptions("korean") && !text.languageInOptions("japanese") && !text.languageInOptions("chinese"),
+              "options menu: what the client offers now");
+        check(!text.setLanguageInOptions("english", false, error) && text.version_ == before, "options menu: English cannot be switched off");
+        check(text.setLanguageInOptions("korean", true, error) && text.languageInOptions("korean") && flag("activelookup", 2) == 1 &&
+                  flag("publictestonlylookup", 2) == 0,
+              "options menu: Korean switched on, no longer for the test server only");
+        const size_t chinese = count("chinese");
+        const bool chineseOn = text.setLanguageInOptions("chinese", true, error) && text.languageInOptions("chinese");
+        const size_t filled = count("chinese");
+        check(chineseOn && filled == count("english") && chinese < filled,
+              ("options menu: Chinese switched on and its missing modules added (" + std::to_string(chinese) + " -> " + std::to_string(filled) + ")").c_str());
+        // No text English has may be missing (the client shows "Missing translation"), and nothing the language had may be lost.
+        const auto lacking = [&](const std::string& l) {
+            size_t n = 0;
+            for (const std::string& m : ctx.gameData->moduleNames()) {
+                if (m.rfind(prefix + "english.", 0) != 0 || m.find(".__") != std::string::npos) continue;
+                const py::Object* own = text.currentLookup(prefix + l + m.substr(prefix.size() + 7));
+                for (const auto& e : text.currentLookup(m)->entries) n += own && py::dictGetRef(*own, *e.first) ? 0 : 1;
+            }
+            return n;
+        };
+        check(lacking("korean") == 0 && lacking("chinese") == 0, "options menu: Korean and Chinese lack no text");
+        size_t kept = 0, original = 0;
+        for (const std::string& m : ctx.gameData->moduleNames())
+            if (m.rfind(prefix + "korean.", 0) == 0 && m.find(".__") == std::string::npos)
+                for (const auto& e : ctx.gameData->global(m, "lookup")->entries) {
+                    ++original;
+                    const py::Ref now = py::dictGetRef(*text.currentLookup(m), *e.first);
+                    kept += now && py::repr(now.get(), 100) == py::repr(e.second.get(), 100) ? 1 : 0;
+                }
+        check(original > 70000 && kept == original, "options menu: Korean keeps every text it had");
+        const size_t lackingBefore = (text.undo(), lacking("chinese"));
+        check(!text.languageInOptions("chinese") && count("chinese") == chinese && lackingBefore > 80000, "options menu: one undo step");
+        text.redo();
+        check(text.setLanguageInOptions("french", false, error) && !text.languageInOptions("french") && text.setLanguageInOptions("french", true, error) &&
+                  text.languageInOptions("french"),
+              "options menu: French off and on again");
+        text.setLanguage("chinese");
+        frames(editor, device, 2);
+        text.setLanguage("russian");
+    }
+
+    // Saved to a patch zip and to a copy of game.zip, read back as the client does.
+    const std::string saveSetting = ctx.setting("textSave");
+    for (const bool game : {false, true}) {
+        const std::string copy = (folder / (game ? "game.zip" : "rasaedit_text.zip")).string();
+        fs::remove(copy);
+        ctx.setSetting("textSave", game ? "game" : "patch");
+        text.setSavePathForTests(copy);
+        const uint64_t saved = text.savedVersion_;
+        const bool ok = text.saveChanges();
+        text.setSavePathForTests("");
+        text.savedVersion_ = saved;                      // unsaved again, for the other form
+        bool back = false;
+        if (ok) {
+            tr::GameData reread(game ? std::vector<std::string>{copy} : std::vector<std::string>{copy, ctx.gameData->path()});
+            size_t modules = 0;
+            for (const std::string& name : reread.moduleNames())
+                if (name.rfind(prefix + "russian.", 0) == 0) ++modules;
+            size_t chineseModules = 0;
+            for (const std::string& name : reread.moduleNames())
+                if (name.rfind(prefix + "chinese.", 0) == 0 && name.find(".__") == std::string::npos) ++chineseModules;
+            back = modules == englishModules + 1 && chineseModules == englishModules && py::asInt(py::dictGet(reread.global(ids, "activelookup"), 4)) == 1 &&
+                   py::asInt(py::dictGet(reread.global(ids, "publictestonlylookup"), 2), -1) == 0 && py::asInt(py::dictGet(reread.global(ids, "activelookup"), 10)) == 1 &&
+                   py::asString(py::item(py::dictGetTuple(reread.global(prefix + "russian.missiontextlanguage", "lookup"), {737, 1}), 0)) ==
+                       "\xD0\x96 " + ctx.gameData->missionText(737, 1) &&
+                   reread.missionText(737, 1) == ctx.gameData->missionText(737, 1);
+        }
+        check(ok && back, game ? "language: saved into a copy of game.zip and read back" : "language: saved to a patch zip and read back");
+    }
+    ctx.setSetting("textSave", saveSetting);
+    text.revertChanges();
+    check(!has("russian") && text.languages().size() > 1 && !text.hasUnsavedChanges(), "language: revert takes it away");
+    text.setLanguage("english");
 }
 
 int main() {
     if (!SDL_Init(SDL_INIT_VIDEO)) { std::printf("SDL_Init: %s\n", SDL_GetError()); return 1; }
-    SDL_GPUDevice* device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, false, nullptr);
+    gpu::Device* device = gpu::CreateDevice(gpu::SHADERFORMAT_SPIRV, false, nullptr, false);
     if (!device) { std::printf("no GPU device: %s\n", SDL_GetError()); return 1; }
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -123,7 +423,7 @@ int main() {
         EditorContext& ctx = *editor.context_;
         ServerWorkspace& server = *editor.server_;
         frames(editor, device, 3);
-        // RASA_SMOKE_TEXTPATCH=1: an in-game check of the Text workspace's REAL save (not a test path) - writes data/rasaedit_text.zip
+        // RASA_SMOKE_TEXTPATCH=1: an in-game check of the Text workspace's REAL save (not a test path) - writes mods/rasaedit/data/rasaedit_text.zip
         // and tabula_rasa.cfg's [Data] line in the settings' game folder. English "Luna Cavern" (uielementlanguage, a .py in the user's
         // game.zip) -> "Luna Cavern EDITOR PATCH TEST", Initiation's name (missiontext 21132, a .pyo) -> "Initiation EDITOR PATCH TEST".
         if (std::getenv("RASA_SMOKE_TEXTPATCH")) {
@@ -145,9 +445,18 @@ int main() {
             std::printf("  %s from %s; %s from %s; reads back \"%s\" / \"%s\"\n", ui.c_str(), ctx.gameData->moduleArchivePath(ui).c_str(),
                         mt.c_str(), ctx.gameData->moduleArchivePath(mt).c_str(), ctx.gameData->missionText(21132, 1).c_str(),
                         tr::py::asString(tr::py::item(tr::py::dictGetTuple(ctx.gameData->global(ui, "lookup"), {luna, 2}), 0)).c_str());
-            SDL_WaitForGPUIdle(device);
+            gpu::WaitForIdle(device);
             editor.releaseGpuResources();
             return saved ? 0 : 1;
+        }
+        // RASA_SMOKE_TEXTLANG=<folder>: only the Text workspace's language and CSV tests, their files kept in the folder.
+        if (const char* folder = std::getenv("RASA_SMOKE_TEXTLANG")) {
+            textLanguageTests(editor, device, folder);
+            cyrillicFontTests(editor, device, folder);
+            gpu::WaitForIdle(device);
+            editor.releaseGpuResources();
+            std::printf("%d failure(s)\n", failures);
+            return failures ? 1 : 0;
         }
         check(ctx.map != nullptr, "map reopened from settings");
         check(editor.active_ == editor.server_.get(), "starts in the Server workspace (from settings)");
@@ -1007,6 +1316,39 @@ int main() {
             check(saved && !client.hasUnsavedChanges() && reread.entities.size() == count && reread.entities[0].location.x == edited.location.x &&
                       reread.entities[0].orientation.y == edited.orientation.y && backup,
                   "map saved to a copy, read back with the edits, original kept");
+            // Attached lights (models' contact-point lights): every lit entity lists them with their template and point, and a click on a
+            // light's marker (a box corner) selects the entity and that light.
+            {
+                size_t litEntities = 0, attached = 0, named = 0, picks = 0, pickedRight = 0;
+                const bool markersBefore = ctx.scene->showLightMarkers;
+                ctx.scene->showLightMarkers = true;
+                for (size_t k = 0; k < ctx.map->map.entities.size(); ++k) {
+                    const std::vector<SceneView::AttachedLight> lights = ctx.scene->entityAttachedLights(k);
+                    if (lights.empty()) continue;
+                    ++litEntities;
+                    attached += lights.size();
+                    for (const SceneView::AttachedLight& a : lights)
+                        if (a.source == SceneView::AttachedLight::Source::StatePackage || (!a.templateFile.empty() && !a.contactPoint.empty())) ++named;
+                    if (picks >= 20) continue;
+                    const size_t j = lights.size() - 1;
+                    const tr::Vec3 corner = add(lights[j].light.position, tr::Vec3{0.25f, 0.25f, 0.25f});
+                    ViewCamera& cam = ctx.scene->camera();          // 2 m back from the corner along the current view
+                    cam.pitch = -0.3f;
+                    cam.position = subtract(corner, scaled(cam.forward(), 2.0f));
+                    ctx.scene->attachedLightFocus = -1;
+                    const Selection s = ctx.scene->pick(0.0f, 0.0f);
+                    ++picks;
+                    if (s.kind == SelectionKind::MapEntity && s.index == k && ctx.scene->attachedLightEntity == k &&
+                        ctx.scene->attachedLightFocus >= 0 &&
+                        ctx.scene->entityAttachedLights(k)[size_t(ctx.scene->attachedLightFocus)].light.position.x == lights[j].light.position.x)
+                        ++pickedRight;
+                }
+                ctx.scene->showLightMarkers = markersBefore;
+                std::printf("      attached lights: %zu entities, %zu lights (%zu with source), marker picks %zu / %zu\n", litEntities, attached, named,
+                            pickedRight, picks);
+                check(litEntities > 0 && named == attached && picks > 0 && pickedRight * 2 >= picks,
+                      "attached lights listed with their source; clicking a marker selects the entity and the light");
+            }
             // Lights: move light 0, duplicate it; save writes lights.xml (copied into the test folder first) and keeps the original.
             fs::copy_file(fs::path(realFolder) / "lights.xml", copyFolder / "lights.xml", ec);
             const size_t lightCount = ctx.scene->mapLights().size();
@@ -1144,6 +1486,264 @@ int main() {
                             affected.size(), some.size(), superset ? 1 : 0, saved ? 1 : 0, same ? 1 : 0);
                 check(ok && superset && saved && same && fs::exists(visBackup, ec) && !client.pvsChanged_,
                       "PVS rows affected by a deletion, rebuilt merged, saved with the map and read back");
+            }
+            // Terrain layers: a layer copied from another map (with its clutter), two painted layers swapped, a painted layer's delete
+            // refused, undo / redo; the panel and its pickers draw; saved into a COPY of the terrain archive and read back.
+            if (ctx.map->terrainArchive) {
+                const fs::path realArchive = ctx.map->terrainArchive->path();
+                const fs::path copyArchive = copyFolder / realArchive.filename();
+                fs::copy_file(realArchive, copyArchive, fs::copy_options::overwrite_existing, ec);
+                ctx.map->terrainArchive = std::make_unique<tr::GlmArchive>(copyArchive.string());
+                const std::vector<tr::TextureLayer> layersBefore = ctx.map->textureLayers;
+                const std::vector<tr::TerrainSample> samplesBefore = ctx.map->terrain.allSamples();
+                std::vector<uint64_t> use(layersBefore.size(), 0);
+                for (const tr::TerrainSample& sm : samplesBefore)
+                    for (int slot = 0; slot < 4; ++slot) {
+                        const tr::TextureLayerInfo& b = tr::sampleLayer(sm, slot);
+                        if (b.opacity > 0 && b.channelId >= 1 && b.channelId <= use.size()) ++use[b.channelId - 1];
+                    }
+                std::vector<size_t> painted;
+                for (size_t k = 0; k < use.size(); ++k)
+                    if (use[k] > 0) painted.push_back(k);
+                const TerrainPalette& palette = client.terrainPalette();
+                std::string fromMap;
+                size_t fromLayer = 0;
+                for (const TerrainMapLayers& m : palette.maps) {
+                    if (tr::toLowerAscii(m.map) == tr::toLowerAscii(ctx.map->name)) continue;
+                    for (size_t k = 0; k < m.layers.size() && fromMap.empty(); ++k)
+                        if (!m.layers[k].tribbleSets.empty()) fromMap = m.map, fromLayer = k;
+                    if (!fromMap.empty()) break;
+                }
+                bool ok = painted.size() >= 2 && !fromMap.empty() && palette.textures.size() > 100;
+                ok = ok && client.copyTerrainLayer(fromMap, fromLayer);
+                ok = ok && ctx.map->textureLayers.size() == layersBefore.size() + 1;
+                const size_t a = ok ? painted[0] : 0, b = a + 1;
+                ok = ok && client.moveTerrainLayer(a, +1);
+                const bool refused = ok && !client.deleteTerrainLayer(b);            // layer a, now at b, is painted
+                const auto slotsMatch = [&]() {
+                    // Every painted slot still names a layer with the texture it had.
+                    for (size_t k = 0; k < samplesBefore.size(); ++k)
+                        for (int slot = 0; slot < 4; ++slot) {
+                            const tr::TextureLayerInfo& was = tr::sampleLayer(samplesBefore[k], slot);
+                            const tr::TerrainSample nowSample = ctx.map->terrain.sampleAtIndex(k);
+                            const tr::TextureLayerInfo& now = tr::sampleLayer(nowSample, slot);
+                            if (was.opacity == 0 || was.channelId == 0 || was.channelId > layersBefore.size()) continue;
+                            if (now.channelId == 0 || now.channelId > ctx.map->textureLayers.size() ||
+                                ctx.map->textureLayers[now.channelId - 1].textureName != layersBefore[was.channelId - 1].textureName)
+                                return false;
+                        }
+                    return true;
+                };
+                const bool movedOk = ok && slotsMatch() && ctx.map->terrain.sampleAtIndex(0).word == samplesBefore[0].word;
+                client.undo();
+                client.undo();
+                const std::vector<tr::TerrainSample> samplesUndone = ctx.map->terrain.allSamples();
+                const bool undone = ctx.map->textureLayers.size() == layersBefore.size() && samplesUndone.size() == samplesBefore.size() &&
+                                    std::equal(samplesBefore.begin(), samplesBefore.end(), samplesUndone.begin(),
+                                               [](const tr::TerrainSample& x, const tr::TerrainSample& y) { return std::memcmp(&x, &y, sizeof x) == 0; });
+                client.redo();
+                client.redo();
+                const bool redone = ctx.map->textureLayers.size() == layersBefore.size() + 1 && slotsMatch();
+                client.selectedLayer_ = int(ctx.map->textureLayers.size()) - 1;
+                client.texturePick_ = ClientWorkspace::TexturePick::LayerTexture;
+                client.layerPickOpen_ = true;
+                frames(editor, device, 4);                                      // panel, editor, texture and layer pickers draw
+                client.texturePick_ = ClientWorkspace::TexturePick::None;
+                client.layerPickOpen_ = false;
+                const bool saved = ok && client.saveMap();
+                bool readBack = false;
+                try {
+                    const tr::GlmArchive check(copyArchive.string());
+                    const std::vector<tr::TextureLayer> readLayers = tr::readTextureLayers(check);
+                    const std::vector<tr::TerrainSample> readSamples = tr::readTerrain(check).allSamples();
+                    const std::vector<tr::TerrainSample> currentSamples = ctx.map->terrain.allSamples();
+                    readBack = readLayers.size() == ctx.map->textureLayers.size() && readLayers.back().textureName == ctx.map->textureLayers.back().textureName &&
+                               readSamples.size() == currentSamples.size() &&
+                               std::equal(readSamples.begin(), readSamples.end(), currentSamples.begin(),
+                                          [](const tr::TerrainSample& x, const tr::TerrainSample& y) { return std::memcmp(&x, &y, sizeof x) == 0; });
+                    for (const std::string& set : readLayers.back().tribbleSets)
+                        readBack = readBack && std::any_of(ctx.map->tribbleSets.begin(), ctx.map->tribbleSets.end(), [&](const tr::TribbleSet& t) { return t.name == set; });
+                } catch (const std::exception&) {}
+                fs::path archiveBackup = copyArchive;
+                archiveBackup += ".rasaedit-original";
+                std::printf("      terrain layers: %zu -> %zu (copied layer %zu of %s), swapped %zu / %zu, delete refused %d, undo %d, redo %d, saved %d, read back %d\n",
+                            layersBefore.size(), ctx.map->textureLayers.size(), fromLayer + 1, fromMap.c_str(), a + 1, b + 1, refused ? 1 : 0, undone ? 1 : 0,
+                            redone ? 1 : 0, saved ? 1 : 0, readBack ? 1 : 0);
+                check(ok && movedOk && refused && undone && redone && saved && readBack && fs::exists(archiveBackup, ec) &&
+                          fs::exists(realArchive, ec),
+                      "terrain layers: copied with clutter, swapped, delete refused, undo / redo, saved into a copy of the archive and read back");
+                // Back to the game's archive and layers (the scene keeps what it drew; the map is reloaded by later sections as needed).
+                ctx.map->terrainArchive = std::make_unique<tr::GlmArchive>(realArchive.string());
+                ctx.map->terrain = tr::readTerrain(*ctx.map->terrainArchive);
+                ctx.map->textureLayers = tr::readTextureLayers(*ctx.map->terrainArchive);
+                ctx.map->tribbleSets = tr::readTribbleSets(*ctx.map->terrainArchive);
+                client.terrainLayersReset();
+                ctx.scene->refreshTerrainLayers();
+            }
+            // Terrain painting: a stroke paints a layer in (one undo step), a stroke that changes nothing makes none, a layer move after
+            // it and undo / redo keep the painting with its layer, fill + undo; saved into a COPY of the terrain archive and read back.
+            if (ctx.map->terrainArchive && ctx.map->textureLayers.size() >= 3) {
+                const fs::path realArchive = ctx.map->terrainArchive->path();
+                const fs::path copyArchive = copyFolder / ("paint_" + realArchive.filename().string());
+                fs::copy_file(realArchive, copyArchive, fs::copy_options::overwrite_existing, ec);
+                ctx.map->terrainArchive = std::make_unique<tr::GlmArchive>(copyArchive.string());
+                client.terrainLayersReset();
+                tr::Terrain& t = ctx.map->terrain;
+                const std::vector<tr::TerrainSample> original = t.allSamples();
+                const auto sameAs = [&](const std::vector<tr::TerrainSample>& v) {
+                    const std::vector<tr::TerrainSample> now = t.allSamples();
+                    return now.size() == v.size() && std::memcmp(now.data(), v.data(), v.size() * sizeof(tr::TerrainSample)) == 0;
+                };
+                // A sample in the middle of the terrain; paint a layer it does not show most.
+                uint32_t row = t.boundedRows() / 2, column = t.boundedColumns() / 2;
+                while (column + 1 < t.boundedColumns() && !t.hasData(row, column)) ++column;
+                const tr::Vec3 point{t.worldX(column), 0.0f, t.worldZ(row)};
+                const std::vector<LayerRelativeOpacity> there = sampleRelativeOpacities(t.sampleAt(row, column));
+                int most = there.empty() ? 1 : std::max_element(there.begin(), there.end(), [](auto& a, auto& b) { return a.relativeOpacity < b.relativeOpacity; })->layer;
+                const int layer = most % int(ctx.map->textureLayers.size()) + 1;
+                const auto relativeOpacityAt = [&](int l) {
+                    const tr::TerrainSample s = t.sampleAt(row, column);
+                    for (int k = 0; k < 4; ++k)
+                        if (tr::sampleLayer(s, k).channelId == l) return int(tr::slotRelativeOpacity(s, k));
+                    return 0;
+                };
+                const std::string paintedTexture = ctx.map->textureLayers[size_t(layer - 1)].textureName;
+                const auto textureRelativeOpacity = [&]() {    // the painted texture's relative opacity at the point, whatever its layer number
+                    for (size_t k = 0; k < ctx.map->textureLayers.size(); ++k)
+                        if (ctx.map->textureLayers[k].textureName == paintedTexture && relativeOpacityAt(int(k) + 1) >= 254) return true;
+                    return false;
+                };
+                client.selectedLayer_ = layer - 1;
+                client.setBrushToLayer(size_t(layer - 1));
+                client.paintTool = 1;
+                client.paintBrush.radius = 6.0f;
+                client.paintBrush.strength = 1.0f;
+                client.paintBrush.hardness = 1.0f;
+                const size_t undoBefore = client.undoStack_.size();
+                bool ok = client.paintDab(point) && client.paintDab(tr::Vec3{point.x + 3.0f, 0.0f, point.z});
+                client.paintEndStroke();
+                const bool painted = ok && relativeOpacityAt(layer) >= 254 && client.undoStack_.size() == undoBefore + 1 && client.hasUnsavedChanges();
+                client.paintTool = 2;                   // erasing the only layer left there changes nothing: no undo step
+                client.paintBrush.radius = 1.0f;
+                client.paintDab(point);
+                client.paintEndStroke();
+                const bool noStep = client.undoStack_.size() == undoBefore + 1 && relativeOpacityAt(layer) >= 254;
+                const std::vector<tr::TerrainSample> paintedSamples = t.allSamples();
+                frames(editor, device, 3);              // the panel's paint section, the region upload
+                ok = ok && client.moveTerrainLayer(size_t(layer - 1), layer - 1 > 0 ? -1 : +1);
+                const bool movedKeeps = ok && textureRelativeOpacity();
+                client.syncBrushLayers();               // the brush follows its layer to its new number
+                const int brushNow = client.paintBrush.slot0.channelId;
+                const bool brushFollows = brushNow >= 1 && size_t(brushNow) <= ctx.map->textureLayers.size() &&
+                                          ctx.map->textureLayers[size_t(brushNow - 1)].textureName == paintedTexture;
+                client.paintTool = 3;                   // pick: the brush takes the painted spot's slots, the terrain unchanged
+                const std::vector<tr::TerrainSample> beforePick = t.allSamples();
+                client.paintDab(point);
+                client.paintDab(tr::Vec3{point.x + 1.0f, 0.0f, point.z});   // the rest of the press paints nothing
+                client.paintEndStroke();
+                const tr::TerrainSample pickedFrom = t.sampleAt(row, column);
+                bool picked = client.paintTool == 1 && sameAs(beforePick);
+                for (int k = 0; k < 4; ++k) {
+                    const tr::TextureLayerInfo& b = tr::sampleLayer(pickedFrom, k);
+                    const BrushLayer& p = brushSlot(client.paintBrush, k);
+                    if (b.opacity > 0 && (p.channelId != b.channelId || p.opacity != b.opacity)) picked = false;
+                }
+                client.paintTool = 1;
+                client.undo();
+                client.undo();
+                const bool undone = sameAs(original) && client.undoStack_.size() == undoBefore;
+                client.redo();
+                const bool redone = sameAs(paintedSamples);
+                client.redo();
+                const bool redoneMoved = textureRelativeOpacity();
+                const std::vector<tr::TerrainSample> beforeFill = t.allSamples();
+                ok = ok && client.fillTerrainLayer(0);
+                const bool filled = ok && relativeOpacityAt(1) >= 254;
+                client.undo();
+                const bool fillUndone = sameAs(beforeFill);
+                frames(editor, device, 2);
+                const bool saved = client.saveMap();
+                bool readBack = false;
+                try {
+                    const tr::GlmArchive check(copyArchive.string());
+                    const tr::Terrain read = tr::readTerrain(check);
+                    const std::vector<tr::TerrainSample> a = read.allSamples(), b = t.allSamples();
+                    readBack = a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(tr::TerrainSample)) == 0 && !sameAs(original);
+                } catch (const std::exception&) {}
+                std::printf("      terrain paint: layer %d at (%.0f, %.0f) painted %d, no-change stroke no step %d, kept over a layer move %d, undo %d, "
+                            "redo %d / %d, fill %d undone %d, saved %d, read back %d\n",
+                            layer, point.x, point.z, painted ? 1 : 0, noStep ? 1 : 0, movedKeeps ? 1 : 0, undone ? 1 : 0, redone ? 1 : 0,
+                            redoneMoved ? 1 : 0, filled ? 1 : 0, fillUndone ? 1 : 0, saved ? 1 : 0, readBack ? 1 : 0);
+                std::printf("      terrain brush: follows a layer move %d, pick %d\n", brushFollows ? 1 : 0, picked ? 1 : 0);
+                check(brushFollows && picked, "terrain brush: its layer follows a layer move; Pick loads a sample without painting");
+                check(painted && noStep && movedKeeps && undone && redone && redoneMoved && filled && fillUndone && saved && readBack,
+                      "terrain paint: stroke, undo / redo across a layer move, fill, saved into a copy of the archive and read back");
+
+                // Clutter sets (still on the copy): a new set with one model, grown by layer 1, renamed (the layer follows), a model value
+                // edited, saved and read back; deleted (the layer's reference goes) and the delete undone.
+                {
+                    const size_t setsBefore = client.tribbleBlocks_.size();
+                    tr::TribbleSet fresh;
+                    fresh.name = "Smoke clutter";
+                    fresh.format = 5;
+                    tr::TribbleLayer grass;
+                    grass.geoName = "flora_foreas_gen_grass01_v01.geo";
+                    grass.density = 0.2f;
+                    grass.flags = 1;
+                    grass.castsShadows = 1;
+                    fresh.tribbleVec.push_back(grass);
+                    bool ok2 = client.addClutterSet(fresh) && client.tribbleBlocks_.size() == setsBefore + 1;
+                    tr::TextureLayer first = ctx.map->textureLayers[0];
+                    first.tribbleSets.push_back("Smoke clutter");
+                    ok2 = ok2 && client.setTerrainLayer(0, first);
+                    const size_t index = client.tribbleBlocks_.size() - 1;
+                    ok2 = ok2 && client.renameClutterSet(index, "Smoke clutter 2");
+                    const auto countIn = [&](size_t layer, const char* name) {
+                        const std::vector<std::string>& v = ctx.map->textureLayers[layer].tribbleSets;
+                        return std::count(v.begin(), v.end(), std::string(name));
+                    };
+                    const bool renamed = countIn(0, "Smoke clutter 2") == 1 && countIn(0, "Smoke clutter") == 0;
+                    tr::TribbleSet edited = tr::parseTribbleSetBlock(client.tribbleBlocks_[index]);
+                    edited.tribbleVec[0].flags = 0;                       // not swaying
+                    edited.tribbleVec[0].fadeDistance = 42.0f;
+                    ok2 = ok2 && client.setClutterSet(index, edited);
+                    const auto parsedNow = std::find_if(ctx.map->tribbleSets.begin(), ctx.map->tribbleSets.end(),
+                                                        [](const tr::TribbleSet& s) { return s.name == "Smoke clutter 2"; });
+                    const bool live = parsedNow != ctx.map->tribbleSets.end() && parsedNow->tribbleVec.size() == 1 &&
+                                      !tr::tribbleSwaying(parsedNow->tribbleVec[0]) && parsedNow->tribbleVec[0].fadeDistance == 42.0f;
+                    frames(editor, device, 2);
+                    const bool saved2 = client.saveMap();
+                    bool readBack2 = false;
+                    try {
+                        const tr::GlmArchive check2(copyArchive.string());
+                        const std::vector<tr::TribbleSet> sets = tr::readTribbleSets(check2);
+                        const std::vector<tr::TextureLayer> layers = tr::readTextureLayers(check2);
+                        const auto it = std::find_if(sets.begin(), sets.end(), [](const tr::TribbleSet& s) { return s.name == "Smoke clutter 2"; });
+                        readBack2 = sets.size() == setsBefore + 1 && it != sets.end() && it->tribbleVec.size() == 1 &&
+                                    it->tribbleVec[0].geoName == grass.geoName && it->tribbleVec[0].density == 0.2f &&
+                                    it->tribbleVec[0].fadeDistance == 42.0f && !tr::tribbleSwaying(it->tribbleVec[0]) &&
+                                    std::count(layers[0].tribbleSets.begin(), layers[0].tribbleSets.end(), std::string("Smoke clutter 2")) == 1;
+                    } catch (const std::exception&) {}
+                    const size_t undoDepth = client.undoStack_.size();
+                    ok2 = ok2 && client.deleteClutterSet(index);
+                    const bool deleted = client.tribbleBlocks_.size() == setsBefore &&
+                                         countIn(0, "Smoke clutter 2") == 0 &&
+                                         client.undoStack_.size() == undoDepth + 1;
+                    client.undo();
+                    const bool undone2 = client.tribbleBlocks_.size() == setsBefore + 1 &&
+                                         countIn(0, "Smoke clutter 2") == 1;
+                    std::printf("      clutter sets: added %d, renamed with its layer %d, edited live %d, saved %d, read back %d, deleted %d, undone %d\n",
+                                ok2 ? 1 : 0, renamed ? 1 : 0, live ? 1 : 0, saved2 ? 1 : 0, readBack2 ? 1 : 0, deleted ? 1 : 0, undone2 ? 1 : 0);
+                    check(ok2 && renamed && live && saved2 && readBack2 && deleted && undone2,
+                          "clutter sets: add, rename (layers follow), edit a model, save into the copy and read back, delete + undo");
+                }
+                client.paintTool = 0;
+                ctx.map->terrainArchive = std::make_unique<tr::GlmArchive>(realArchive.string());
+                ctx.map->terrain = tr::readTerrain(*ctx.map->terrainArchive);
+                ctx.map->textureLayers = tr::readTextureLayers(*ctx.map->terrainArchive);
+                ctx.map->tribbleSets = tr::readTribbleSets(*ctx.map->terrainArchive);
+                client.terrainLayersReset();
+                ctx.scene->refreshTerrainLayers();
             }
             ctx.map->folder = realFolder;
         }
@@ -1287,13 +1887,13 @@ int main() {
                 check(atStart == 0 && afterTick == 2 && timersAfterTick == 1 && timer && afterTimer == 0 && afterSecondTick == 2 &&
                           std::fabs(timerAt - tickAt - 3.3f) < 0.1f && stopped,
                       "a package's events wait for their markers (Tick, Timer1, Stop)");
-                // Particles towards (PFXT) from the body to itself: vfx_damage_human.pkg's blood splat (connection point 38 towards 11) starts
-                // at Start on the effect proxy.
+                // Particles towards (PFXT) need targets (one system per target, retail trigger): vfx_damage_human.pkg's blood splat
+                // (connection point 38 towards 11) has none in the preview, so nothing plays.
                 assets.showAsset("vfx_damage_human.pkg");
                 frames(editor, device, 5);
                 const size_t towardsSystems = p.scene_ ? p.scene_->liveParticleSystems() : 0;
                 std::printf("      particles towards: %zu systems\n", towardsSystems);
-                check(towardsSystems >= 1, "a particles-towards event plays (vfx_damage_human.pkg's blood splat)");
+                check(towardsSystems == 0, "a particles-towards event without targets plays nothing (vfx_damage_human.pkg's blood splat)");
             }
             {
                 // Out and back: Extract writes the file as the game reads it; a texture goes out as PNG and comes back encoded like the
@@ -1395,7 +1995,8 @@ int main() {
             frames(editor, device, 2);
             UiWorkspace& ui = *editor.ui_;
             check(dockspaceExists("UIDockSpace"), "UI layout built");
-            check(ui.uiExport() && ui.uiExport()->widgets.children.size() == 8 && ui.uiExport()->textures.size() == 1512, "UI export loaded");
+            // The layout is the user's to edit (the Dev copy's mod loader rewrites it): no fixed counts, only that it parsed into roots and definitions.
+            check(ui.uiExport() && !ui.uiExport()->widgets.children.empty() && !ui.uiExport()->textures.empty(), "UI export loaded");
             check(ui.showBranch("FrontEnd"), "UI branch FrontEnd found");
             frames(editor, device, 2);
             size_t visual = 0;
@@ -2013,8 +2614,7 @@ int main() {
                                 patchOnly = false;
                             if (init) {
                                 const tr::Bytes body = patchZip.read(e);
-                                forwards = forwards && std::string(body.begin(), body.end()) ==
-                                                           "__path__.append(__path__[0].replace('rasaedit_text.zip', 'game.zip'))\n";
+                                forwards = forwards && std::string(body.begin(), body.end()) == textpatch::forwardingInit();
                             }
                         }
                         fromGame = reread.moduleArchivePath(conv) == copy &&
@@ -2041,12 +2641,23 @@ int main() {
             }
         }
 
+        textLanguageTests(editor, device, std::filesystem::temp_directory_path() / "rasaedit_smoke_language");
+
         // Navmesh workspace: build Concordia's navmesh with Rasa.NavMesh's defaults, run the path test at Alia Das on the built and the
         // server mesh, save .nav / .cover into the output folder and read the .nav back.
         {
             NavMeshWorkspace& nav = *editor.navmesh_;
             editor.setActive(&nav);
             frames(editor, device, 3);
+            // Rasa.NavMesh's per-map corrections, read from the Rasa.NET source: none for Concordia, a mixed entry for the Ojasa hive.
+            {
+                const std::string source = rasanet::findSource(ctx.setting("rasaNetSource"), ctx.setting("database"));
+                const rasanet::NavMapFixes ojasa = rasanet::navMapFixes(source, "adv_arieki_torden_incline_ojasaattahive");
+                check(!nav.mapFixes.source.empty() && nav.mapFixes.error.empty() && !nav.mapFixes.found, "navmesh corrections read; Concordia has none");
+                check(ojasa.found && !ojasa.fine && ojasa.fineTiles.size() == 659 && ojasa.terrainCuts.size() == 1 && ojasa.offMeshLinks.size() == 2 &&
+                          std::find(ojasa.fineTiles.begin(), ojasa.fineTiles.end(), std::make_pair(5, 19)) == ojasa.fineTiles.end(),
+                      "the Ojasa hive's corrections: 659 fine tiles without (5, 19), 1 terrain cut, 2 links");
+            }
             nav.settings = rasaNavMeshDefaults();
             // Exclude the 20 map objects nearest the Alia Das waypoint (they go in as obstacles).
             std::vector<std::pair<float, size_t>> near;
@@ -2132,11 +2743,35 @@ int main() {
         editor.setActive(editor.server_.get());
         frames(editor, device, 2);
         check(server.selection_.kind == SelectionKind::SpawnPool && ctx.scene->showServer, "server selection and layers kept across switches");
-        SDL_WaitForGPUIdle(device);
+        // File > New Map: the dialog opens with suggested ids and a source map and draws; nothing is created (the game folder is the
+        // user's). Creating a map is checked headless by viewport_test RASA_NEWMAPTEST on a copy of a game folder.
+        {
+            NewMapDialog& dialog = *editor.newMap_;
+            dialog.open();
+            frames(editor, device, 3);
+            check(dialog.spec_.contextId > 0 && dialog.spec_.templateId > 0 && !dialog.spec_.sourceMap.empty() && !dialog.sourceLayers_.empty(),
+                  "New Map dialog: ids suggested, a source map and its texture layers");
+            NewMapSpec taken = dialog.spec_;
+            taken.name = "adv_bootcamp";
+            check(!validateNewMap(taken, *ctx.assets, *ctx.gameData, server.mapInfoContextIds()).empty(), "New Map refuses an existing map's name");
+            taken.name = "rasaedit_smoke_unused";
+            taken.contextId = 1220;
+            check(!validateNewMap(taken, *ctx.assets, *ctx.gameData, server.mapInfoContextIds()).empty(), "New Map refuses a context id in use");
+            // The map_info step on the database copy: a row added (a migration), read back once, the id then refused.
+            std::string error;
+            const int32_t id = dialog.spec_.contextId;
+            const size_t before = server.mapInfoContextIds().size();
+            const bool added = server.addMapInfo(id, "rasaedit_smoke_map", 7, 0, error);
+            const std::vector<int32_t> after = server.mapInfoContextIds();
+            check(added && after.size() == before + 1 && std::count(after.begin(), after.end(), id) == 1 &&
+                      server.database_->contextIdForMap("rasaedit_smoke_map") == id,
+                  ("New Map's map_info row saved and read back once" + (error.empty() ? std::string() : ": " + error)).c_str());
+        }
+        gpu::WaitForIdle(device);
         editor.releaseGpuResources();
     }
     ImGui::DestroyContext();
-    SDL_DestroyGPUDevice(device);
+    gpu::DestroyDevice(device);
     SDL_Quit();
     std::printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;

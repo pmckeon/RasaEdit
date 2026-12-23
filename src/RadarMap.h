@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Gpu.h"
 #include "gamedata.h"
 #include "dds.h"
 
@@ -13,12 +14,12 @@
 // into one texture (row 0 = top = largest z), with the world rectangle it covers.
 class RadarMap {
 public:
-    RadarMap(SDL_GPUDevice* device, const std::string& radarArchivePath, int32_t mapTemplateId, int32_t regionId, const tr::RadarInfo& info);
+    RadarMap(gpu::Device* device, const std::string& radarArchivePath, int32_t mapTemplateId, int32_t regionId, const tr::RadarInfo& info);
     ~RadarMap();
     RadarMap(const RadarMap&) = delete;
     RadarMap& operator=(const RadarMap&) = delete;
 
-    SDL_GPUTexture* texture() const { return texture_; }
+    gpu::Texture* texture() const { return texture_; }
     float leftX() const { return leftX_; }
     float rightX() const { return rightX_; }
     float topZ() const { return topZ_; }
@@ -36,8 +37,8 @@ public:
                                              int32_t& tilesPresent);
 
 private:
-    SDL_GPUDevice* device_ = nullptr;
-    SDL_GPUTexture* texture_ = nullptr;
+    gpu::Device* device_ = nullptr;
+    gpu::Texture* texture_ = nullptr;
     float leftX_ = 0, rightX_ = 0, topZ_ = 0, bottomZ_ = 0;
     int32_t tilesPresent_ = 0;
     int32_t tilesTotal_ = 0;

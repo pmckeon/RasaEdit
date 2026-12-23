@@ -4,6 +4,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cctype>
 #include <map>
 #include <cstdio>
@@ -1308,6 +1309,15 @@ std::string GameData::moduleArchivePath(const std::string& module) const {
 void GameData::reloadArchive(const std::map<std::string, py::Ref>& updated) { reloadArchives(archivePaths(), updated); }
 
 void GameData::reloadArchives(const std::vector<std::string>& zipPaths, const std::map<std::string, py::Ref>& updated) {
+    // (compactMutex_ before cacheMutex_, the order the compact tables' builders take them)
+    {
+        std::lock_guard<std::mutex> compactLock(compactMutex_);   // read again from the new modules on next use
+        stringsBuilt_ = classesBuilt_ = vizBuilt_ = false;
+        strings_ = CompactStrings{};
+        classes_.clear();
+        classNames_.clear();
+        viz_.clear();
+    }
     std::lock_guard<std::mutex> lock(cacheMutex_);
     std::vector<std::unique_ptr<ZipArchive>> zips;
     for (const std::string& path : zipPaths) zips.push_back(std::make_unique<ZipArchive>(path));
@@ -1324,23 +1334,100 @@ const py::Object* GameData::global(const std::string& module, const std::string&
     return py::dictGet(&this->module(module), variable);
 }
 
+void GameData::dropModule(const std::string& module) {
+    std::lock_guard<std::mutex> lock(cacheMutex_);
+    cache_.erase(toLowerAscii(module));
+}
+
+const GameData::CompactStrings& GameData::compactStrings() {
+    std::lock_guard<std::mutex> lock(compactMutex_);
+    if (!stringsBuilt_) {
+        const py::Object* lookup = global("generated.client.stringtable", "lookup");
+        if (lookup && lookup->kind == py::Kind::Dict)
+            for (const auto& entry : lookup->entries) {
+                if (!py::isInt(entry.first.get())) continue;
+                strings_.index.emplace_back(int32_t(py::asInt(entry.first.get())), uint32_t(strings_.text.size()));
+                strings_.text += py::asString(entry.second.get());
+                strings_.text += '\0';
+            }
+        std::stable_sort(strings_.index.begin(), strings_.index.end(), [](const std::pair<int32_t, uint32_t>& a, const std::pair<int32_t, uint32_t>& b) {
+            return a.first < b.first;
+        });
+        strings_.index.shrink_to_fit();
+        strings_.text.shrink_to_fit();
+        stringsBuilt_ = true;
+        dropModule("generated.client.stringtable");
+    }
+    return strings_;
+}
+
+const std::vector<GameData::CompactClass>& GameData::compactClasses() {
+    std::lock_guard<std::mutex> lock(compactMutex_);
+    if (!classesBuilt_) {
+        const py::Object* lookup = global("generated.client.entityclass", "lookup");
+        if (lookup && lookup->kind == py::Kind::Dict)
+            for (const auto& entry : lookup->entries) {
+                if (!py::isInt(entry.first.get())) continue;
+                const py::Object* mesh = py::item(entry.second.get(), 1);
+                classes_.push_back(CompactClass{int32_t(py::asInt(entry.first.get())), uint32_t(classNames_.size()),
+                                                py::isInt(mesh) ? int32_t(py::asInt(mesh)) : -1});
+                classNames_ += py::asString(py::item(entry.second.get(), 0));
+                classNames_ += '\0';
+            }
+        std::stable_sort(classes_.begin(), classes_.end(), [](const CompactClass& a, const CompactClass& b) { return a.classId < b.classId; });
+        classes_.shrink_to_fit();
+        classNames_.shrink_to_fit();
+        classesBuilt_ = true;
+        dropModule("generated.client.entityclass");
+    }
+    return classes_;
+}
+
+const std::vector<GameData::CompactViz>& GameData::compactViz() {
+    std::lock_guard<std::mutex> lock(compactMutex_);
+    if (!vizBuilt_) {
+        const py::Object* lookup = global("generated.client.vizsetting", "lookup");
+        if (lookup && lookup->kind == py::Kind::Dict)
+            for (const auto& entry : lookup->entries) {
+                if (!py::isInt(entry.first.get())) continue;
+                const py::Object* layer = py::item(entry.second.get(), 2);
+                const py::Object* flag = py::item(entry.second.get(), 5);
+                viz_.push_back(CompactViz{int32_t(py::asInt(entry.first.get())), py::isInt(layer) ? int32_t(py::asInt(layer)) : INT32_MIN,
+                                          py::isInt(flag) && py::asInt(flag) != 0});
+            }
+        std::stable_sort(viz_.begin(), viz_.end(), [](const CompactViz& a, const CompactViz& b) { return a.classId < b.classId; });
+        viz_.shrink_to_fit();
+        vizBuilt_ = true;
+        dropModule("generated.client.vizsetting");
+    }
+    return viz_;
+}
+
+namespace {
+template <class T>
+const T* findClass(const std::vector<T>& v, int32_t id) {
+    auto it = std::lower_bound(v.begin(), v.end(), id, [](const T& a, int32_t b) { return a.classId < b; });
+    return it != v.end() && it->classId == id ? &*it : nullptr;
+}
+}  // namespace
+
 std::string GameData::stringById(int32_t stringId) {
-    return py::asString(py::dictGet(global("generated.client.stringtable", "lookup"), stringId));
+    const CompactStrings& s = compactStrings();
+    auto it = std::lower_bound(s.index.begin(), s.index.end(), stringId, [](const std::pair<int32_t, uint32_t>& a, int32_t b) { return a.first < b; });
+    return it != s.index.end() && it->first == stringId ? std::string(s.text.c_str() + it->second) : std::string();
 }
 
 std::vector<std::pair<int32_t, std::string>> GameData::stringsWithExtension(const std::string& extension) {
     std::vector<std::pair<int32_t, std::string>> out;
-    const py::Object* lookup = global("generated.client.stringtable", "lookup");
-    if (!lookup || lookup->kind != py::Kind::Dict) return out;
+    const CompactStrings& table = compactStrings();
     const auto lower = [](std::string s) {
         for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
         return s;
     };
     const std::string ext = lower(extension);
-    for (const auto& entry : lookup->entries) {
-        if (!py::isString(entry.second.get())) continue;
-        const std::string s = py::asString(entry.second.get());
-        if (s.size() >= ext.size() && lower(s.substr(s.size() - ext.size())) == ext) out.push_back({int32_t(py::asInt(entry.first.get())), s});
+    for (const auto& entry : table.index) {
+        const std::string s = table.text.c_str() + entry.second;
+        if (!s.empty() && s.size() >= ext.size() && lower(s.substr(s.size() - ext.size())) == ext) out.push_back({entry.first, s});
     }
     std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
     return out;
@@ -1477,12 +1564,13 @@ std::vector<MapScreenMarker> GameData::factionedMapMarkers(int32_t templateId) {
 }
 
 std::string GameData::className(int32_t classId) {
-    return py::asString(py::item(py::dictGet(global("generated.client.entityclass", "lookup"), classId), 0));
+    const CompactClass* c = findClass(compactClasses(), classId);
+    return c ? std::string(classNames_.c_str() + c->name) : std::string();
 }
 
 int32_t GameData::classMeshId(int32_t classId) {
-    const py::Object* mesh = py::item(py::dictGet(global("generated.client.entityclass", "lookup"), classId), 1);
-    return py::isInt(mesh) ? int32_t(py::asInt(mesh)) : -1;
+    const CompactClass* c = findClass(compactClasses(), classId);
+    return c ? c->meshId : -1;
 }
 
 std::string GameData::classMeshName(int32_t classId) {
@@ -1491,13 +1579,13 @@ std::string GameData::classMeshName(int32_t classId) {
 }
 
 int32_t GameData::classCullingLayer(int32_t classId) {
-    const py::Object* layer = py::item(py::dictGet(global("generated.client.vizsetting", "lookup"), classId), 2);
-    return py::isInt(layer) ? int32_t(py::asInt(layer)) : 3;
+    const CompactViz* v = findClass(compactViz(), classId);
+    return v && v->cullingLayer != INT32_MIN ? v->cullingLayer : 3;
 }
 
 bool GameData::classCastsShadow(int32_t classId) {
-    const py::Object* flag = py::item(py::dictGet(global("generated.client.vizsetting", "lookup"), classId), 5);
-    return py::isInt(flag) && py::asInt(flag) != 0;
+    const CompactViz* v = findClass(compactViz(), classId);
+    return v && v->castsShadow;
 }
 
 bool GameData::classHue(int32_t classId, HueColour& hue1, HueColour& hue2) {
@@ -1563,6 +1651,26 @@ GameData::UsableAnimation GameData::usableStateAnimation(int32_t classId, int32_
     return out;
 }
 
+GameData::UsableAnimation GameData::objectSpecAnimation(int32_t specId, int32_t meshId) {
+    UsableAnimation out;
+    const py::Object* spec = py::dictGet(global("generated.client.animationdata", "objectAnimationSpecification"), specId);
+    if (!spec || !py::isInt(py::item(spec, 2))) return out;
+    out.type = py::isInt(py::item(spec, 1)) ? int32_t(py::asInt(py::item(spec, 1))) : 0;
+    if (py::isInt(py::item(spec, 3))) out.delayLower = int32_t(py::asInt(py::item(spec, 3)));
+    if (py::isInt(py::item(spec, 4))) out.delayUpper = int32_t(py::asInt(py::item(spec, 4)));
+    const int32_t familyId = int32_t(py::asInt(py::item(spec, 2)));
+    const py::Object* animations = py::dictGetTuple(global("generated.client.animationdata", "animationFamilyObject"), {familyId, meshId});
+    for (size_t k = 0; k < py::length(animations); ++k) {
+        const py::Object* a = py::item(animations, k);
+        if (!py::isInt(py::item(a, 0))) continue;
+        FamilyAnimation f;
+        f.name = stringById(int32_t(py::asInt(py::item(a, 0))));
+        f.frequency = py::isInt(py::item(a, 1)) ? int32_t(py::asInt(py::item(a, 1))) : 1;
+        if (!f.name.empty()) out.animations.push_back(std::move(f));
+    }
+    return out;
+}
+
 std::string GameData::mapTemplateName(int32_t templateId) {
     return py::asString(py::dictGet(global("generated.client.maptemplate", "lookup"), templateId));
 }
@@ -1575,6 +1683,27 @@ std::vector<int32_t> GameData::contextIdsForMapTemplate(int32_t templateId) {
         if (py::asInt(py::item(entry.second.get(), 3), -1) == templateId) ids.push_back(int32_t(py::asInt(entry.first.get())));
     std::sort(ids.begin(), ids.end());
     return ids;
+}
+
+std::map<std::string, std::string> GameData::mapDisplayNames() {
+    std::map<std::string, std::string> names;
+    const py::Object* lookup = global("generated.client.gamecontext", "lookup");
+    const py::Object* language = global("generated.client.language.english.gamecontextlanguage", "lookup");
+    if (lookup == nullptr || lookup->kind != py::Kind::Dict) return names;
+    std::vector<std::pair<int64_t, std::string>> contexts;
+    for (const auto& entry : lookup->entries) {
+        const std::string folder = py::asString(py::item(entry.second.get(), 0));
+        if (!folder.empty()) contexts.emplace_back(py::asInt(entry.first.get()), folder);
+    }
+    std::sort(contexts.begin(), contexts.end());
+    for (const auto& [id, folder] : contexts) {
+        std::string key = folder;
+        for (char& c : key) c = char(std::tolower(static_cast<unsigned char>(c)));
+        if (names.count(key)) continue;
+        const py::Object* name = py::dictGet(language, id);
+        if (name && py::isString(name) && !py::asString(name).empty()) names[key] = py::asString(name);
+    }
+    return names;
 }
 
 bool GameData::radarInfo(int32_t contextId, int32_t regionId, RadarInfo& info) {
@@ -1735,7 +1864,8 @@ std::vector<AccessoryAttachment> GameData::itemAccessories(int32_t itemClassId, 
     for (size_t k = 0; k < py::length(list); ++k) {
         const py::Object* pair = py::item(list, k);
         AccessoryAttachment a;
-        a.mesh = stringById(int32_t(py::asInt(py::item(pair, 0))));
+        a.meshId = int32_t(py::asInt(py::item(pair, 0)));
+        a.mesh = stringById(a.meshId);
         a.connectionPoint = int32_t(py::asInt(py::item(pair, 1)));
         if (!a.mesh.empty()) out.push_back(a);
     }
@@ -1767,10 +1897,9 @@ std::vector<int32_t> GameData::meshStringIds(const std::string& meshName) {
         return s;
     };
     const std::string want = lower(meshName);
-    const py::Object* lookup = global("generated.client.stringtable", "lookup");
-    if (!lookup || lookup->kind != py::Kind::Dict) return out;
-    for (const auto& entry : lookup->entries)
-        if (py::isString(entry.second.get()) && lower(py::asString(entry.second.get())) == want) out.push_back(int32_t(py::asInt(entry.first.get())));
+    const CompactStrings& table = compactStrings();
+    for (const auto& entry : table.index)
+        if (lower(table.text.c_str() + entry.second) == want) out.push_back(entry.first);
     std::sort(out.begin(), out.end());
     return out;
 }

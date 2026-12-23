@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Gpu.h"
 #include "trformats.h"
 
 #include <SDL3/SDL.h>
@@ -8,16 +9,16 @@
 #include <vector>
 
 // Top-down hill-shaded image of a map's terrain, uploaded as an SDL GPU texture
-// (usable directly as an ImGui texture: ImTextureID is SDL_GPUTexture* in imgui 1.92.2+).
+// (usable directly as an ImGui texture: ImTextureID is gpu::Texture* in imgui 1.92.2+).
 // Image row 0 is the terrain's minimum z; draw it with z pointing up the screen (flip V).
 class TerrainOverview {
 public:
-    TerrainOverview(SDL_GPUDevice* device, const tr::Terrain& terrain, uint32_t maxSize = 1024);
+    TerrainOverview(gpu::Device* device, const tr::Terrain& terrain, uint32_t maxSize = 1024);
     ~TerrainOverview();
     TerrainOverview(const TerrainOverview&) = delete;
     TerrainOverview& operator=(const TerrainOverview&) = delete;
 
-    SDL_GPUTexture* texture() const { return texture_; }
+    gpu::Texture* texture() const { return texture_; }
     uint32_t width() const { return width_; }
     uint32_t height() const { return height_; }
     // World-space rectangle the image covers (x across, z up).
@@ -31,8 +32,8 @@ public:
                                            uint32_t& step);
 
 private:
-    SDL_GPUDevice* device_ = nullptr;
-    SDL_GPUTexture* texture_ = nullptr;
+    gpu::Device* device_ = nullptr;
+    gpu::Texture* texture_ = nullptr;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     float minX_ = 0, maxX_ = 0, minZ_ = 0, maxZ_ = 0;

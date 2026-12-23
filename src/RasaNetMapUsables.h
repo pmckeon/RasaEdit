@@ -7,9 +7,13 @@
 // class, position, state, ...), written through a few helpers (DissectionTable, Running, Monitor, ...). The editor reads that source
 // file - so it follows upstream changes - rather than copying it: Rasa.Game/Data/UseObjectState.cs for the state names,
 // MapUsables.cs for the map constants, the helpers and the table.
+#include "trformats.h"
+
 #include <cstdint>
 #include <map>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace rasanet {
 
@@ -25,6 +29,19 @@ std::string findSource(const std::string& configured, const std::string& databas
 
 // The states Rasa.NET sends for the usables of map context `mapContextId`, read from the source at `sourceRoot`.
 MapUsableStates mapUsableStates(const std::string& sourceRoot, uint32_t mapContextId);
+
+// Rasa.NavMesh's corrections to one map's navmesh (Rasa.NavMesh/MapNavFixes.cs, read from the source like MapUsables.cs): what its
+// builder applies whenever it builds that map without a --profile, where the ordinary build leaves parts no path joins.
+struct NavMapFixes {
+    bool found = false;                      // the table has an entry for the map
+    bool fine = false;                       // the whole map on the fine grid (BuildSettings.Fine)
+    std::vector<std::pair<int, int>> fineTiles;                     // x, z on the 51.2 m tile grid: these tiles only on the fine grid
+    std::vector<std::pair<tr::Vec3, tr::Vec3>> terrainCuts;         // boxes (min, max): terrain triangles with their centre inside are left out
+    std::vector<std::pair<tr::Vec3, tr::Vec3>> offMeshLinks;        // two-way links from point to point
+    std::string error;                       // the source was found but not understood (then nothing is applied)
+    std::string source;                      // the MapNavFixes.cs that was read ("" = no Rasa.NET source, or an older one without it)
+};
+NavMapFixes navMapFixes(const std::string& gameSourceFolder, const std::string& mapName);
 
 // The server's navmesh folder (<map name>.nav files, Rasa.Navigation/NavMeshFile.cs): `configured` when set, else - as the server's
 // NavMeshManager.ResolveDirectory falls back to it - the `navmesh` folder of the repository holding Rasa.NET.sln above the Rasa.Game

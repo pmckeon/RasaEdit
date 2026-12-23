@@ -207,6 +207,7 @@ std::vector<PlacedLight> readLights(const Bytes& data, const std::map<std::strin
         light.castsShadows = flag(p, "CastsShadows");
         light.isStatic = flag(p, "IsStatic", true);
         if (p.count("RenderMode")) light.renderMode = uint32_t(std::strtoul(p.at("RenderMode").c_str(), nullptr, 10));
+        light.priority = number(p, "Priority", 1);
         light.shadowQuality = uint32_t(number(p, "ShadowQuality", 0));
         light.shadowOpacity = number(p, "ShadowOpacity", 1);
         light.shadowSoftness = number(p, "ShadowSoftness", 1);
@@ -226,6 +227,7 @@ std::vector<PlacedLight> readLights(const Bytes& data, const std::map<std::strin
         light.range = number(p, "Range", 10);
         light.falloffPercent = number(p, "FalloffPercent", 1);
         auto orientation = p.find("WorldOrientation");
+        light.hasWorldOrientation = orientation != p.end();
         if (orientation == p.end()) orientation = p.find("LocalOrientation");
         if (orientation != p.end()) {
             const std::vector<float> q = numbers(orientation->second);
@@ -641,6 +643,14 @@ std::vector<LightModifier> readLightModifiers(const Bytes& data) {
             } else if (cls == "RotationModifier") {
                 track.kind = LightModifierTrack::Kind::Rotation;
                 track.axis = vec3(p, "RotationAxis", Vec3{0, 1, 0});
+            } else if (cls == "BackColorModifier") {
+                track.kind = LightModifierTrack::Kind::BackColor;
+                track.colour1 = vec3(p, "Color1", Vec3{1, 1, 1});
+                track.colour2 = vec3(p, "Color2", Vec3{1, 1, 1});
+            } else if (cls == "ConeAngleModifier" || cls == "PenumbraAngleModifier") {
+                track.kind = cls == "ConeAngleModifier" ? LightModifierTrack::Kind::ConeAngle : LightModifierTrack::Kind::PenumbraAngle;
+                track.angle1 = number(p, "Angle1");
+                track.angle2 = number(p, "Angle2");
             } else if (cls == "RangeModifier") {
                 track.kind = LightModifierTrack::Kind::Range;
                 track.range1 = number(p, "Range1");
@@ -746,20 +756,23 @@ float sampleLayerAlpha(const SkyLayer& layer, float time) {
 }
 
 Vec3 skyLayerDirection(const SkyLayer& layer, const Vec3& direction, float time, int day) {
-    // InitialRoll turns the other way to the other angles here (fitted to in-game shadows: Concordia Wilderness'
-    // sun layer, roll -30 deg, puts the 12:00 sun east at (0.5, 0.87, 0); the opposite sign put it west and lit
-    // faces that are dark in game). The engine's own rotation code is not decoded.
-    Vec3 v = rotateAbout(direction, Vec3{0, 0, 1}, -layer.initialRoll);
-    v = rotateAbout(v, Vec3{1, 0, 0}, layer.initialPitch);
-    v = rotateAbout(v, Vec3{0, 1, 0}, layer.initialYaw);
-    // The turn (FUN_00885af0, traced 2026-10-26): frac(RotsPerDay x day) + RotsPerDay x time, wrapped into 0 .. 1 (added / taken 1
-    // at a time), x 2 pi (0x00c2b5e0) about the normalised RotationAxis - so a layer with a fractional RotsPerDay starts each day at a
-    // different angle. The layer's lights take the layer's rotation (FUN_008409d0 in the same loop).
+    // SkyLayer::Update (FUN_00885af0, read in the assembly 2026-11-01): q = D3DXQuaternionMultiply(RotationAxis(axis, 2 pi turns),
+    // m_initialRot), m_initialRot = D3DXQuaternionRotationYawPitchRoll(InitialYaw, InitialPitch, InitialRoll) (FUN_00822f30; SkyLayerData
+    // + 0x28 / + 0x20 / + 0x24, 2007 PDB), set on the layer body's node; the layer's lights take the same q (SkyLight::RotateTo
+    // FUN_008409d0: their direction x D3DXMatrixRotationQuaternion(q)). D3DX's Multiply(q1, q2) = q1 then q2 and YawPitchRoll = roll (z),
+    // pitch (x), yaw (y), all in rotateAbout's numeric sense - so the turn is about RotationAxis in the layer's OWN frame, before the
+    // initial rotation. (Before 2026-11-01 the editor turned about the world axis after the initial rotation, with the roll's sign
+    // flipped to fit Concordia's noon sun - the same noon direction, other times and the moons wrong.)
+    // The turn: frac(RotsPerDay x day) + RotsPerDay x time, wrapped into 0 .. 1 (added / taken 1 at a time), x 2 pi (0x00c2b5e0) - so a
+    // layer with a fractional RotsPerDay starts each day at a different angle.
     const double whole = double(layer.rotationsPerDay) * double(day);
     float turns = float(whole - std::floor(whole)) + layer.rotationsPerDay * (time - std::floor(time));
     while (turns < 0.0f) turns += 1.0f;
     while (turns > 1.0f) turns -= 1.0f;
-    return rotateAbout(v, layer.rotationAxis, turns * 6.2831853f);
+    Vec3 v = rotateAbout(direction, layer.rotationAxis, turns * 6.2831853f);
+    v = rotateAbout(v, Vec3{0, 0, 1}, layer.initialRoll);
+    v = rotateAbout(v, Vec3{1, 0, 0}, layer.initialPitch);
+    return rotateAbout(v, Vec3{0, 1, 0}, layer.initialYaw);
 }
 
 }  // namespace tr

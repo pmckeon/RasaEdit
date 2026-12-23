@@ -1,6 +1,7 @@
 #include "BlenderPanel.h"
 
 #include "EditorContext.h"
+#include "GameConfig.h"
 #include "assetlibrary.h"
 
 #include "imgui.h"
@@ -314,8 +315,9 @@ void BlenderPanel::drawImport(EditorContext& ctx, const std::function<void(const
             ctx.setStatus(log_.back(), true);
         }
     }
-    ImGui::SetItemTooltip("Writes the files into data/rasaedit_patch.glm (replacing entries of the same name). The game reads it once "
-                          "tabula_rasa.cfg names it (below); restart the game to see changes.");
+    ImGui::SetItemTooltip("Writes the files into RasaEdit's mod folder, mods/rasaedit/archives/rasaedit_patch.glm (replacing entries of "
+                          "the same name), and names it in tabula_rasa.cfg [Paths] the way the client's mod loader does; restart the game "
+                          "to see changes. Deleting mods/rasaedit removes them.");
     for (const std::string& line : log_) ImGui::TextWrapped("%s", line.c_str());
 }
 
@@ -337,25 +339,35 @@ void BlenderPanel::drawPatchArchive(EditorContext& ctx) {
             ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "unreadable: %s", e.what());
         }
     }
+    std::error_code oldEc;
+    const bool oldPatch = fs::exists(fs::u8path(ctx.gameRoot) / "data" / "rasaedit_patch.glm", oldEc) ||
+                          fs::exists(fs::u8path(ctx.gameRoot) / "data" / "rasaedit_text.zip", oldEc);
+    if (oldPatch)
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "An earlier version's patch is in data/ - the next write (or the button below) "
+                           "moves it into mods/rasaedit.");
+    const bool off = modcfg::disabled(ctx.gameRoot, modcfg::kRasaEditMod);
     const bool wins = registered && patchArchiveWins(ctx.gameRoot);
-    if (wins) {
-        ImGui::TextColored(ImVec4(0.5f, 0.9f, 0.5f, 1.0f), "tabula_rasa.cfg names it ([Paths] %s), taken first: its files replace the game's.",
-                           patchArchiveKey(ctx.gameRoot).c_str());
-    } else {
-        if (registered)
-            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "tabula_rasa.cfg names it as %s, but the game takes other archives first - files "
-                               "they also hold (e.g. map models in mesh10.glm) are not replaced.", patchArchiveKey(ctx.gameRoot).c_str());
-        else
-            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "tabula_rasa.cfg does not name it yet - the game ignores it.");
-        if (ImGui::Button(registered ? "Fix its key in tabula_rasa.cfg" : "Add it to tabula_rasa.cfg")) {
+    if (off) {
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "mods/mods.cfg disables the rasaedit mod (-rasaedit) - the game ignores it.");
+    } else if (wins) {
+        ImGui::TextColored(ImVec4(0.5f, 0.9f, 0.5f, 1.0f), "tabula_rasa.cfg names it ([Paths] %s), taken before the game's archives: its "
+                           "files replace the game's.", patchArchiveKey(ctx.gameRoot).c_str());
+    } else if (registered) {
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "tabula_rasa.cfg names it as %s, but the game takes another archive first - files "
+                           "it also holds are not replaced.", patchArchiveKey(ctx.gameRoot).c_str());
+    } else if (exists) {
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "tabula_rasa.cfg does not name it yet - the game ignores it.");
+    }
+    if (!off && (oldPatch || (exists && !wins))) {
+        if (ImGui::Button("Update tabula_rasa.cfg")) {
             try {
                 ctx.setStatus(registerPatchArchive(ctx.gameRoot), false);
             } catch (const std::exception& e) {
                 ctx.setStatus(std::string("Changing tabula_rasa.cfg failed: ") + e.what(), true);
             }
         }
-        ImGui::SetItemTooltip("Names data/rasaedit_patch.glm under [Paths] with a key the game takes before every other one (the game reads "
-                              "the keys in its own hash order, not alphabetically). The first change keeps tabula_rasa.cfg.rasaedit-original. "
-                              "Restart the game afterwards.");
+        ImGui::SetItemTooltip("Writes the mods' [Paths] / [Data] lines as the client's mod loader would (keys starting AAA_Mod, taken before "
+                              "the game's own, in mods/mods.cfg order). The first change keeps tabula_rasa.cfg.rasaedit-original. Restart "
+                              "the game afterwards.");
     }
 }

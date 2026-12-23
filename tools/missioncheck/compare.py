@@ -31,3 +31,10 @@ if catalog:
     agree = (failure is None and not startup) or (failure is not None and failure in startup)
     print(f'catalog: server {"ok" if failure is None else "FAILS: " + failure}; editor {len(startup)} start-up error(s) - {"agree" if agree else "DISAGREE"}')
     for l in startup: print('  EDITOR START-UP:', l)
+# Missions the loader makes not operational without a validator diagnostic (counter groups): never offered, readiness unaffected.
+# The server's line carries the catalog's whole operational diagnostic, so only the mission ids are compared.
+import re as _re
+server_off = {int(m) for m in _re.findall(r'^  not operational (\d+):', server, _re.M)}
+editor_off = {int(m) for m in _re.findall(r'^  not operational (\d+) ', editor, _re.M)}
+if server_off or editor_off:
+    print(f'not operational: server {sorted(server_off)}; editor {sorted(editor_off)} - {"agree" if server_off == editor_off else "DISAGREE"}')

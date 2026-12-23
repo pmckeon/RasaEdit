@@ -16,6 +16,9 @@ struct RgbaImage {
     uint32_t width = 0;
     uint32_t height = 0;
     std::vector<Rgba8> pixels;         // row 0 = top
+    // readPng only: each pixel's first channel (grey, or red) at 16 bits - a 16-bit image's full value, 8-bit and smaller ones
+    // scaled to 0..65535 (v x 257), a palette entry's red. For height maps, where 8 bits are too coarse.
+    std::vector<uint16_t> first16;
 };
 
 RgbaImage readPng(const Bytes& data);

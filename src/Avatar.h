@@ -27,6 +27,10 @@ struct AvatarAccessory {
     std::string mesh;
     int32_t connectionPoint = 0;
     uint32_t colour = 0;           // the item's hue, ABGR; 0 = none
+    // The weapon's idle: actor.py UpdateAppearance -> objectanimationmgr.PlayWeaponAnimation(WEAPON_IDLE) plays, on each of the weapon
+    // class's accessories, the pick of animationFamilyObject[(family, mesh)] for spec 1 (Weapon Idle: looping, family 155) through
+    // body.PlayAccessoryAnimation. "" = none (most weapons have no idle animation).
+    std::string animation;
 };
 
 struct AvatarLook {

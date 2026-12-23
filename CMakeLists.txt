@@ -13,7 +13,7 @@ if (CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND NOT DEFINED VCPKG_TARGET_TRIPLET
     set(VCPKG_OVERLAY_TRIPLETS "${CMAKE_CURRENT_SOURCE_DIR}/triplets" CACHE STRING "vcpkg triplet overlays")
 endif()
 
-project ("RasaEdit" VERSION 0.2.1)       # bump with every release build; see CHANGELOG.md
+project ("RasaEdit" VERSION 0.17.1)       # bump with every release build; see CHANGELOG.md
 
 # Find the dependencies from vcpkg
 find_package(SDL3 CONFIG REQUIRED)
@@ -39,6 +39,9 @@ list(APPEND RASAEDIT_SQLITE unofficial::libmariadb)
 add_subdirectory(external/trformats)
 # Recast + Detour (navmesh building and queries; the Navmesh workspace).
 add_subdirectory(external/recastnavigation)
+# The renderer shared with OpenRasa (trrender: the gpu:: Vulkan layer, the Renderer interface, the Vulkan renderer, the shaders; OpenRasa
+# keeps the same copy in its external/trrender). RasaEdit draws forward, without ray tracing.
+add_subdirectory(external/trrender)
 
 add_executable (RasaEdit
     "src/RasaEdit.cpp" "src/RasaEdit.h"
@@ -59,22 +62,23 @@ add_executable (RasaEdit
     "src/Bink.cpp" "src/Bink.h" "src/BinkData.h"
     "src/TerrainOverview.cpp" "src/TerrainOverview.h"
     "src/RadarMap.cpp" "src/RadarMap.h"
-    "src/GpuTexture.cpp" "src/GpuTexture.h"
-    "src/Renderer.cpp" "src/Renderer.h"
+    "src/imgui_impl_gpu.cpp" "src/imgui_impl_gpu.h"
     "src/SceneView.cpp" "src/SceneView.h"
     "src/PvsBuilder.cpp" "src/PvsBuilder.h"
     "src/ClientPvs.cpp"
-    "src/ClientCollision.cpp" "src/Collision.cpp" "src/Collision.h" "src/GameConfig.cpp" "src/GameConfig.h" "src/RasaNetMapUsables.cpp" "src/RasaNetMapUsables.h"
+    "src/ClientCollision.cpp" "src/ClientAttachedLights.cpp" "src/Collision.cpp" "src/Collision.h" "src/GameConfig.cpp" "src/GameConfig.h" "src/RasaNetMapUsables.cpp" "src/RasaNetMapUsables.h"
     "src/ParticleSim.cpp" "src/ParticleSim.h" "src/Beams.cpp" "src/Beams.h"
-    "src/GpuMath.h" "src/MarkerColours.h" "src/ShaderBytecode.h"
+    "src/MarkerColours.h"
     "src/WorldDatabase.cpp" "src/WorldDatabase.h"
     "src/DbConnection.cpp" "src/DbConnection.h"
     "src/Avatar.cpp" "src/Avatar.h"
-    "src/UiCanvas.cpp" "src/UiCanvas.h"
+    "src/UiCanvas.cpp" "src/UiCanvas.h" "src/RichText.cpp" "src/RichText.h"
     "src/UiSchema.cpp" "src/UiSchema.h"
-    "src/UiWorkspace.cpp" "src/UiWorkspace.h" "src/TextWorkspace.cpp" "src/TextWorkspace.h"
+    "src/UiWorkspace.cpp" "src/UiWorkspace.h" "src/TextWorkspace.cpp" "src/TextWorkspace.h" "src/TextLanguages.cpp" "src/TextCsv.cpp" "src/TextCsv.h"
     "src/UiDefinitions.cpp"
     "src/NavMeshBuild.cpp" "src/NavMeshBuild.h" "src/NavMeshWorkspace.cpp" "src/NavMeshWorkspace.h"
+    "src/NewMap.cpp" "src/NewMap.h" "src/NewMapDialog.cpp" "src/NewMapDialog.h"
+    "src/TerrainPalette.cpp" "src/TerrainPalette.h" "src/TerrainPaint.cpp" "src/TerrainPaint.h" "src/ClientTerrainLayers.cpp"
 )
 
 # Version header (RASAEDIT_VERSION = the project version, RASAEDIT_COMMIT = the git commit, "-dirty" with local changes), refreshed
@@ -95,6 +99,7 @@ target_link_libraries(RasaEdit PRIVATE
     imgui::imgui
     Freetype::Freetype
     trformats
+    trrender
     recastnavigation
     ${RASAEDIT_SQLITE}
 )
@@ -116,20 +121,20 @@ function(rasaedit_copy_mariadb_plugins target)
 endfunction()
 rasaedit_copy_mariadb_plugins(RasaEdit)
 
-# Headless rendering test (renders a map offscreen and writes raw RGBA; works on any Vulkan driver).
+# Headless rendering test (renders a map offscreen and writes raw RGBA; any Vulkan driver).
 option(RASAEDIT_BUILD_TESTS "Build the headless viewport test" OFF)
 if (RASAEDIT_BUILD_TESTS)
-    add_executable(viewport_test tests/viewport_test.cpp src/Renderer.cpp src/SceneView.cpp src/PvsBuilder.cpp src/ParticleSim.cpp src/Beams.cpp src/GpuTexture.cpp src/WorldDatabase.cpp src/Migrations.cpp src/DbConnection.cpp src/Avatar.cpp src/UiCanvas.cpp src/UiSchema.cpp src/MissionValidation.cpp src/Json.cpp src/ModelExchange.cpp src/ModelImport.cpp src/GameConfig.cpp src/RasaNetMapUsables.cpp src/NavMeshBuild.cpp)
+    add_executable(viewport_test tests/viewport_test.cpp src/SceneView.cpp src/PvsBuilder.cpp src/ParticleSim.cpp src/Beams.cpp src/WorldDatabase.cpp src/Migrations.cpp src/DbConnection.cpp src/Avatar.cpp src/UiCanvas.cpp src/RichText.cpp src/UiSchema.cpp src/MissionValidation.cpp src/Json.cpp src/ModelExchange.cpp src/ModelImport.cpp src/GameConfig.cpp src/RasaNetMapUsables.cpp src/NavMeshBuild.cpp src/NewMap.cpp src/TerrainPalette.cpp src/TerrainPaint.cpp)
     target_include_directories(viewport_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src "${CMAKE_CURRENT_BINARY_DIR}/generated")
     add_dependencies(viewport_test rasaedit_version)
-    target_link_libraries(viewport_test PRIVATE SDL3::SDL3 Freetype::Freetype trformats recastnavigation ${RASAEDIT_SQLITE})
+    target_link_libraries(viewport_test PRIVATE SDL3::SDL3 Freetype::Freetype trformats trrender recastnavigation ${RASAEDIT_SQLITE})
 
     # Whole-editor smoke test: real ImGui frames and both workspaces, headless.
-    add_executable(ui_smoke_test tests/ui_smoke_test.cpp src/Editor.cpp src/EditorContext.cpp src/ClientWorkspace.cpp src/ClientPvs.cpp src/ClientCollision.cpp src/Collision.cpp src/GameConfig.cpp src/RasaNetMapUsables.cpp src/ServerWorkspace.cpp src/MissionEditor.cpp src/Lookups.cpp src/ModelExchange.cpp src/ModelImport.cpp src/BlenderPanel.cpp src/AssetsWorkspace.cpp src/ModelAnimations.cpp src/MissionValidation.cpp src/Json.cpp src/LootEditor.cpp src/ModuleEditor.cpp src/RecipeEditor.cpp src/Panels.cpp src/AssetPreview.cpp src/SoundPlayer.cpp src/Bink.cpp
-                   src/Renderer.cpp src/SceneView.cpp src/PvsBuilder.cpp src/ParticleSim.cpp src/Beams.cpp src/GpuTexture.cpp src/WorldDatabase.cpp src/Migrations.cpp src/DbConnection.cpp src/Avatar.cpp src/TerrainOverview.cpp src/RadarMap.cpp src/UiCanvas.cpp src/UiSchema.cpp src/UiWorkspace.cpp src/UiDefinitions.cpp src/TextWorkspace.cpp src/NavMeshBuild.cpp src/NavMeshWorkspace.cpp)
+    add_executable(ui_smoke_test tests/ui_smoke_test.cpp src/Editor.cpp src/EditorContext.cpp src/ClientWorkspace.cpp src/ClientPvs.cpp src/ClientCollision.cpp src/ClientAttachedLights.cpp src/Collision.cpp src/GameConfig.cpp src/RasaNetMapUsables.cpp src/ServerWorkspace.cpp src/MissionEditor.cpp src/Lookups.cpp src/ModelExchange.cpp src/ModelImport.cpp src/BlenderPanel.cpp src/AssetsWorkspace.cpp src/ModelAnimations.cpp src/MissionValidation.cpp src/Json.cpp src/LootEditor.cpp src/ModuleEditor.cpp src/RecipeEditor.cpp src/Panels.cpp src/AssetPreview.cpp src/SoundPlayer.cpp src/Bink.cpp
+                   src/imgui_impl_gpu.cpp src/SceneView.cpp src/PvsBuilder.cpp src/ParticleSim.cpp src/Beams.cpp src/WorldDatabase.cpp src/Migrations.cpp src/DbConnection.cpp src/Avatar.cpp src/TerrainOverview.cpp src/RadarMap.cpp src/UiCanvas.cpp src/RichText.cpp src/UiSchema.cpp src/UiWorkspace.cpp src/UiDefinitions.cpp src/TextWorkspace.cpp src/TextLanguages.cpp src/TextCsv.cpp src/NavMeshBuild.cpp src/NavMeshWorkspace.cpp src/NewMap.cpp src/NewMapDialog.cpp src/TerrainPalette.cpp src/ClientTerrainLayers.cpp src/TerrainPaint.cpp)
     target_include_directories(ui_smoke_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src "${CMAKE_CURRENT_BINARY_DIR}/generated")
     add_dependencies(ui_smoke_test rasaedit_version)
-    target_link_libraries(ui_smoke_test PRIVATE SDL3::SDL3 SDL3_mixer::SDL3_mixer imgui::imgui Freetype::Freetype trformats recastnavigation ${RASAEDIT_SQLITE})
+    target_link_libraries(ui_smoke_test PRIVATE SDL3::SDL3 SDL3_mixer::SDL3_mixer imgui::imgui Freetype::Freetype trformats trrender recastnavigation ${RASAEDIT_SQLITE})
     set_property(TARGET ui_smoke_test PROPERTY CXX_STANDARD 20)
     set_property(TARGET viewport_test PROPERTY CXX_STANDARD 20)
     rasaedit_copy_mariadb_plugins(viewport_test)
@@ -139,7 +144,8 @@ endif()
 # ------------------------------------------------------------------------------------------
 # Distribution: only RasaEdit and the Blender add-on (no tests, tools or scripts).
 #   cmake --install out/build/release --prefix <folder>      the distributable folder
-#   cmake --build out/build/release --target package         the same as RasaEdit-<version>-<platform>.zip / .tar.gz
+#   cmake --build out/build/release --target package         the same as RasaEdit-<version>-<platform>.zip / .tar.gz (files at
+#                                                             the archive root)
 # Build the release preset first; the package takes the vcpkg release libraries.
 # ------------------------------------------------------------------------------------------
 if (DEFINED VCPKG_INSTALLED_DIR AND DEFINED VCPKG_TARGET_TRIPLET)
@@ -154,9 +160,7 @@ if (WIN32 AND RASAEDIT_VCPKG AND NOT CMAKE_VERSION VERSION_LESS 3.21)
                 POST_EXCLUDE_REGEXES ".*[Ss][Yy][Ss][Tt][Ee][Mm]32.*" ".*[Ss][Yy][Ss][Ww][Oo][Ww]64.*"
                 DIRECTORIES "${RASAEDIT_VCPKG}/bin"
             RUNTIME DESTINATION .)
-    # The Visual C++ runtime (msvcp140, vcruntime140, vcruntime140_1) beside the executable, so a PC with an older runtime works.
-    set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION .)
-    include(InstallRequiredSystemLibraries)
+    # The Visual C++ runtime is not shipped: a PC without it installs Microsoft's Visual C++ Redistributable (README.md).
 elseif (RASAEDIT_VCPKG AND NOT CMAKE_VERSION VERSION_LESS 3.21)
     # Linux: the binary plus the shared libraries it takes from vcpkg (the LGPL ones, see the triplet); the system's libraries
     # (glibc, libstdc++, ...) stay out.
@@ -186,7 +190,7 @@ if (RASAEDIT_VCPKG)
     endforeach()
 endif()
 install(FILES "external/recastnavigation/License.txt" DESTINATION licenses RENAME "recastnavigation.txt")     # compiled in (zlib licence)
-install(FILES "packaging/README.txt" DESTINATION .)
+install(FILES "README.md" DESTINATION .)
 install(FILES "LICENSE" DESTINATION . RENAME "LICENSE.txt")
 
 # The Blender add-on as blender/rasaedit_addon.zip (Blender: Edit > Preferences > Add-ons > Install from Disk): the add-on folder's
@@ -214,6 +218,10 @@ endif()
 set(CPACK_PACKAGE_NAME "RasaEdit")
 set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
 set(CPACK_PACKAGE_FILE_NAME "RasaEdit-${PROJECT_VERSION}-${RASAEDIT_PLATFORM}")
-set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY ON)
+set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY OFF)   # files at the archive root, no folder inside
 set(CPACK_PACKAGE_DIRECTORY "${CMAKE_BINARY_DIR}/package")
+# The version in the package name comes from git when the package is made (tag, commits since, commit; cmake/PackageVersion.cmake).
+set(CPACK_VERSION_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+set(CPACK_VERSION_PLATFORM "${RASAEDIT_PLATFORM}")
+set(CPACK_PROJECT_CONFIG_FILE "${CMAKE_CURRENT_SOURCE_DIR}/cmake/PackageVersion.cmake")
 include(CPack)

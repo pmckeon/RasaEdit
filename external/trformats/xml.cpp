@@ -4,13 +4,14 @@
 
 namespace tr {
 
-std::string XmlNode::attribute(const std::string& name) const {
+const std::string& XmlNode::attribute(std::string_view name) const {
+    static const std::string empty;
     for (const auto& a : attributes)
         if (a.first == name) return a.second;
-    return "";
+    return empty;
 }
 
-bool XmlNode::hasAttribute(const std::string& name) const {
+bool XmlNode::hasAttribute(std::string_view name) const {
     for (const auto& a : attributes)
         if (a.first == name) return true;
     return false;

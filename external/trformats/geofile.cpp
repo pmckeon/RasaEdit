@@ -1,5 +1,6 @@
 #include "geofile.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 

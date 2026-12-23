@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <unordered_map>
 #include <filesystem>
 #include <fstream>
 #include <system_error>
@@ -309,7 +310,7 @@ float worldHeight(const TerrainHeader& header, uint16_t word) {
     return (h13 & 0x1000) ? y : y - header.bounds.max.y;
 }
 
-const LayerBlend& sampleLayer(const TerrainSample& sample, int index) {
+const TextureLayerInfo& sampleLayer(const TerrainSample& sample, int index) {
     switch (index) {
         case 0: return sample.layer0;
         case 1: return sample.layer1;
@@ -318,20 +319,20 @@ const LayerBlend& sampleLayer(const TerrainSample& sample, int index) {
     }
 }
 
-uint8_t slotCoverage(const TerrainSample& sample, int index) {
-    const uint8_t layer = sampleLayer(sample, index).layerIndex;
-    // The weight of the layer is that of its first slot (FUN_0072aa20).
-    float weight = 0.0f;
+uint8_t slotRelativeOpacity(const TerrainSample& sample, int index) {
+    const uint8_t layer = sampleLayer(sample, index).channelId;
+    // The opacity of the layer is that of its first slot (FUN_0072aa20).
+    float opacity = 0.0f;
     for (int k = 0; k < 4; ++k)
-        if (sampleLayer(sample, k).layerIndex == layer) {
-            weight = sampleLayer(sample, k).weight * (1.0f / 255.0f);
+        if (sampleLayer(sample, k).channelId == layer) {
+            opacity = sampleLayer(sample, k).opacity * (1.0f / 255.0f);
             break;
         }
-    if (layer == 0 || weight <= 0.001f) return 0;     // slots naming layer 0 only feed the base mask
+    if (layer == 0 || opacity <= 0.001f) return 0;     // slots naming layer 0 only feed the base mask
     for (int k = 0; k < 4; ++k)
-        if (sampleLayer(sample, k).layerIndex > layer) weight *= 1.0f - sampleLayer(sample, k).weight * (1.0f / 255.0f);
-    if (weight <= 0.001f) return 0;
-    return static_cast<uint8_t>(std::min(255, static_cast<int>(weight * 255.0f + 0.5f)));   // truncating conversion
+        if (sampleLayer(sample, k).channelId > layer) opacity *= 1.0f - sampleLayer(sample, k).opacity * (1.0f / 255.0f);
+    if (opacity <= 0.001f) return 0;
+    return static_cast<uint8_t>(std::min(255, static_cast<int>(opacity * 255.0f + 0.5f)));   // truncating conversion
 }
 
 uint32_t Terrain::boundedRows() const {
@@ -360,6 +361,57 @@ bool Terrain::heightAtWorld(float x, float z, float& height) const {
     return true;
 }
 
+namespace {
+bool sameLayerSet(const Terrain::LayerSet& a, const Terrain::LayerSet& b) {
+    const auto same = [](const TextureLayerInfo& x, const TextureLayerInfo& y) { return x.channelId == y.channelId && x.opacity == y.opacity; };
+    return same(a.layer0, b.layer0) && same(a.layer1, b.layer1) && same(a.layer2, b.layer2) && same(a.layer3, b.layer3) &&
+           a.gameLayer1 == b.gameLayer1 && a.gameLayer2 == b.gameLayer2;
+}
+
+// The palette entry holding `set`, added when there is none (a patch has at most 128 x 128 distinct sets, within 16 bits).
+uint16_t terrainPaletteIndex(std::vector<Terrain::LayerSet>& palette, const Terrain::LayerSet& set) {
+    for (size_t i = palette.size(); i-- > 0;)
+        if (sameLayerSet(palette[i], set)) return uint16_t(i);
+    palette.push_back(set);
+    return uint16_t(palette.size() - 1);
+}
+}  // namespace
+
+std::vector<TerrainSample> Terrain::allSamples() const {
+    std::vector<TerrainSample> out(sampleCount());
+    for (size_t k = 0; k < out.size(); ++k) out[k] = sampleAtIndex(k);
+    return out;
+}
+
+void Terrain::setSample(uint32_t row, uint32_t column, const TerrainSample& sample) {
+    const uint32_t sx = header.samplesPerPatchX, sz = header.samplesPerPatchZ;
+    const size_t n = size_t(row / sz) * header.patchesX + column / sx;
+    if (patches.size() < size_t(header.patchesX) * header.patchesZ) patches.resize(size_t(header.patchesX) * header.patchesZ);
+    if (patchPresent.size() < patches.size()) patchPresent.resize(patches.size(), 0);
+    Patch& p = patches[n];
+    if (p.words.empty()) {
+        p.words.assign(size_t(sx) * sz, 0);
+        p.layerSets.assign(size_t(sx) * sz, 0);
+        p.palette.assign(1, LayerSet{});
+        patchPresent[n] = 1;
+    }
+    const size_t local = size_t(row % sz) * sx + column % sx;
+    p.words[local] = sample.word;
+    const LayerSet set{sample.layer0, sample.layer1, sample.layer2, sample.layer3, sample.gameLayer1, sample.gameLayer2};
+    if (!sameLayerSet(p.palette[p.layerSets[local]], set)) p.layerSets[local] = terrainPaletteIndex(p.palette, set);
+}
+
+void Terrain::allocateSamples() {
+    const size_t count = size_t(header.patchesX) * header.patchesZ;
+    patches.assign(count, Patch{});
+    patchPresent.assign(count, 1);
+    for (Patch& p : patches) {
+        p.words.assign(size_t(header.samplesPerPatchX) * header.samplesPerPatchZ, 0);
+        p.layerSets.assign(p.words.size(), 0);
+        p.palette.assign(1, LayerSet{});
+    }
+}
+
 Terrain readTerrain(const GlmArchive& glm) {
     const GlmEntry* thd = findSuffix(glm, ".thd");
     if (!thd) throw FormatError("archive has no .thd terrain header");
@@ -370,6 +422,7 @@ Terrain readTerrain(const GlmArchive& glm) {
     const std::string prefix = thd->name.substr(0, underscore);
 
     Terrain terrain;
+    terrain.prefix = prefix;
     terrain.terrainId = uint32_t(std::stoul(thd->name.substr(underscore + 1, dot - underscore - 1)));
     const Bytes headerBytes = glm.read(*thd);
     ByteReader r(headerBytes);
@@ -395,10 +448,10 @@ Terrain readTerrain(const GlmArchive& glm) {
     // (confirmed by in-game heights: 11 of 12 Bootcamp readings within 0.03 m).
     terrain.columns = h.patchesX * sx;
     terrain.rows = h.patchesZ * sz;
-    const size_t count = size_t(terrain.rows) * terrain.columns;
-    terrain.samples.resize(count);
-    terrain.sampleHasData.assign(count, 0);
+    terrain.patches.assign(size_t(h.patchesX) * h.patchesZ, Terrain::Patch{});
     terrain.patchPresent.assign(size_t(h.patchesX) * h.patchesZ, 0);
+    terrain.patchType.assign(size_t(h.patchesX) * h.patchesZ, 2);
+    std::unordered_map<uint64_t, uint16_t> setIndex;
 
     char name[512];
     for (uint32_t n = 0; n < h.patchesX * h.patchesZ; ++n) {
@@ -408,21 +461,30 @@ Terrain readTerrain(const GlmArchive& glm) {
         const Bytes patch = glm.read(*entry);
         if (patch.size() < 4 + size_t(sx) * sz * 12) throw FormatError(std::string(name) + ": too small");
         terrain.patchPresent[n] = 1;
-        const uint32_t row0 = (n / h.patchesX) * sz;
-        const uint32_t column0 = (n % h.patchesX) * sx;
+        terrain.patchType[n] = loadU32(patch.data());
+        Terrain::Patch& out = terrain.patches[n];
+        const size_t count = size_t(sx) * sz;
+        out.words.resize(count);
+        out.layerSets.resize(count);
+        setIndex.clear();
         const uint8_t* p = patch.data() + 4;
-        for (uint32_t i = 0; i < sz; ++i) {
-            for (uint32_t j = 0; j < sx; ++j, p += 12) {
-                const size_t index = size_t(row0 + i) * terrain.columns + column0 + j;
-                TerrainSample& s = terrain.samples[index];
-                s.word = uint16_t(p[0] | (p[1] << 8));
-                s.layer0 = {p[2], p[3]};
-                s.layer1 = {p[4], p[5]};
-                s.layer2 = {p[6], p[7]};
-                s.layer3 = {p[8], p[9]};
-                terrain.sampleHasData[index] = 1;
+        for (size_t k = 0; k < count; ++k, p += 12) {
+            out.words[k] = uint16_t(p[0] | (p[1] << 8));
+            uint64_t key = 0;
+            for (int b = 0; b < 8; ++b) key |= uint64_t(p[2 + b]) << (8 * b);
+            const Terrain::LayerSet set{{p[2], p[3]}, {p[4], p[5]}, {p[6], p[7]}, {p[8], p[9]}, p[10], p[11]};
+            if (p[10] == 0 && p[11] == 0) {
+                auto it = setIndex.find(key);
+                if (it == setIndex.end()) {
+                    it = setIndex.emplace(key, uint16_t(out.palette.size())).first;
+                    out.palette.push_back(set);
+                }
+                out.layerSets[k] = it->second;
+            } else {
+                out.layerSets[k] = terrainPaletteIndex(out.palette, set);
             }
         }
+        out.palette.shrink_to_fit();
     }
     return terrain;
 }
@@ -465,24 +527,120 @@ void writeTerrainObj(const Terrain& terrain, const std::string& path, uint32_t s
     std::fclose(f);
 }
 
-std::vector<TextureLayer> readTextureLayers(const GlmArchive& glm) {
+Bytes writeTerrainHeader(const TerrainHeader& h) {
+    Bytes out;
+    const auto u32 = [&](uint32_t v) { for (int b = 0; b < 4; ++b) out.push_back(uint8_t(v >> (8 * b))); };
+    const auto f32 = [&](float v) { uint32_t u; std::memcpy(&u, &v, 4); u32(u); };
+    u32(h.version);
+    u32(h.terrainFormat);
+    u32(h.unknownGridX);
+    u32(h.unknownGridZ);
+    f32(h.bounds.min.x); f32(h.bounds.min.y); f32(h.bounds.min.z);
+    f32(h.bounds.max.x); f32(h.bounds.max.y); f32(h.bounds.max.z);
+    f32(h.spacing);
+    u32(h.samplesPerPatchX);
+    u32(h.samplesPerPatchZ);
+    u32(h.patchesX);
+    u32(h.patchesZ);
+    return out;
+}
+
+std::string terrainHeaderName(const Terrain& terrain) {
+    return terrain.prefix + "_" + std::to_string(terrain.terrainId) + ".thd";
+}
+
+std::string terrainPatchName(const Terrain& terrain, uint32_t patch) {
+    char name[512];
+    std::snprintf(name, sizeof name, "%s_%x_%u.tpc", terrain.prefix.c_str(), patch, terrain.terrainId);
+    return name;
+}
+
+Bytes writeTerrainPatch(const Terrain& terrain, uint32_t n) {
+    const TerrainHeader& h = terrain.header;
+    const uint32_t sx = h.samplesPerPatchX, sz = h.samplesPerPatchZ;
+    if (n >= h.patchesX * h.patchesZ) throw FormatError("terrain patch index out of range");
+    if (terrain.columns != h.patchesX * sx || terrain.rows != h.patchesZ * sz || terrain.patches.size() != size_t(h.patchesX) * h.patchesZ)
+        throw FormatError("terrain grid does not match its header");
+    Bytes out;
+    out.reserve(4 + size_t(sx) * sz * 12);
+    const uint32_t type = n < terrain.patchType.size() ? terrain.patchType[n] : 2;
+    for (int b = 0; b < 4; ++b) out.push_back(uint8_t(type >> (8 * b)));
+    const uint32_t row0 = (n / h.patchesX) * sz;
+    const uint32_t column0 = (n % h.patchesX) * sx;
+    for (uint32_t i = 0; i < sz; ++i)
+        for (uint32_t j = 0; j < sx; ++j) {
+            const TerrainSample s = terrain.sampleAt(row0 + i, column0 + j);
+            const uint8_t bytes[12] = {uint8_t(s.word), uint8_t(s.word >> 8), s.layer0.channelId, s.layer0.opacity, s.layer1.channelId,
+                                       s.layer1.opacity, s.layer2.channelId, s.layer2.opacity, s.layer3.channelId, s.layer3.opacity,
+                                       s.gameLayer1, s.gameLayer2};
+            out.insert(out.end(), bytes, bytes + 12);
+        }
+    return out;
+}
+
+std::vector<GlmSource> terrainArchiveFiles(const Terrain& terrain) {
+    std::vector<GlmSource> files;
+    files.push_back(GlmSource{terrainHeaderName(terrain), writeTerrainHeader(terrain.header), true, 0});
+    const uint32_t patches = terrain.header.patchesX * terrain.header.patchesZ;
+    for (uint32_t n = 0; n < patches; ++n)
+        if (n < terrain.patchPresent.size() && terrain.patchPresent[n])
+            files.push_back(GlmSource{terrainPatchName(terrain, n), writeTerrainPatch(terrain, n), true, 0});
+    return files;
+}
+
+Bytes writeTextureLayers(const std::vector<TextureLayer>& layers, uint32_t version) {
+    if (version < 3 || version > 4) throw FormatError("texlayers.tab: version " + std::to_string(version));
+    Bytes out;
+    const auto u32 = [&](uint32_t v) { for (int b = 0; b < 4; ++b) out.push_back(uint8_t(v >> (8 * b))); };
+    const auto str = [&](const std::string& s) { out.insert(out.end(), s.begin(), s.end()); out.push_back(0); };
+    u32(version);
+    u32(uint32_t(layers.size()));
+    for (const TextureLayer& layer : layers) {
+        str(layer.name);
+        str(layer.textureName);
+        if (version >= 4) {
+            str(layer.normalMap);
+            str(layer.extraMap);
+        }
+        uint32_t scale;
+        std::memcpy(&scale, &layer.scale, 4);
+        u32(scale);
+        u32(uint32_t(layer.tribbleSets.size()));
+        for (const std::string& set : layer.tribbleSets) str(set);
+    }
+    return out;
+}
+
+uint32_t readTextureLayersVersion(const GlmArchive& glm) {
     const GlmEntry* entry = findSuffix(glm, "_texlayers.tab");
     if (!entry) throw FormatError("archive has no _texlayers.tab");
     const Bytes data = glm.read(*entry);
+    if (data.size() < 4) throw FormatError("texlayers.tab: too small");
+    return loadU32(data.data());
+}
+
+std::vector<TextureLayer> readTextureLayers(const GlmArchive& glm) {
+    const GlmEntry* entry = findSuffix(glm, "_texlayers.tab");
+    if (!entry) throw FormatError("archive has no _texlayers.tab");
+    return parseTextureLayers(glm.read(*entry));
+}
+
+std::vector<TextureLayer> parseTextureLayers(const Bytes& data, uint32_t* versionOut) {
     ByteReader r(data);
     const uint32_t version = r.u32();
     if (version < 3 || version > 4) throw FormatError("texlayers.tab: version " + std::to_string(version));
+    if (versionOut) *versionOut = version;
     const uint32_t count = r.u32();
     std::vector<TextureLayer> layers;
     for (uint32_t k = 0; k < count; ++k) {
         TextureLayer layer;
         layer.name = r.cstr();
-        layer.texture = r.cstr();
+        layer.textureName = r.cstr();
         if (version >= 4) {
             layer.normalMap = r.cstr();
             layer.extraMap = r.cstr();
         }
-        layer.tiling = r.f32();
+        layer.scale = r.f32();
         const uint32_t sets = r.u32();
         for (uint32_t s = 0; s < sets; ++s) layer.tribbleSets.push_back(r.cstr());
         layers.push_back(std::move(layer));
@@ -494,7 +652,10 @@ std::vector<TextureLayer> readTextureLayers(const GlmArchive& glm) {
 std::vector<TribbleSet> readTribbleSets(const GlmArchive& glm) {
     const GlmEntry* entry = findSuffix(glm, "_tribbleset.tab");
     if (!entry) return {};                     // optional: 16 of the 66 shipped terrains have none
-    const Bytes data = glm.read(*entry);
+    return parseTribbleSets(glm.read(*entry));
+}
+
+std::vector<TribbleSet> parseTribbleSets(const Bytes& data) {
     ByteReader r(data);
     r.u32();                                   // version (1)
     const uint32_t count = r.u32();
@@ -506,15 +667,15 @@ std::vector<TribbleSet> readTribbleSets(const GlmArchive& glm) {
         if (set.format < 1 || set.format > 5) throw FormatError("tribbleset.tab: unknown set format " + std::to_string(set.format));
         const uint32_t models = r.u32();
         for (uint32_t m = 0; m < models; ++m) {
-            TribbleModel model;
-            model.model = r.cstr();
+            TribbleLayer model;
+            model.geoName = r.cstr();
             const float density = r.f32();
             model.density = density < 0.001f ? 0.001f : density > 100.0f ? 100.0f : density;
-            model.drawDistance = std::max(r.f32(), 1.0f);
+            model.fadeDistance = std::max(r.f32(), 1.0f);
+            model.alignment = r.u32();
             model.orientation = r.u32();
-            model.randomYaw = r.u32();
-            model.heightMin = r.f32();
-            model.heightMax = r.f32();
+            model.altitudeMin = r.f32();
+            model.altitudeMax = r.f32();
             // FUN_009125f0: each slope limit clamped to 0 .. pi/2.
             auto slope = [](float s) { return s < 0.0f ? 0.0f : double(s) > 1.5707963705062866 ? 1.5707963705062866f : s; };
             model.slopeMin = slope(r.f32());
@@ -524,19 +685,115 @@ std::vector<TribbleSet> readTribbleSets(const GlmArchive& glm) {
                 model.scaleMax = r.f32();
             }
             model.flags = r.u32() != 0 ? 1u : 0u;
-            model.seed = r.u32();
-            if (set.format == 3) model.unknown54 = r.u32() != 0 ? 1 : 0;
-            else if (set.format >= 4) model.unknown54 = r.u8() != 0 ? 1 : 0;
+            model.seedModifier = r.u32();
+            if (set.format == 3) model.castsShadows = r.u32() != 0 ? 1 : 0;
+            else if (set.format >= 4) model.castsShadows = r.u8() != 0 ? 1 : 0;
             if (set.format == 5) {
-                model.unknown24 = r.f32();
-                model.unknown28 = r.f32();
+                model.swayRate = r.f32();
+                model.swayAmplitude = r.f32();
             }
-            set.models.push_back(std::move(model));
+            set.tribbleVec.push_back(std::move(model));
         }
         sets.push_back(std::move(set));
     }
     if (r.remaining() != 0) throw FormatError("tribbleset.tab: trailing bytes");
     return sets;
+}
+
+std::vector<TribbleSetBlock> parseTribbleSetBlocks(const Bytes& data, uint32_t* versionOut) {
+    ByteReader r(data);
+    const uint32_t version = r.u32();
+    if (versionOut) *versionOut = version;
+    const uint32_t count = r.u32();
+    std::vector<TribbleSetBlock> sets;
+    for (uint32_t k = 0; k < count; ++k) {
+        const size_t start = r.tell();
+        TribbleSetBlock set;
+        set.name = r.cstr();
+        set.format = r.u32();
+        if (set.format < 1 || set.format > 5) throw FormatError("tribbleset.tab: unknown set format " + std::to_string(set.format));
+        const uint32_t models = r.u32();
+        for (uint32_t m = 0; m < models; ++m) {
+            r.cstr();
+            r.skip(4 * 8);                     // density .. slopeMax
+            if (set.format >= 2) r.skip(8);    // scale range
+            r.skip(8);                         // flags, seed
+            if (set.format == 3) r.skip(4);
+            else if (set.format >= 4) r.skip(1);
+            if (set.format == 5) r.skip(8);
+        }
+        set.raw.assign(data.begin() + std::ptrdiff_t(start), data.begin() + std::ptrdiff_t(r.tell()));
+        sets.push_back(std::move(set));
+    }
+    if (r.remaining() != 0) throw FormatError("tribbleset.tab: trailing bytes");
+    return sets;
+}
+
+Bytes writeTribbleSetBlocks(const std::vector<TribbleSetBlock>& sets, uint32_t version) {
+    Bytes out;
+    const auto u32 = [&](uint32_t v) { for (int b = 0; b < 4; ++b) out.push_back(uint8_t(v >> (8 * b))); };
+    u32(version);
+    u32(uint32_t(sets.size()));
+    for (const TribbleSetBlock& set : sets) out.insert(out.end(), set.raw.begin(), set.raw.end());
+    return out;
+}
+
+TribbleSet parseTribbleSetBlock(const TribbleSetBlock& block) {
+    std::vector<TribbleSet> sets = parseTribbleSets(writeTribbleSetBlocks({block}, 1));
+    if (sets.size() != 1) throw FormatError("tribbleset.tab: a set block does not read as one set");
+    return std::move(sets.front());
+}
+
+TribbleSetBlock writeTribbleSetBlock(const TribbleSet& set) {
+    Bytes out;
+    const auto u32 = [&](uint32_t v) { for (int b = 0; b < 4; ++b) out.push_back(uint8_t(v >> (8 * b))); };
+    const auto f32 = [&](float v) {
+        uint32_t bits;
+        std::memcpy(&bits, &v, 4);
+        u32(bits);
+    };
+    const auto cstr = [&](const std::string& v) {
+        out.insert(out.end(), v.begin(), v.end());
+        out.push_back(0);
+    };
+    cstr(set.name);
+    u32(5);
+    u32(uint32_t(set.tribbleVec.size()));
+    for (const TribbleLayer& t : set.tribbleVec) {
+        cstr(t.geoName);
+        f32(t.density);
+        f32(t.fadeDistance);
+        u32(t.alignment);
+        u32(t.orientation);
+        f32(t.altitudeMin);
+        f32(t.altitudeMax);
+        f32(t.slopeMin);
+        f32(t.slopeMax);
+        f32(t.scaleMin);
+        f32(t.scaleMax);
+        u32(t.flags);
+        u32(t.seedModifier);
+        out.push_back(t.castsShadows ? 1 : 0);
+        f32(t.swayRate);
+        f32(t.swayAmplitude);
+    }
+    TribbleSetBlock block;
+    block.name = set.name;
+    block.format = 5;
+    block.raw = std::move(out);
+    return block;
+}
+
+void remapTerrainLayers(Terrain& terrain, const std::vector<uint8_t>& map) {
+    // Each patch's palette holds every slot set its samples use, so renumbering the palettes renumbers the samples. (Two sets may
+    // become equal; they stay separate entries, which reads the same.)
+    for (Terrain::Patch& p : terrain.patches)
+        for (Terrain::LayerSet& s : p.palette)
+            for (TextureLayerInfo* blend : {&s.layer0, &s.layer1, &s.layer2, &s.layer3}) {
+                if (blend->channelId == 0 || blend->channelId >= map.size()) continue;
+                blend->channelId = map[blend->channelId];
+                if (blend->channelId == 0) blend->opacity = 0;
+            }
 }
 
 namespace {
@@ -560,7 +817,7 @@ struct TribbleRecord {
     Vec3 position;
     Vec3 normal;
     bool clutter = false;                      // flag 2 (record + 0xE)
-    const TerrainSample* sample = nullptr;
+    TerrainSample sample;
 };
 
 Vec3 tribbleSamplePosition(const Terrain& terrain, uint32_t row, uint32_t column) {
@@ -604,40 +861,40 @@ Vec3 tribbleNormal(const Terrain& terrain, uint32_t row, uint32_t column) {
     return normalize3(sum);
 }
 
-// FUN_0074d010: the four (layer, weight / 255) pairs sorted by layer, then weight (insertion sort FUN_0074e8c0);
-// the first pair of `layer` times (1 - weight) of every pair after it.
-float tribbleLayerWeight(const TerrainSample& sample, uint8_t layer) {
-    struct Pair { uint8_t layer; float weight; };
+// FUN_0074d010: the four (layer, opacity / 255) pairs sorted by layer, then opacity (insertion sort FUN_0074e8c0);
+// the first pair of `layer` times (1 - opacity) of every pair after it.
+float tribbleLayerOpacity(const TerrainSample& sample, uint8_t layer) {
+    struct Pair { uint8_t layer; float opacity; };
     Pair pairs[4];
     bool found = false;
     for (int k = 0; k < 4; ++k) {
-        pairs[k] = Pair{sampleLayer(sample, k).layerIndex, float(sampleLayer(sample, k).weight * (1.0 / 255.0))};
+        pairs[k] = Pair{sampleLayer(sample, k).channelId, float(sampleLayer(sample, k).opacity * (1.0 / 255.0))};
         if (pairs[k].layer == layer) found = true;
     }
     if (!found) return 0.0f;
-    std::stable_sort(pairs, pairs + 4, [](const Pair& a, const Pair& b) { return a.layer < b.layer || (a.layer == b.layer && a.weight < b.weight); });
+    std::stable_sort(pairs, pairs + 4, [](const Pair& a, const Pair& b) { return a.layer < b.layer || (a.layer == b.layer && a.opacity < b.opacity); });
     int i = 0;
     while (pairs[i].layer != layer) ++i;
-    float w = pairs[i].weight;
-    for (int k = i + 1; k < 4; ++k) w *= 1.0f - pairs[k].weight;
+    float w = pairs[i].opacity;
+    for (int k = i + 1; k < 4; ++k) w *= 1.0f - pairs[k].opacity;
     return w;
 }
 
-// The terrain coverage test FUN_0074bc20 uses to decide which layers a cell has (FUN_0072aa20 + FUN_0093fdd0, as
-// slotCoverage without the rounding).
+// The terrain relative opacity test FUN_0074bc20 uses to decide which layers a cell has (FUN_0072aa20 + FUN_0093fdd0, as
+// slotRelativeOpacity without the rounding).
 bool tribbleLayerPresent(const TerrainSample& sample, int index) {
-    const uint8_t layer = sampleLayer(sample, index).layerIndex;
+    const uint8_t layer = sampleLayer(sample, index).channelId;
     if (layer == 0) return false;
-    float weight = 0.0f;
+    float opacity = 0.0f;
     for (int k = 0; k < 4; ++k)
-        if (sampleLayer(sample, k).layerIndex == layer) {
-            weight = sampleLayer(sample, k).weight * (1.0f / 255.0f);
+        if (sampleLayer(sample, k).channelId == layer) {
+            opacity = sampleLayer(sample, k).opacity * (1.0f / 255.0f);
             break;
         }
-    if (weight <= 0.001f) return false;
+    if (opacity <= 0.001f) return false;
     for (int k = 0; k < 4; ++k)
-        if (sampleLayer(sample, k).layerIndex > layer) weight *= 1.0f - sampleLayer(sample, k).weight * (1.0f / 255.0f);
-    return weight > 0.001f;
+        if (sampleLayer(sample, k).channelId > layer) opacity *= 1.0f - sampleLayer(sample, k).opacity * (1.0f / 255.0f);
+    return opacity > 0.001f;
 }
 
 // 10 % fade at each end of a band (the same in the height and slope tests of FUN_0074c3a0).
@@ -662,6 +919,8 @@ Quat d3dxMultiply(const Quat& q1, const Quat& q2) {       // D3DXQuaternionMulti
 
 }  // namespace
 
+Vec3 terrainSampleNormal(const Terrain& terrain, uint32_t row, uint32_t column) { return tribbleNormal(terrain, row, column); }
+
 uint32_t tribbleCellsX(const Terrain& terrain) {
     // FUN_0073b2d0: the column of the bounds' far edge (rounded), clamped to W - 1, / 32, + 1.
     const auto column = int64_t(double(terrain.header.bounds.max.x - terrain.header.bounds.min.x) / terrain.header.spacing + 0.5);
@@ -677,10 +936,15 @@ std::vector<TribbleInstance> placeTribbleCell(const Terrain& terrain, const std:
                                               const std::vector<TribbleSet>& sets, uint32_t cellIndex) {
     std::vector<TribbleInstance> out;
     if (terrain.columns == 0 || terrain.rows == 0 || sets.empty()) return out;
+    // TribbleGeoContainer (constructor 0x0073a7..): the first entry using the mesh gives its fade distance, seed, sway (0 without the
+    // Swaying flag) and casts-shadows for every instance of the mesh in the cell.
     struct Container {
         std::string mesh;
         uint32_t seed;
-        float drawDistance;
+        float fadeDistance;
+        float swayRate;
+        float swayAmplitude;
+        bool castsShadows;
         std::vector<TribbleInstance> instances;
     };
     std::vector<Container> containers;
@@ -698,10 +962,10 @@ std::vector<TribbleInstance> placeTribbleCell(const Terrain& terrain, const std:
     for (int64_t z = z0; z <= z1; ++z)
         for (int64_t x = x0; x <= x1; ++x) {
             TribbleRecord& rec = records[size_t((z - z0) * width + (x - x0))];
-            rec.sample = &terrain.sampleAt(uint32_t(z), uint32_t(x));
+            rec.sample = terrain.sampleAt(uint32_t(z), uint32_t(x));
             rec.position = tribbleSamplePosition(terrain, uint32_t(z), uint32_t(x));
             rec.normal = tribbleNormal(terrain, uint32_t(z), uint32_t(x));
-            rec.clutter = terrain.hasData(uint32_t(z), uint32_t(x)) && terrainFlag(rec.sample->word, 2);
+            rec.clutter = terrain.hasData(uint32_t(z), uint32_t(x)) && terrainFlag(rec.sample.word, 2);
         }
     auto record = [&](int64_t x, int64_t z) -> const TribbleRecord& { return records[size_t((z - z0) * width + (x - x0))]; };
 
@@ -709,7 +973,7 @@ std::vector<TribbleInstance> placeTribbleCell(const Terrain& terrain, const std:
     bool present[256] = {};
     for (const TribbleRecord& rec : records)
         for (int k = 0; k < 4; ++k)
-            if (tribbleLayerPresent(*rec.sample, k)) present[sampleLayer(*rec.sample, k).layerIndex] = true;
+            if (tribbleLayerPresent(rec.sample, k)) present[sampleLayer(rec.sample, k).channelId] = true;
     const float spacing = terrain.header.spacing;
     for (int layer = 1; layer < 256; ++layer) {
         if (!present[layer] || size_t(layer) > layers.size()) continue;
@@ -718,19 +982,19 @@ std::vector<TribbleInstance> placeTribbleCell(const Terrain& terrain, const std:
             while (setIndex < sets.size() && sets[setIndex].name != setName) ++setIndex;
             if (setIndex == sets.size()) continue;
             const TribbleSet& set = sets[setIndex];
-            for (size_t m = 0; m < set.models.size(); ++m) {
-                const TribbleModel& model = set.models[m];
-                TribbleRandom random(int32_t(cellIndex + model.seed));              // FUN_0074c2c0
+            for (size_t m = 0; m < set.tribbleVec.size(); ++m) {
+                const TribbleLayer& model = set.tribbleVec[m];
+                TribbleRandom random(int32_t(cellIndex + model.seedModifier));              // FUN_0074c2c0
                 for (int64_t z = z0; z <= z1; ++z)
                     for (int64_t x = x0; x <= x1; ++x) {
                         // FUN_0074c3a0: how many instances this sample gets.
                         const TribbleRecord& rec = record(x, z);
                         if (!rec.clutter) continue;
-                        const float weight = tribbleLayerWeight(*rec.sample, uint8_t(layer));
-                        if (0.001f > weight) continue;
+                        const float opacity = tribbleLayerOpacity(rec.sample, uint8_t(layer));
+                        if (0.001f > opacity) continue;
                         float heightFade = 1.0f;
-                        if (1e-5f < model.heightMin) {
-                            const float above = rec.position.y - model.heightMin, band = model.heightMax - model.heightMin;
+                        if (1e-5f < model.altitudeMin) {
+                            const float above = rec.position.y - model.altitudeMin, band = model.altitudeMax - model.altitudeMin;
                             if (above < 0.0f || band <= above) continue;
                             heightFade = tribbleBandFade(above / band, true);
                             if (heightFade == 0.0f) continue;
@@ -740,7 +1004,7 @@ std::vector<TribbleInstance> placeTribbleCell(const Terrain& terrain, const std:
                         if (angle < 0.0f || slopeBand <= angle) continue;
                         const float slopeFade = tribbleBandFade(angle / slopeBand, model.slopeMin != 0.0f);
                         if (slopeFade == 0.0f) continue;
-                        const float expected = float(double(model.density) * weight * heightFade * slopeFade * double(spacing * spacing));
+                        const float expected = float(double(model.density) * opacity * heightFade * slopeFade * double(spacing * spacing));
                         int count = int(expected);
                         const double r = random.next();
                         if (double(float(expected - float(count))) >= r) ++count;
@@ -779,13 +1043,13 @@ std::vector<TribbleInstance> placeTribbleCell(const Terrain& terrain, const std:
                             instance.layer = uint32_t(layer);
                             instance.position = bilinear(&TribbleRecord::position);
                             const Vec3 up{0.0f, 1.0f, 0.0f};
-                            Vec3 normal = model.orientation == 0 || model.orientation == 1 ? up : normalize3(bilinear(&TribbleRecord::normal));
-                            if (model.orientation == 1) {
+                            Vec3 normal = model.alignment == 0 || model.alignment == 1 ? up : normalize3(bilinear(&TribbleRecord::normal));
+                            if (model.alignment == 1) {
                                 const float tiltX = float((random.next() - 0.5) * 0.2);
                                 const float tiltZ = float((random.next() - 0.5) * 0.2);
                                 normal = normalize3(Vec3{tiltX + normal.x, normal.y + 0.0f, tiltZ + normal.z});
-                            } else if (model.orientation == 2 || model.orientation == 4) {
-                                if (model.orientation == 2) normal = normalize3(Vec3{normal.x, float(normal.y + 1.0), normal.z});
+                            } else if (model.alignment == 2 || model.alignment == 4) {
+                                if (model.alignment == 2) normal = normalize3(Vec3{normal.x, float(normal.y + 1.0), normal.z});
                                 const Vec3 v{float(random.next() - 0.5), 0.0f, float(random.next() - 0.5)};
                                 Vec3 c = cross3(v, normal);
                                 const double length = random.next() * 0.15;
@@ -795,7 +1059,7 @@ std::vector<TribbleInstance> placeTribbleCell(const Terrain& terrain, const std:
                                 normal = normalize3(Vec3{c.x + normal.x, c.y + normal.y, c.z + normal.z});
                             }
                             float yaw = 0.0f;
-                            if (model.randomYaw == 1) {
+                            if (model.orientation == 1) {
                                 const double turn = random.next() * 3.1415927410125732;
                                 yaw = float(turn + turn);
                             }
@@ -814,10 +1078,17 @@ std::vector<TribbleInstance> placeTribbleCell(const Terrain& terrain, const std:
                             instance.scale = float(random.next() * (double(model.scaleMax) - model.scaleMin) + model.scaleMin);
                             // The container for this mesh (FUN_0074c140), created by the first entry using it.
                             size_t c = 0;
-                            while (c < containers.size() && containers[c].mesh != model.model) ++c;
-                            if (c == containers.size()) containers.push_back(Container{model.model, model.seed, model.drawDistance, {}});
+                            while (c < containers.size() && containers[c].mesh != model.geoName) ++c;
+                            if (c == containers.size()) {
+                                const bool swaying = tribbleSwaying(model);
+                                containers.push_back(Container{model.geoName, model.seedModifier, model.fadeDistance, swaying ? model.swayRate : 0.0f,
+                                                               swaying ? model.swayAmplitude : 0.0f, model.castsShadows != 0, {}});
+                            }
                             instance.container = uint32_t(c);
-                            instance.containerDrawDistance = containers[c].drawDistance;
+                            instance.containerFadeDistance = containers[c].fadeDistance;
+                            instance.containerSwayRate = containers[c].swayRate;
+                            instance.containerSwayAmplitude = containers[c].swayAmplitude;
+                            instance.containerCastsShadows = containers[c].castsShadows;
                             containers[c].instances.push_back(instance);
                         }
                     }
@@ -1547,6 +1818,7 @@ void readVert(ByteReader& r, GeoPiece& piece) {
     piece.stride = stride;
     piece.vertices.resize(size_t(count));
     const uint8_t* base = r.at(r.tell());
+    piece.rawVertices.assign(base, base + size_t(count) * stride);
     for (int32_t i = 0; i < count; ++i) {
         GeoVertex& v = piece.vertices[size_t(i)];
         const uint8_t* p = base + size_t(i) * stride;
@@ -1646,6 +1918,7 @@ void readEfct(ByteReader& r, GeoPiece& piece) {
         GeoParameter parameter;
         parameter.key = r.cstr();
         const int32_t type = r.i32();
+        parameter.type = type;
         if (pc.version == 2) {
             switch (type) {
                 case 1: parameter.value = r.u32() == 1 ? "true" : "false"; break;
@@ -1757,7 +2030,7 @@ std::vector<GeoBone> readSkeleton(ByteReader& r) {
     return bones;
 }
 
-GeoModel readGbod(ByteReader& r) {
+GeoModel readGbod(ByteReader& r, bool headerOnly = false) {
     const Chunk c = expectChunk(r, fourcc("GBOD"));
     GeoModel model;
     model.version = c.version;
@@ -1804,6 +2077,7 @@ GeoModel readGbod(ByteReader& r) {
             model.properties.push_back(std::move(property));
         }
     }
+    if (headerOnly) return model;              // bounds, contact points and properties: they come before the skeleton and pieces
     model.bones = readSkeleton(r);
     const int32_t morphs = r.i32();
     if (morphs > 0) throw FormatError("GBOD: morph targets are not supported");
@@ -1849,6 +2123,17 @@ GeoModel readGeo(const Bytes& data) {
     ByteReader r(data, 8);
     while (r.remaining() >= 16) {
         if (r.peekU32() == fourcc("GBOD")) return readGbod(r);
+        skipChunk(r);
+    }
+    throw FormatError("no GBOD chunk found");
+}
+
+GeoModel readGeoHeader(const Bytes& data) {
+    if (data.size() < 8 || std::memcmp(data.data(), "CHNK", 4) != 0) throw FormatError("not a chunk file (no CHNK header)");
+    if (data[4] != 'B') throw FormatError("text chunk files are not supported");
+    ByteReader r(data, 8);
+    while (r.remaining() >= 16) {
+        if (r.peekU32() == fourcc("GBOD")) return readGbod(r, true);
         skipChunk(r);
     }
     throw FormatError("no GBOD chunk found");
@@ -2164,6 +2449,7 @@ const AnimTrack* findTrack(const Animation& animation, const std::string& boneNa
 
 MaterialKey sampleMaterialTrack(const MaterialTrack& track, float time) {
     if (track.keys.empty()) return MaterialKey{};
+    if (track.period > 0.0f) time = std::fmod(std::max(time, 0.0f), track.period);
     if (time <= track.keys.front().time) return track.keys.front();
     if (time >= track.keys.back().time) return track.keys.back();
     const auto next = std::upper_bound(track.keys.begin(), track.keys.end(), time,
@@ -2185,13 +2471,17 @@ MaterialKey sampleMaterialTrack(const MaterialTrack& track, float time) {
 
 void materialKeyTransform(const MaterialKey& key, Vec3& rowU, Vec3& rowV) {
     const float c = std::cos(key.rotation.z), s = std::sin(key.rotation.z);
-    // u' = scaleU (c (u - 0.5) - s (v - 0.5)) + 0.5 + translateU; v' = scaleV (s (u - 0.5) + c (v - 0.5)) + 0.5 + translateV
-    rowU = Vec3{key.scaleU * c, -key.scaleU * s, key.scaleU * (-0.5f * c + 0.5f * s) + 0.5f + key.translateU};
-    rowV = Vec3{key.scaleV * s, key.scaleV * c, key.scaleV * (-0.5f * s - 0.5f * c) + 0.5f + key.translateV};
+    // As effUVAnimTarget::SetAnimState -> matMatrix4x4T::StoreUVTransformation (2007 build 0x00689f70): M = S R T(t - 0.5), then
+    // + 0.5 - the translation is applied first: with p = (u - 0.5 + translateU, v - 0.5 + translateV),
+    // u' = scaleU (c p.x - s p.y) + 0.5; v' = scaleV (s p.x + c p.y) + 0.5
+    const float pu = key.translateU - 0.5f, pv = key.translateV - 0.5f;
+    rowU = Vec3{key.scaleU * c, -key.scaleU * s, key.scaleU * (c * pu - s * pv) + 0.5f};
+    rowV = Vec3{key.scaleV * s, key.scaleV * c, key.scaleV * (s * pu + c * pv) + 0.5f};
 }
 
 AnimKey sampleTrack(const AnimTrack& track, float time) {
     if (track.keys.empty()) return AnimKey{};
+    if (track.period > 0.0f) time = std::fmod(std::max(time, 0.0f), track.period);
     if (time <= track.keys.front().time) return track.keys.front();
     if (time >= track.keys.back().time) return track.keys.back();
     const auto next = std::upper_bound(track.keys.begin(), track.keys.end(), time,

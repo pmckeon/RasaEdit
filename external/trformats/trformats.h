@@ -147,7 +147,7 @@ std::string toLowerAscii(std::string text);
 //       of 12 bytes, row-major. Patch n is at patch row n / patchesX, column n % patchesX.
 //       Patches do NOT share edges: patch column p covers samples p*128 .. p*128+127 (world x =
 //       boundsMin.x + sample * spacing). Patches may be absent (treat as no data).
-//   Sample: u16 word, 4 x { u8 layerIndex, u8 weight }, u8[2] unused.
+//   Sample: u16 word, 4 x { u8 channelId, u8 opacity }, 2 x game layer { u8: channel << 2 | weight code }.
 //   word: bits 0-8 integer height, bits 9-11 surface category, bits 12-15 fractional height. (The game reads the
 //       word big-endian: 12-bit height + three flags; see terrainFlag. Bit 8 here is flag 0, not height.)
 //   World height: h13 = (integer << 4) | fraction;  y = (h13 & 0xFFF) * (boundsMax.y - boundsMin.y) / 4095 + boundsMin.y, and
@@ -155,8 +155,8 @@ std::string toLowerAscii(std::string text);
 //       2026-10-26, up to boundsMax.y / 4096 low)
 //   World position of grid sample (row, column): x = boundsMin.x + column * spacing,
 //                                                z = boundsMin.z + row * spacing
-//   Surface category (meaning inferred from slope statistics over all maps, not from code):
-//       0 = mostly out-of-bounds padding, 2 = steep/cliff, 3 = ordinary ground, 1/4-7 = special (UNKNOWN)
+//   "Surface category" (bits 9-11) is really three flags: m_bWalkable, m_bTribbles, m_bCompletelyWalkable (terrainFlag
+//       1-3, 2007 PDB). The old reading - 0 padding, 2 cliff, 3 ordinary ground - was a guess from slope statistics.
 // ------------------------------------------------------------------------------------------
 struct TerrainHeader {
     uint32_t version = 0;
@@ -171,18 +171,28 @@ struct TerrainHeader {
     uint32_t patchesZ = 0;
 };
 
-struct LayerBlend {
-    uint8_t layerIndex = 0;      // 1-based: texture layer layerIndex - 1 of readTextureLayers(); 0 = none (textureLayerOf)
-    uint8_t weight = 0;          // 0-255 (the client turns these into per-patch RGBA alpha masks)
+// One of a sample's four texture-layer slots (2007 PDB: TRasa::Terrain::TextureLayerInfo {m_iChannelID, m_iOpacity}).
+struct TextureLayerInfo {
+    uint8_t channelId = 0;       // the layer's number, 1-based: entry channelId - 1 of readTextureLayers(); 0 = none (textureLayerOf)
+    uint8_t opacity = 0;         // 0-255 (the client turns these into per-layer alpha masks, see slotRelativeOpacity)
 };
 
 struct TerrainSample {
     uint16_t word = 0;
-    LayerBlend layer0;
-    LayerBlend layer1;
-    LayerBlend layer2;
-    LayerBlend layer3;
+    TextureLayerInfo layer0;
+    TextureLayerInfo layer1;
+    TextureLayerInfo layer2;
+    TextureLayerInfo layer3;
+    // Bytes 10 / 11: the two game layers (2007 PDB: TerrainSampleCompressed::m_aGameLayers, GameLayerInfo {uchar:6
+    // m_iChannelID, uchar:2 m_iWeight}); the byte is channel << 2 | weight code, channel 0 = none (retail reader FUN_0094d6b0).
+    // Only TerrainSample::AddGameLayer (no callers) sets them; 0 in all 174,931,968 shipped samples. Kept as read.
+    uint8_t gameLayer1 = 0;
+    uint8_t gameLayer2 = 0;
 };
+
+// A game layer byte: channel 1-63 (0 = none), weight ((code & 3) + 1) x 0.25 (the retail reader's decoding).
+inline uint8_t gameLayerChannel(uint8_t gameLayer) { return static_cast<uint8_t>(gameLayer >> 2); }
+inline float gameLayerWeight(uint8_t gameLayer) { return gameLayerChannel(gameLayer) == 0 ? 0.0f : float((gameLayer & 0x3) + 1) * 0.25f; }
 
 inline uint16_t heightInteger(uint16_t word) { return static_cast<uint16_t>(word & 0x1FF); }
 inline uint8_t surfaceCategory(uint16_t word) { return static_cast<uint8_t>((word >> 9) & 0x7); }
@@ -191,40 +201,83 @@ inline uint16_t heightFixed13(uint16_t word) {
     return static_cast<uint16_t>((heightInteger(word) << 4) | heightFraction(word));
 }
 float worldHeight(const TerrainHeader& header, uint16_t word);
-const LayerBlend& sampleLayer(const TerrainSample& sample, int index);    // index 0-3
+const TextureLayerInfo& sampleLayer(const TerrainSample& sample, int index);    // index 0-3
 // The texlayers.tab entry a slot names, or -1 for layer 0 (no layer). Verified in tabula_rasa.exe: FUN_0072f3b0 maps
 // layer n to entry n - 1 when 1 <= n <= the entry count, else -1; the largest index in shipped samples is the count.
-inline int textureLayerOf(const LayerBlend& blend) { return int(blend.layerIndex) - 1; }
-// How much of a sample one slot's layer covers, 0-255, as the client builds its terrain alpha masks
-// (alphamaskmgr / FUN_00743230, weight FUN_0093fdd0): layers composite in layer-index order, higher indices over
-// lower - the slot's weight times (1 - weight) of every slot with a higher layer index, 0 at or below 0.001, then
-// int(x * 255 + 0.5). Not normalised: the colour is the sum of layer texture x coverage, and what no layer covers
+inline int textureLayerOf(const TextureLayerInfo& blend) { return int(blend.channelId) - 1; }
+// A slot's relative opacity, 0-255: how much of the sample its layer covers once the layers above it are counted (2007 PDB:
+// TerrainSample::GetTextureLayerRelativeOpacity), as the client builds its terrain alpha masks (alphamaskmgr / FUN_00743230;
+// TerrainSample::GetTextureLayerOpacity FUN_0072aa20 / ComputeRelativeOpacity FUN_0093fdd0): layers composite in layer-index order, higher indices over
+// lower - the slot's opacity times (1 - opacity) of every slot with a higher layer index, 0 at or below 0.001, then
+// int(x * 255 + 0.5). Not normalised: the colour is the sum of layer texture x relative opacity, and what no layer covers
 // stays black (the base pass writes albedo 0). Layer 0 means no layer (it feeds only the base pass's mask), so its
 // slots return 0. (A layer named in two slots would count twice; no shipped sample does that.)
-uint8_t slotCoverage(const TerrainSample& sample, int index);
+uint8_t slotRelativeOpacity(const TerrainSample& sample, int index);
 
 struct Terrain {
     TerrainHeader header;
-    uint32_t terrainId = 0;
+    std::string prefix;                         // "t<mapTemplateId %08x>": the file names' stem
+    uint32_t terrainId = 0;                     // 0 in every shipped terrain
+    std::vector<uint32_t> patchType;            // per patch, the .tpc's leading u32 (2 in all 10,677 shipped patches)
     uint32_t rows = 0;                          // full grid, including padding past the bounds
     uint32_t columns = 0;
-    std::vector<TerrainSample> samples;         // row-major
-    std::vector<uint8_t> sampleHasData;         // 1 where a present patch covers the sample
+    // The samples, kept per patch (a 32-bit process has to keep large maps out of single huge blocks: Concordia's 4.7 M samples were
+    // one 45 MB allocation): each present patch holds its height words and, per sample, an index into the patch's palette of distinct
+    // layer slots (Concordia: 1.4 M distinct slot sets in 4.7 M samples - 30 MB in all against 50 MB as plain samples).
+    struct LayerSet {
+        TextureLayerInfo layer0, layer1, layer2, layer3;
+        uint8_t gameLayer1 = 0, gameLayer2 = 0;
+    };
+    struct Patch {
+        std::vector<uint16_t> words;            // samplesPerPatchZ x samplesPerPatchX, row-major; empty = the patch is absent
+        std::vector<uint16_t> layerSets;        // per sample, an index into palette
+        std::vector<LayerSet> palette;
+    };
+    std::vector<Patch> patches;                 // patchesX * patchesZ, row-major
     std::vector<uint8_t> patchPresent;          // patchesX * patchesZ, row-major
 
-    const TerrainSample& sampleAt(uint32_t row, uint32_t column) const {
-        return samples[static_cast<size_t>(row) * columns + column];
+    const Patch& patchOf(uint32_t row, uint32_t column, size_t& local) const {
+        const uint32_t sx = header.samplesPerPatchX, sz = header.samplesPerPatchZ;
+        local = size_t(row % sz) * sx + column % sx;
+        return patches[size_t(row / sz) * header.patchesX + column / sx];
+    }
+    // A sample as stored (zero where the patch is absent).
+    TerrainSample sampleAt(uint32_t row, uint32_t column) const {
+        size_t local;
+        const Patch& p = patchOf(row, column, local);
+        TerrainSample s;
+        if (p.words.empty()) return s;
+        s.word = p.words[local];
+        const LayerSet& l = p.palette[p.layerSets[local]];
+        s.layer0 = l.layer0; s.layer1 = l.layer1; s.layer2 = l.layer2; s.layer3 = l.layer3;
+        s.gameLayer1 = l.gameLayer1; s.gameLayer2 = l.gameLayer2;
+        return s;
+    }
+    // Sample k in row-major order over the whole grid (k = row x columns + column).
+    TerrainSample sampleAtIndex(size_t k) const { return sampleAt(uint32_t(k / columns), uint32_t(k % columns)); }
+    // Every sample, row-major (a copy: for comparisons and tools, not for the 32-bit client).
+    std::vector<TerrainSample> allSamples() const;
+    // Sets a sample (editing: new maps, layer renumbering). An absent patch is made present, its other samples zero.
+    void setSample(uint32_t row, uint32_t column, const TerrainSample& sample);
+    // Every patch present with all samples zero (a new terrain; rows / columns / header set first).
+    void allocateSamples();
+    uint16_t wordAt(uint32_t row, uint32_t column) const {
+        size_t local;
+        const Patch& p = patchOf(row, column, local);
+        return p.words.empty() ? uint16_t(0) : p.words[local];
     }
     bool hasData(uint32_t row, uint32_t column) const {
-        return sampleHasData[static_cast<size_t>(row) * columns + column] != 0;
+        size_t local;
+        return !patchOf(row, column, local).words.empty();
     }
+    size_t sampleCount() const { return size_t(rows) * columns; }
     bool hasPatch(uint32_t patchX, uint32_t patchZ) const {
         return patchPresent[static_cast<size_t>(patchZ) * header.patchesX + patchX] != 0;
     }
     float worldX(uint32_t column) const { return header.bounds.min.x + float(column) * header.spacing; }
     float worldZ(uint32_t row) const { return header.bounds.min.z + float(row) * header.spacing; }
     float worldHeightAt(uint32_t row, uint32_t column) const {
-        return worldHeight(header, sampleAt(row, column).word);
+        return worldHeight(header, wordAt(row, column));
     }
     // Bilinear height at a world position; returns false outside the grid or where data is missing.
     bool heightAtWorld(float x, float z, float& height) const;
@@ -233,23 +286,42 @@ struct Terrain {
 };
 
 Terrain readTerrain(const GlmArchive& glm);
+// Writing terrain (2026-11-16; survey of the 66 shipped t*_terrain.glm in the map folders): every entry is zlib level 1 (78 01; level 1
+// re-compresses all 10,865 entries byte for byte), directory sorted by name ignoring case, data on 1 KiB boundaries - what
+// buildGlmArchive writes. Each .thd is 60 bytes (version 1, terrainFormat 2 in 63 / 1 in 3 - Concordia Wilderness / Divide / Palisades
+// - grid fields 12, 12); each .tpc is u32 2 + 128 x 128 samples (196,612 bytes). Besides .thd / .tpc / *_texlayers.tab / *_tribbleset.tab
+// a few archives carry leftovers the client does not name (t000006df_terrainxx.glm, a pathfind.dat, a texlayersPOOP.tab).
+Bytes writeTerrainHeader(const TerrainHeader& header);
+std::string terrainHeaderName(const Terrain& terrain);                 // "<prefix>_<terrainId>.thd"
+std::string terrainPatchName(const Terrain& terrain, uint32_t patch);  // "<prefix>_<patch hex>_<terrainId>.tpc"
+Bytes writeTerrainPatch(const Terrain& terrain, uint32_t patch);       // patch index row-major (row n / patchesX)
+// The .thd and every present patch, ready for buildGlmArchive (compressed). Add the .tab files (and anything else) yourself.
+std::vector<GlmSource> terrainArchiveFiles(const Terrain& terrain);
 // OBJ export. rightHanded = true negates z and reverses winding (correct for OBJ / Blender / OpenGL).
 void writeTerrainObj(const Terrain& terrain, const std::string& path, uint32_t step, bool rightHanded = true);
 
 // t<id>_texlayers.tab: u32 version (3 or 4), u32 count,
-//   count x { name\0, texturePath\0, [version 4: normalMapPath\0, extraMapPath\0], f32 tiling,
+//   count x { name\0, texturePath\0, [version 4: normalMapPath\0, extraMapPath\0], f32 scale,
 //             u32 n, n x tribbleSetName\0 }
 // In version 4 the extra paths are often empty or placeholders (normal_standin_terrain.dds,
 // default_black.dds); the meaning of the third map is UNKNOWN (gloss or specular are likely).
+// One entry of texlayers.tab (2007 PDB: TRasa::Terrain::TextureLayer {m_iChannelID, m_sName, m_sTextureName, m_tribbleSets, m_fScale};
+// the channel id is the entry's place in the list + 1, not stored here). The normal and extra maps came with version 4, after that
+// build: their official names are not known.
 struct TextureLayer {
     std::string name;
-    std::string texture;
+    std::string textureName;
     std::string normalMap;               // version 4 only
     std::string extraMap;                // version 4 only
-    float tiling = 0;
+    float scale = 0;                     // metres the texture covers before it repeats
     std::vector<std::string> tribbleSets;
 };
 std::vector<TextureLayer> readTextureLayers(const GlmArchive& glm);
+// t<id>_texlayers.tab in the given version (3 or 4; version 3 drops normalMap / extraMap). readTextureLayersVersion gives a file's.
+Bytes writeTextureLayers(const std::vector<TextureLayer>& layers, uint32_t version);
+uint32_t readTextureLayersVersion(const GlmArchive& glm);
+// The same from a file's bytes; `version` (optional) gets the file's version.
+std::vector<TextureLayer> parseTextureLayers(const Bytes& data, uint32_t* version = nullptr);
 
 // t<id>_tribbleset.tab (optional; empty result if absent) - terrain clutter ("tribbles": grass, ferns, flowers,
 // debris). Layout verified in tabula_rasa.exe (FUN_0072d040, entry readers FUN_0072dd40 format 1 / FUN_0072df60
@@ -261,32 +333,59 @@ std::vector<TextureLayer> readTextureLayers(const GlmArchive& glm);
 //       [format >= 2: f32 scaleMin, f32 scaleMax], u32 flags, u32 seed,
 //       [format 3: u32 unknown54 | format >= 4: u8 unknown54], [format 5: f32 unknown24, f32 unknown28] } }
 // The texlayers.tab entry of a terrain layer names its sets (TextureLayer::tribbleSets).
-struct TribbleModel {
-    std::string model;
-    float density = 0.1f;        // instances per square metre at full layer weight
-    float drawDistance = 25.0f;  // the cell visibility radius is the largest of a cell's models (FUN_0074c140)
-    // 0 upright, 1 upright + random tilt (+-0.1 in x and z), 2 halfway between up and the terrain normal + random
-    // tilt, 3 terrain normal, 4 terrain normal + random tilt (FUN_0074c690; see placeTribbleCell)
-    uint32_t orientation = 0;
-    uint32_t randomYaw = 1;      // 1: a random turn about the up axis
-    float heightMin = -1e10f;    // height band (only applied when heightMin > 1e-5; 10 % fades at both ends)
-    float heightMax = 1e10f;
+// One model of a clutter set (2007 PDB: TRasa::Terrain::TribbleLayer - the field names below are its own, m_ dropped; m_altitudeBounds,
+// m_slopeBounds and m_scale are (min, max) pairs). Stored in this order in tribbleset.tab.
+struct TribbleLayer {
+    std::string geoName;
+    float density = 0.1f;        // instances per square metre at full layer opacity
+    // How far from the camera the clutter is drawn: the cell visibility radius is the largest of a cell's models (FUN_0074c140); the
+    // clutter's container fades it out from 0.8 x the distance (gStartFadeDist / gFadeRate, TribbleGeoContainer constructor 0x0073a7..).
+    float fadeDistance = 25.0f;
+    // TribbleAlignment (the game's names): 0 Vertical, 1 Near Vertical (random tilt +-0.1 in x and z), 2 Normal Bias (halfway between up
+    // and the terrain normal + random tilt), 3 Normal (the terrain normal), 4 Near Normal (normal + random tilt) - FUN_0074c690, see
+    // placeTribbleCell.
+    uint32_t alignment = 0;
+    uint32_t orientation = 1;    // TribbleOrientation: 0 Static, 1 Random (a random turn about the up axis)
+    float altitudeMin = -1e10f;  // height band (only applied when altitudeMin > 1e-5; 10 % fades at both ends)
+    float altitudeMax = 1e10f;
     float slopeMin = 0.0f;       // slope band, radians (acos of the normal's y; 10 % fades)
     float slopeMax = 3.1415999f;  // default before reading (the reader clamps to pi/2)
     float scaleMin = 1.0f;
     float scaleMax = 1.0f;
-    uint32_t flags = 0;          // bit 0 kept at entry + 0x4c; meaning UNKNOWN (not read by the placement code)
-    uint32_t seed = 0;           // random stream = cell index + seed (0 -> 342)
-    uint8_t unknown54 = 0;       // UNKNOWN (not read by the placement code)
-    float unknown24 = 25.0f;     // UNKNOWN (format 5 only; not read by the placement code)
-    float unknown28 = 1.0f;
+    // TribbleFlags: bit 0 Swaying. Without it the container hands the effect gSwayRate = gSwayAmplitude = 0 (no sway); with it, the
+    // two values below (TribbleGeoContainer constructor; Submit sets them on every piece of the clutter model).
+    uint32_t flags = 0;
+    uint32_t seedModifier = 0;   // random stream = cell index + seed modifier (0 -> 342)
+    uint8_t castsShadows = 0;    // 0: the container draws nothing in the shadow pass (TribbleGeoContainer::Submit)
+    float swayRate = 25.0f;      // format 5 only (earlier formats: the defaults)
+    float swayAmplitude = 1.0f;
 };
+inline bool tribbleSwaying(const TribbleLayer& t) { return (t.flags & 0x1) != 0; }
 struct TribbleSet {
     std::string name;
     uint32_t format = 0;
-    std::vector<TribbleModel> models;
+    std::vector<TribbleLayer> tribbleVec;
 };
 std::vector<TribbleSet> readTribbleSets(const GlmArchive& glm);
+std::vector<TribbleSet> parseTribbleSets(const Bytes& data);
+// A set exactly as stored (its name through its last model), for copying sets between maps without the reader's clamping.
+// parseTribbleSetBlocks + writeTribbleSetBlocks rewrite a file byte for byte (viewport_test RASA_TERRAINLAYERTEST).
+struct TribbleSetBlock {
+    std::string name;
+    uint32_t format = 0;
+    Bytes raw;
+};
+std::vector<TribbleSetBlock> parseTribbleSetBlocks(const Bytes& data, uint32_t* version = nullptr);
+Bytes writeTribbleSetBlocks(const std::vector<TribbleSetBlock>& sets, uint32_t version);
+// One set read from its stored block (as readTribbleSets reads it, clamps included), and one written as format 5 - the format of all
+// 3,509 shipped models - from its parsed form, for an edited set (untouched sets keep their stored bytes). Format 5 per model: geoName ,
+// f32 density, f32 fadeDistance, u32 alignment, u32 orientation, f32 altitude min / max, f32 slope min / max, f32 scale min / max,
+// u32 flags, u32 seedModifier, u8 castsShadows, f32 swayRate, f32 swayAmplitude.
+TribbleSet parseTribbleSetBlock(const TribbleSetBlock& block);
+TribbleSetBlock writeTribbleSetBlock(const TribbleSet& set);
+// Renumbers the texture layers the samples name: a slot naming layer n (1-based) names map[n] afterwards (0 = no layer, its opacity
+// cleared too); layers past the map's end and slot layer 0 are left alone. For reordering / removing texlayers.tab entries.
+void remapTerrainLayers(Terrain& terrain, const std::vector<uint8_t>& map);
 
 // Terrain sample flags. The .tpc word is big-endian in the game's reader (FUN_0094d6b0; writer FUN_0094d540):
 // height12 = word_be >> 4, flags 0-2 = word_be bits 0-2. In terms of the little-endian `word` stored here, flag n is
@@ -294,7 +393,15 @@ std::vector<TribbleSet> readTribbleSets(const GlmArchive& glm);
 // boundsMax.y), and flags 1 and 2 are surfaceCategory() bits 0 and 1. The in-memory sample keeps them as byte + 4
 // bits 0-2 (FUN_0090a3f0), copied into the 28-byte cell record at + 0xC / 0xD / 0xE (FUN_00565010).
 // Flag 0 feeds the terrain base mask (see terrain layer blending); flag 2 allows terrain clutter.
+// Names (2007 PDB, TerrainSampleCompressed bit fields in this order): 0 m_bExists, 1 m_bWalkable, 2 m_bTribbles,
+// 3 m_bCompletelyWalkable (bit 11 here; retail's reader keeps only flags 0-2, so 3 is stored but never read).
+// m_bWalkable is read by ClientWalkableSurfaceManager::GetTerrainWalkable (0x005667d0; no client caller found) and by the
+// Molder's TerrainVisualizerMolder::CellNode::BuildWalkableTexture (0x009fef00: unwalkable samples ARGB 0x15800080).
 inline bool terrainFlag(uint16_t word, int index) { return ((word >> (8 + index)) & 0x1) != 0; }
+inline bool terrainExists(uint16_t word) { return terrainFlag(word, 0); }
+inline bool terrainWalkable(uint16_t word) { return terrainFlag(word, 1); }
+inline bool terrainTribbles(uint16_t word) { return terrainFlag(word, 2); }
+inline bool terrainCompletelyWalkable(uint16_t word) { return terrainFlag(word, 3); }
 
 // Terrain clutter placement, as TribbleLayer builds one cell (tabula_rasa.exe FUN_0074bc20 / FUN_0074c2c0 /
 // FUN_0074c3a0 / FUN_0074c690). Cells are 32 x 32 samples, numbered row-major (tribbleCellsX across); a cell covers
@@ -302,21 +409,29 @@ inline bool terrainFlag(uint16_t word, int index) { return ((word >> (8 + index)
 // camera's cell (FUN_0073b930).
 struct TribbleInstance {
     uint32_t set = 0;            // index into the TribbleSet list
-    uint32_t model = 0;          // index into that set's models
+    uint32_t model = 0;          // index into that set's tribbleVec
     uint32_t layer = 0;          // the sample layer (1-based, texlayers entry layer - 1) that placed it
     // Drawing: the cell keeps one TribbleGeoContainer per mesh name (FUN_0074c140), created by the first model entry
-    // that uses the mesh (its draw distance and seed apply). When first shown, a container shuffles its instances
+    // that uses the mesh (its fade distance, seed, sway and casts-shadows apply). When first shown, a container shuffles its instances
     // (seed cell index + that entry's seed: for i, j = trunc(random x (N - 1)), swap i and j - FUN_00751050) and draws
     // the first trunc(N x factor), factor = FloraDensity x the RQS flora scalar (1 at full quality). placeTribbleCell
     // returns each container's instances in shuffled order: draw an instance when rank < trunc(containerSize x factor).
     uint32_t container = 0;      // container index within the cell (creation order)
     uint32_t rank = 0;           // position after the shuffle
     uint32_t containerSize = 0;
-    float containerDrawDistance = 0;
+    float containerFadeDistance = 0;
+    // The container's effect values (TribbleGeoContainer::Submit sets them on every piece of the model, replacing the material's):
+    // gSwayRate / gSwayAmplitude (0 / 0 when its entry is not Swaying); casts-shadows = drawn in the shadow pass at all.
+    float containerSwayRate = 0;
+    float containerSwayAmplitude = 0;
+    bool containerCastsShadows = true;
     Vec3 position;
     Quat rotation;               // D3DX quaternion (yaw about +y, then the tilt)
     float scale = 1.0f;
 };
+// TerrainManagerBase::GetNormal (FUN_0090b520) at a sample of the tribble grid (row = z index, column = x index): the normalised sum over
+// its 8 neighbours of v x d, d = neighbour - centre, v = (-d.z, 0, d.x).
+Vec3 terrainSampleNormal(const Terrain& terrain, uint32_t row, uint32_t column);
 uint32_t tribbleCellsX(const Terrain& terrain);
 uint32_t tribbleCellsZ(const Terrain& terrain);
 std::vector<TribbleInstance> placeTribbleCell(const Terrain& terrain, const std::vector<TextureLayer>& layers,
@@ -578,6 +693,9 @@ inline float blendWeight(const GeoVertex& v, uint32_t i) {
 struct GeoParameter {
     std::string key;
     std::string value;                 // stringified
+    // PARM v2 type (material parameters only; 0 for user data): 1 bool, 2 int, 3 floats (value = them space-separated), 4 string,
+    // 5 / 8 an asset id (a texture).
+    int32_t type = 0;
 };
 
 struct GeoPiece {
@@ -589,6 +707,7 @@ struct GeoPiece {
     std::vector<VertexElement> layout;
     uint32_t stride = 0;
     std::vector<GeoVertex> vertices;
+    std::vector<uint8_t> rawVertices;  // the VERT chunk's vertex bytes as stored (vertices.size() x stride, in `layout`)
     std::vector<uint32_t> indices;     // triangle list, Direct3D (clockwise-front) winding
     Bounds bounds;
     std::string boneName;              // bone this piece is attached to
@@ -668,6 +787,8 @@ struct GeoModel {
 };
 
 GeoModel readGeo(const Bytes& data);
+// Only the GBOD header: version, bounds, contact points and the property table (no skeleton, pieces or vertices).
+GeoModel readGeoHeader(const Bytes& data);
 // OBJ export. Pieces attached to a bone are moved by it (rotate, scale, translate - as TRRM does).
 // rightHanded = true negates z (Direct3D winding then reads correctly as OBJ's counter-clockwise).
 void writeGeoObj(const GeoModel& model, const std::string& objPath, bool applyBoneTransforms, bool rightHanded = true);
@@ -695,6 +816,9 @@ struct AnimTrack {
     uint32_t target = 0;               // fourcc as read (u32 little-endian of the reversed text, like chunk tags)
     uint32_t keyKind = 0;              // key chunk tag
     uint32_t flags = 0;                // UNKNOWN
+    // > 0: sampleTrack wraps its time by this itself - a track of a second animation merged into a model's (SceneView: a model with
+    // several "anim" properties plays each looping on its own length).
+    float period = 0;
     bool hasScale = false;
     bool hasRotation = false;
     bool hasTranslation = false;
@@ -716,6 +840,7 @@ struct MaterialKey {
 struct MaterialTrack {
     std::string group;                 // .geo piece group
     std::string parameter;             // effect parameter, e.g. "TexCoordTransform0"
+    float period = 0;                  // > 0: wraps its own time (see AnimTrack::period)
     std::vector<MaterialKey> keys;
 };
 

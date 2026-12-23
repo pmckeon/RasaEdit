@@ -17,8 +17,8 @@
 #include <tuple>
 
 // Ported from Rasa.NET upstream development 5047942 (see MissionValidation.h). Function names follow the C# ones; the
-// enum values are Rasa.NET's (MissionTriggerKind 1-5, MissionActionKind 1-13, MissionScenarioStepKind 1-23,
-// MissionObjectiveState 0-4, MissionProgressEventKind 0-15, MissionAreaShape 1-4, TutorialId, CharacterQualificationKey).
+// enum values are Rasa.NET's (MissionTriggerKind 1-5, MissionActionKind 1-14, MissionScenarioStepKind 1-23,
+// MissionObjectiveState 0-4, MissionProgressEventKind 0-18, MissionAreaShape 1-4, TutorialId, CharacterQualificationKey).
 
 namespace {
 
@@ -27,21 +27,26 @@ using Opt = std::optional<int64_t>;
 // MissionProgressEventKind
 enum Event : int64_t {
     WaypointAcquired = 0, LogosAcquired, CreatureKilled, MissionCompleted, ItemAcquired, ItemConsumed, InteractionUsed, AreaEntered, ItemEquipped,
-    AbilityHit, ScenarioEvent, DeadlineElapsed, ObjectiveStateReached, ObjectHit, CreatureFlagKilled, CreatureClassKilled, ObjectDestroyed
+    AbilityHit, ScenarioEvent, DeadlineElapsed, ObjectiveStateReached, ObjectHit, CreatureFlagKilled, CreatureClassKilled, ObjectDestroyed,
+    SpawnPoolCleared, PlayerDetected
 };
 const char* eventName(int64_t k) {
     static const char* names[] = {"WaypointAcquired", "LogosAcquired",       "CreatureKilled",  "MissionCompleted", "ItemAcquired",  "ItemConsumed",
                                   "InteractionUsed",  "AreaEntered",         "ItemEquipped",    "AbilityHit",       "ScenarioEvent", "DeadlineElapsed",
                                   "ObjectiveStateReached", "ObjectHit",      "CreatureFlagKilled", "CreatureClassKilled",
-                                  "ObjectDestroyed"};
-    return k >= 0 && k <= 16 ? names[k] : "?";
+                                  "ObjectDestroyed", "SpawnPoolCleared", "PlayerDetected"};
+    return k >= 0 && k <= 18 ? names[k] : "?";
 }
 bool isKill(int64_t k) { return k == CreatureKilled || k == CreatureFlagKilled || k == CreatureClassKilled || k == ObjectDestroyed; }
+// MissionProgressRule.IsShared: what a squad shares (GroupCreditService) - a kill, a scene's signal, the player detected.
+bool isShared(int64_t k) { return isKill(k) || k == ScenarioEvent || k == PlayerDetected; }
+// MissionProgressRule.IsDistinctFact: the facts a distinct-set rule completes on, all held at once.
+bool isDistinctFact(int64_t k) { return k == WaypointAcquired || k == LogosAcquired || k == SpawnPoolCleared; }
 const char* actionName(int64_t k) {
     static const char* names[] = {"", "RevealObjective", "ActivateObjective", "CompleteObjective", "GrantReward", "StartScenario", "ActivateSpawnGroup",
                                   "ShowIndicator", "SetPlayerFlag", "ShowAmbientConversation", "IssueMissionItem", "ConsumeMissionItem",
-                                  "RemoveMissionItems", "FailRelatedMission"};
-    return k >= 1 && k <= 13 ? names[k] : "?";
+                                  "RemoveMissionItems", "FailRelatedMission", "TakeDownField"};
+    return k >= 1 && k <= 14 ? names[k] : "?";
 }
 const char* triggerName(int64_t k) {
     static const char* names[] = {"", "Conversation", "ProgressEvent", "ObjectiveState", "AreaEntered", "TimerElapsed"};
@@ -89,7 +94,7 @@ struct Trigger {
     int64_t id = 0, kind = 0;
     Opt eventKind, subject, counter, initial, target, area, duration, npc, flag, relatedObjective, relatedState;
     std::optional<bool> sourceSpawnResolved;
-    bool hasEventKind() const { return eventKind && *eventKind >= 0 && *eventKind <= 16; }
+    bool hasEventKind() const { return eventKind && *eventKind >= 0 && *eventKind <= 18; }
 };
 struct Action {
     int64_t id = 0, kind = 0;
@@ -113,6 +118,7 @@ struct Rule {
     std::set<int64_t> subjects;
     Opt counter, initial, target, scope, detail;
     std::optional<bool> sourceSpawnResolved;
+    std::vector<std::vector<int64_t>> counterGroups;   // a scene set split over the client's counters: group N = counter N's events
 };
 struct Executable {
     int64_t id = 0, sequence = 0;
@@ -141,6 +147,7 @@ struct Objective {
     std::optional<bool> required;            // is_required
     std::optional<Aggregation> aggregation, history;
     std::vector<RuntimeDiagnostic> runtime;
+    std::string notOperational;              // the loader's own diagnostic (counter groups): the mission is not operational
     bool zeroSubject = false;                // a transition's rule has a zero subject (the server throws)
     std::vector<int64_t> revealed, activated;
     std::optional<Rule> rule;
@@ -214,8 +221,9 @@ bool monotonic(const char* ruleLabel, const char* identifierLabel, int64_t ident
 
 bool buildDistinctSet(const std::vector<const Trigger*>& ts, Rule& rule, std::map<int64_t, Counter>& counters, std::string& diagnostic) {
     const int64_t kind = *ts[0]->eventKind;
-    if (kind != WaypointAcquired && kind != LogosAcquired) {
-        diagnostic = "multiple progress event triggers only support waypoint or Logos distinct-subject rules, or kill triggers that share one counter.";
+    if (!isDistinctFact(kind)) {
+        diagnostic = "multiple progress event triggers only support waypoint, Logos or cleared spawn pool distinct-subject rules, or kill triggers that share "
+                     "one counter.";
         return false;
     }
     for (const Trigger* t : ts)
@@ -223,6 +231,13 @@ bool buildDistinctSet(const std::vector<const Trigger*>& ts, Rule& rule, std::ma
             diagnostic = "distinct progress subject rules require one event_kind, non-zero subject_id values, and no spawn parameters.";
             return false;
         }
+    // A pool that comes back would make a count of cleared pools go down: a cleared-pool set has no counter.
+    if (kind == SpawnPoolCleared)
+        for (const Trigger* t : ts)
+            if (t->counter || t->initial || t->target) {
+                diagnostic = "cleared spawn pool rules take subject_id only: no counter_id, initial_value or target_value.";
+                return false;
+            }
     std::set<int64_t> subjects;
     for (const Trigger* t : ts) subjects.insert(*t->subject);
     const Trigger& first = *ts[0];
@@ -263,7 +278,9 @@ bool buildKillCounter(const std::vector<const Trigger*>& ts, Rule& rule, std::ma
 bool buildScopedSceneSet(int64_t missionId, const std::vector<const Trigger*>& ts, Rule& rule, std::map<int64_t, Counter>& counters, std::string& diagnostic) {
     const Trigger& first = *ts[0];
     const int64_t n = int64_t(ts.size());
-    bool bad = missionId == 0 || !first.counter || *first.counter == 0 || first.initial != Opt(0) || first.target != Opt(n);
+    // target_value 1..N: "any 16 of the 22 bodies" completes at 16 (MissionProgressRuleAuthoring.TryBuildScopedSceneSet).
+    bool bad = missionId == 0 || !first.counter || *first.counter == 0 || first.initial != Opt(0) || !first.target || *first.target == 0 ||
+               *first.target > n;
     std::set<Opt> distinct;
     for (const Trigger* t : ts) {
         bad = bad || !t->hasEventKind() || *t->eventKind != ScenarioEvent || t->counter != first.counter || t->initial != Opt(0) ||
@@ -271,11 +288,12 @@ bool buildScopedSceneSet(int64_t missionId, const std::vector<const Trigger*>& t
         distinct.insert(t->subject);
     }
     if (bad || int64_t(distinct.size()) != n) {
-        diagnostic = "scoped scene counters require distinct events 1..N in one mission/scenario, initial_value 0 and target_value equal to the authored event count.";
+        diagnostic = "scoped scene counters require distinct events 1..N in one mission/scenario, initial_value 0 and target_value from 1 to the authored event "
+                     "count.";
         return false;
     }
     counters[0] = Counter{0, 0, *first.target};
-    rule = Rule{ScenarioEvent, CompleteDistinctSet, {}, Opt(0), std::nullopt, std::nullopt, missionId, first.counter};
+    rule = Rule{ScenarioEvent, CompleteDistinctSet, {}, Opt(0), std::nullopt, first.target, missionId, first.counter};
     for (const Trigger* t : ts) rule.subjects.insert(*t->subject);
     return true;
 }
@@ -302,7 +320,7 @@ bool tryBuildProgressRule(int64_t missionId, const std::vector<const Trigger*>& 
     }
     const bool hasCounter = t.counter.has_value(), hasInitial = t.initial.has_value(), hasTarget = t.target.has_value(),
                hasSsr = t.sourceSpawnResolved.has_value();
-    if (kind == WaypointAcquired || kind == LogosAcquired) return buildDistinctSet(ts, rule, counters, diagnostic);
+    if (isDistinctFact(kind)) return buildDistinctSet(ts, rule, counters, diagnostic);
     if (kind == ItemAcquired || kind == ItemConsumed) {
         if (!hasCounter && hasInitial && hasTarget && !hasSsr) {
             if (!monotonic("item counter progress rule", "subject_id", *t.subject, *t.initial, *t.target, diagnostic)) return false;
@@ -441,11 +459,11 @@ bool tryBuildExecutable(int64_t missionId, const Transition& tr, Executable& out
     } else {
         return false;                                // no executable shape (no diagnostic)
     }
-    // MissionProgressRule's constructor: a distinct set with a counter counts 0 .. the number of subjects; zero subjects throw
-    // (the loader's exception stops the server).
+    // MissionProgressRule's constructor: a distinct set with a counter counts from 0 to its target - all its subjects, unless
+    // the rule names fewer (a scoped scene set); zero subjects throw (the loader's exception stops the server).
     if (rule.type == CompleteDistinctSet && rule.counter) {
         rule.initial = 0;
-        rule.target = int64_t(rule.subjects.size());
+        if (!rule.target) rule.target = int64_t(rule.subjects.size());
     }
     out.zeroSubject = rule.subjects.empty() || rule.subjects.count(0) != 0;
     out.rule = rule;
@@ -505,8 +523,67 @@ void analyzeObjective(int64_t missionId, Objective& o, std::vector<const Transit
     o.executable = std::move(executable);
 }
 
+// MissionObjectiveRuntimeAnalyzer.SplitCounters with MissionProgressRule.SplitIntoCounters: the objective's one scene set split over
+// 2 or 3 client counters (the scene's counterGroups entry for it); counter N counts group N from 0 to all its events.
+void splitCounters(Objective& o, const JsonValue& groups) {
+    if (!o.runtime.empty()) return;
+    std::vector<std::vector<int64_t>> split;
+    bool ok = o.executable.size() == 1 && o.rule.has_value();
+    if (ok) {
+        const Rule& r = *o.rule;
+        ok = r.type == CompleteDistinctSet && r.kind == ScenarioEvent && r.counter == Opt(0) && r.target == Opt(int64_t(r.subjects.size())) &&
+             groups.isArray() && groups.items.size() >= 2 && groups.items.size() <= 3;
+        std::set<int64_t> all;
+        size_t total = 0;
+        for (const JsonValue& group : ok ? groups.items : std::vector<JsonValue>{}) {
+            std::set<int64_t> distinct;
+            std::vector<int64_t> values;
+            if (!group.isArray() || group.items.empty()) ok = false;
+            for (const JsonValue& v : group.items) {
+                int64_t id = 0;
+                if (!v.integer(id)) ok = false;
+                if (!distinct.insert(id).second) ok = false;
+                values.push_back(id);
+                all.insert(id);
+            }
+            total += values.size();
+            std::sort(values.begin(), values.end());
+            split.push_back(std::move(values));
+        }
+        ok = ok && total == r.subjects.size() && all == r.subjects;
+    }
+    if (!ok) {
+        // The loader's analysis only (MissionContentLoader.BuildObjectives): the mission's operational diagnostic, so it is never offered;
+        // the validator analyses the transitions again without the split and reports nothing for it.
+        o.notOperational = "counter groups need one transition with a scene set that counts all its events, parted exactly into 2 or 3 groups.";
+        o.executable.clear();
+        o.rule.reset();
+        o.counters.clear();
+        o.itemCounters.clear();
+        o.revealed.clear();
+        o.activated.clear();
+        o.conversations = 0;
+        return;
+    }
+    std::map<int64_t, Counter> counters;
+    for (size_t i = 0; i < split.size(); ++i) counters[int64_t(i)] = Counter{int64_t(i), 0, int64_t(split[i].size())};
+    o.rule->counterGroups = split;
+    o.counters = counters;
+    o.executable[0].rule = o.rule;
+    o.executable[0].counters = counters;
+}
+
 // MissionProgressRule.IsCompatible
 bool ruleCompatible(const Rule& r, const Objective& o) {
+    if (!r.counterGroups.empty()) {
+        if (o.counters.size() != r.counterGroups.size()) return false;
+        for (size_t i = 0; i < r.counterGroups.size(); ++i) {
+            const auto it = o.counters.find(int64_t(i));
+            if (it == o.counters.end() || it->second.id != int64_t(i) || it->second.initial != 0 || it->second.target != int64_t(r.counterGroups[i].size()))
+                return false;
+        }
+        return true;
+    }
     if (r.type == IncrementExactItemCounter) {
         if (!r.counter || !r.initial || !r.target) return false;
         const auto it = o.itemCounters.find(*r.counter);
@@ -541,6 +618,7 @@ bool completeServerContract(const Objective& o) {
         const Rule& r = *o.executable[0].rule;
         if (r.scope || r.detail) return false;
         const bool ok = ((r.kind == WaypointAcquired || r.kind == LogosAcquired) && (r.type == CompleteDistinctSet || r.type == CompleteExact)) ||
+                        (r.kind == SpawnPoolCleared && r.type == CompleteDistinctSet) ||
                         (r.kind == MissionCompleted && r.type == CompleteExact) || (r.kind == ItemAcquired && r.type == IncrementExactItemCounter);
         if (!ok) return false;
     }
@@ -577,10 +655,32 @@ bool detectCycle(int64_t node, const std::map<int64_t, std::vector<int64_t>>& gr
     return false;
 }
 
+// SquadInstancePolicies.IsListedSquadMap with the server's default list (MapChannelManager.SquadInstances DefaultMaps; a server
+// whose appsettings SquadInstances:Maps names others is not seen here).
+bool isListedSquadMap(int64_t map) {
+    static const std::set<int64_t> maps = {1416, 1430, 1506, 1721, 2368, 1347, 1348, 1349, 1806, 2084, 1384, 1394, 1397, 1803, 1502, 1823, 1830, 2029,
+                                           1465, 1694, 1763, 1429, 1451, 1700, 1743, 2156, 2163, 2136, 2162, 1773, 2034, 2093, 2107, 2115, 2125, 1865,
+                                           2085, 2111, 1988, 2055, 2110, 2103, 2105, 2112, 2155, 2190, 2203, 1977, 2138, 2141, 2146};
+    return maps.count(map) != 0;
+}
+// ForceFields.ClassOf: the entity classes the server runs as force fields (ForceFields.Classes).
+bool isForceFieldClass(int64_t classId) {
+    static const std::set<int64_t> classes = {20000001, 9571, 9572, 20000003, 21994, 29361, 29362, 29363, 29342, 10000083, 9473, 9747, 10749, 10605};
+    return classes.count(classId) != 0;
+}
+
 struct Context {
     const MissionReferences& refs;
     std::vector<MissionDiagnostic>& out;
     const Definition* def = nullptr;
+    // A diagnostic without a mission id: logged by the server, no mission disabled.
+    void addGlobal(const std::string& code, const std::string& message, const std::string& revision = "") {
+        MissionDiagnostic d;
+        d.code = code;
+        d.message = message;
+        d.revision = revision;
+        out.push_back(std::move(d));
+    }
     void add(const std::string& code, const std::string& message, int64_t objective = -1, int64_t transition = -1, int64_t trigger = -1, int64_t action = -1,
              int64_t scenario = -1, int64_t step = -1) {
         MissionDiagnostic d;
@@ -640,10 +740,10 @@ void validateTransitions(Context& c) {
         for (const Action& a : t.actions) {
             // MissionItemValidation.ActionMatches
             const char* expected = a.kind == 10 ? "issue-mission-item" : a.kind == 11 ? "consume-mission-item" : a.kind == 12 ? "remove-mission-items"
-                                 : a.kind == 13 ? "fail-related-mission" : "";
+                                 : a.kind == 13 ? "fail-related-mission" : a.kind == 14 ? "take-down-field" : "";
             if (a.intentKind != expected)
                 c.add("invalid-item-action", "Mission item action kind does not match its typed item intent.", t.objective, t.id, -1, a.id);
-            if (a.kind < 1 || a.kind > 13) {
+            if (a.kind < 1 || a.kind > 14) {
                 c.add("unsupported-action", "action kind " + std::to_string(a.kind) + " is unknown; use a supported discriminator.", t.objective, t.id, -1, a.id);
                 continue;
             }
@@ -671,6 +771,28 @@ void validateTransitions(Context& c) {
             else if (a.kind == 8 && !(*a.flagId > 0 && *a.flagId < 0x80000000LL))
                 c.add("reserved-player-flag-id", "Mission flags must use IDs 1..2147483647; higher IDs are reserved for named server state.", t.objective, t.id,
                       -1, a.id);
+            // A force field taken down: a row of world_destructible that is one, sealed, on a squad's instance map.
+            if (a.kind == 14 && a.intentKind == "take-down-field" && c.refs.hasDestructibles) {
+                int64_t id = 0;
+                if (const JsonValue* v = a.intent.member("destructibleId")) v->integer(id);
+                const auto row = c.refs.destructibles.find(id);
+                if (row == c.refs.destructibles.end())
+                    c.add("missing-destructible", "take down field action references missing world_destructible " + std::to_string(id) + ".", t.objective, t.id, -1,
+                          a.id);
+                else if (!isForceFieldClass(row->second.classId))
+                    c.add("destructible-not-force-field", "take down field action references world_destructible " + std::to_string(id) + " of class " +
+                                                              std::to_string(row->second.classId) + ", which is no force field.",
+                          t.objective, t.id, -1, a.id);
+                else if (!row->second.sealed)
+                    c.add("destructible-not-sealed", "take down field action references world_destructible " + std::to_string(id) +
+                                                         ", which is not sealed: players shoot it down and it comes back.",
+                          t.objective, t.id, -1, a.id);
+                else if (!isListedSquadMap(row->second.mapContextId))
+                    c.addGlobal("destructible-not-in-squad-instance",
+                                "Mission " + std::to_string(d.missionId) + " take down field action " + std::to_string(a.id) + " references world_destructible " +
+                                    std::to_string(id) + " on map " + std::to_string(row->second.mapContextId) +
+                                    ", which is not entered as a squad's instance; only a copy of it has the field taken down.");
+            }
         }
     }
     for (const auto& o : d.objectives)
@@ -860,6 +982,26 @@ void validateProgressReferences(Context& c) {
                 case AbilityHit:
                     if (!c.refs.creatureClasses.count(r.detail.value_or(0)))
                         c.add("missing-creature", "ability hit progress rule references missing creature " + optText(r.detail) + ".", oid);
+                    break;
+                // Only an automatic pool on a map entered as a squad's instance is ever cleared (SquadInstanceState).
+                case SpawnPoolCleared: {
+                    if (!c.refs.hasSpawnPools) break;
+                    const auto pool = c.refs.spawnPools.find(subject);
+                    if (pool == c.refs.spawnPools.end())
+                        c.add("missing-spawn-pool", "cleared spawn pool progress rule references missing spawn pool " + std::to_string(subject) + ".", oid);
+                    else if (pool->second.first != 0)
+                        c.add("spawn-pool-not-automatic", "cleared spawn pool progress rule references spawn pool " + std::to_string(subject) + " of mode " +
+                                                              std::to_string(pool->second.first) + "; only an automatic pool (mode 0) is cleared.",
+                              oid);
+                    else if (!isListedSquadMap(pool->second.second))
+                        c.add("spawn-pool-not-in-squad-instance", "cleared spawn pool progress rule references spawn pool " + std::to_string(subject) + " on map " +
+                                                                      std::to_string(pool->second.second) + ", which is not entered as a squad's instance.",
+                              oid);
+                    break;
+                }
+                case PlayerDetected:
+                    if (c.refs.hasSpawnPools && !c.refs.spawnPools.count(subject))
+                        c.add("missing-spawn-pool", "player detected progress rule references missing spawn pool " + std::to_string(subject) + ".", oid);
                     break;
                 case ScenarioEvent: {
                     const auto sc = d.scenarios.find(r.detail.value_or(0));
@@ -1056,6 +1198,17 @@ void validateScenarios(Context& c) {
     }
 }
 
+// MissionOfferSourceDefinition.TryParseMissionRewarded: "mission.rewarded:" + digits, no sign or leading zero, nonzero.
+Opt missionRewardedId(const std::string& key) {
+    static const std::string prefix = "mission.rewarded:";
+    if (key.rfind(prefix, 0) != 0) return std::nullopt;
+    const std::string digits = key.substr(prefix.size());
+    if (digits.empty() || digits.size() > 10 || digits.find_first_not_of("0123456789") != std::string::npos || digits[0] == '0') return std::nullopt;
+    const unsigned long long v = std::stoull(digits);
+    if (v == 0 || v > 0xFFFFFFFFULL) return std::nullopt;
+    return int64_t(v);
+}
+
 void validateMission(Context& c, const std::map<int64_t, Definition>& all) {
     const Definition& d = *c.def;
     // MissionChannelValidation.Errors
@@ -1069,6 +1222,8 @@ void validateMission(Context& c, const std::map<int64_t, Definition>& all) {
     for (const Definition::RadioSource& s : d.radioSources) {
         if (!s.valid || !(s.kind == 0 || s.kind == 1) || s.key.find_first_not_of(" \t\r\n") == std::string::npos || s.key.size() > 96 || s.map == Opt(0))
             sourcesBad = true;
+        // "mission.rewarded:<id>" must be a ServerEvent (kind 0) with a nonzero id in the exact form (MissionOfferSourceDefinition).
+        if (s.key.rfind("mission.rewarded:", 0) == 0 && (s.kind != 0 || !missionRewardedId(s.key))) sourcesBad = true;
         if (!seen.insert({s.kind, s.key}).second) sourcesBad = true;
     }
     if (sourcesBad) c.add("invalid-mission-channel", "radio sources are invalid or duplicated");
@@ -1077,6 +1232,24 @@ void validateMission(Context& c, const std::map<int64_t, Definition>& all) {
     for (const Definition::RadioSource& s : d.radioSources)
         if (s.map && !c.refs.mapContextIds.count(*s.map))
             c.add("missing-radio-source-map", "Radio source " + s.key + " references unavailable map context " + std::to_string(*s.map) + ".");
+    // ValidateMissionRewardedSources: logged without a mission id (only that follow-up offer is lost).
+    for (const Definition::RadioSource& s : d.radioSources) {
+        const Opt trigger = s.kind == 0 ? missionRewardedId(s.key) : std::nullopt;
+        if (!trigger) continue;
+        const std::string head = "Mission " + std::to_string(d.missionId) + " radio source " + s.key;
+        if (!all.count(*trigger))
+            c.addGlobal("missing-radio-source-mission",
+                        head + " names mission " + std::to_string(*trigger) + ", which is not in the enabled content; the follow-up offer is never sent.", d.revision);
+        bool prerequisite = false;
+        for (const Row& p : d.prerequisites)
+            prerequisite = prerequisite || (p.i("kind") == 1 && p.o("required_mission_id") == trigger &&
+                                            (!p.o("required_mission_state") || p.o("required_mission_state") == Opt(4)));
+        if (!prerequisite)
+            c.addGlobal("missing-radio-source-prerequisite",
+                        head + " has no MissionCompleted prerequisite on mission " + std::to_string(*trigger) +
+                            "; its map-arrival offer can come before that mission is done.",
+                        d.revision);
+    }
     // MissionRepeatPolicy.ValidationError
     if (d.hasRepeat) {
         bool ok = false;
@@ -1126,7 +1299,8 @@ std::string intentReadError(const JsonValue& v) {
         {"consume-mission-item", {{"missionId", UInt}, {"itemKey", Str}, {"quantity", UInt}, {"scope", Scope}}},
         {"remove-mission-items", {{"missionId", UInt}, {"itemKey", Str}}},
         {"offer-radio-mission", {{"missionId", UInt}, {"forceDialog", Bool}, {"ifEligible", Bool}}},
-        {"fail-related-mission", {{"missionId", UInt}}}};
+        {"fail-related-mission", {{"missionId", UInt}}},
+        {"take-down-field", {{"destructibleId", UInt}}}};
     if (!v.isObject()) return "not a JSON object";
     if (v.members.empty() || v.members.front().first != "$kind") return "the $kind discriminator must be the first property";
     const JsonValue& kind = v.members.front().second;
@@ -1300,6 +1474,7 @@ std::string bindingError(const JsonValue& b) {
         return invalid;
     if (scope == 1 && (completion != 1 || failure != 1 || abandonment != 1)) return "Character-owned costs cannot have automatic cleanup.";
     if (present(drop) && scope != 1) return "Corpse drops require CharacterOwned scope; assignment-issued items use mission item intents.";
+    if (num(mem(&b, "counterObjectiveId")) != 0 && scope != 0) return "An item counter objective requires AssignmentIssued scope.";
     return "";
 }
 
@@ -1365,10 +1540,11 @@ std::string sceneReadError(const JsonValue& document, bool experience);
 bool scriptRegistered(const std::string& key, int64_t version) {
     static const std::set<std::string> scripts = {
         "data.sequence", "bootcamp.experience", "bootcamp.initiation", "bootcamp.gearing-up", "bootcamp.capture-the-flag", "bootcamp.reinforcements",
-        "bootcamp.bomb-retry", "example.escort", "wilderness.solis-escort", "wilderness.alia-branch", "wilderness.corman-finale",
+        "bootcamp.bomb-retry", "example.escort", "marshes.defence", "marshes.escort", "wilderness.solis-escort", "wilderness.alia-branch", "wilderness.corman-finale",
         "wilderness.daghdas-rangers", "wilderness.daghdas-herbs", "wilderness.corman-first-batch", "wilderness.corman-replacement",
         "wilderness.eloh-pinhole-survey", "wilderness.escape-velocity", "wilderness.walking-wounded", "wilderness.ranja-egg-clusters",
-        "wilderness.supply-delivery", "wilderness.smuggler-deliveries.v1", "minos.cave-extraction"};
+        "wilderness.supply-delivery", "wilderness.smuggler-deliveries.v1", "minos.cave-extraction", "plateau.bloodhound", "plateau.clean-slate",
+        "plateau.foreas-base-past", "plateau.holy-vengeance", "plateau.out-of-thin-air", "plateau.these-old-bones", "pools.fallen-soldiers"};
     return version == 1 && scripts.count(key) != 0;
 }
 
@@ -1420,13 +1596,13 @@ std::string evaluateSequence(const JsonValue& scene, const JsonValue& sequence) 
             if (!route || points == 0 || start < 0 || start >= int64_t(points) || !actor || k == 2 || k == 3)
                 return "Scene operation " + op + " references an invalid route or actor.";
         }
-        if (kind == "quiet-spawn-pools" || kind == "wake-spawn-pools") {
-            // SceneRuntime.Evaluate (development b22b4a4d): a role and at least one spawn pool, none of them 0.
+        if (kind == "quiet-spawn-pools" || kind == "hide-spawn-pools" || kind == "wake-spawn-pools") {
+            // SceneRuntime.Evaluate: a role and at least one spawn pool, none of them 0.
             const std::vector<JsonValue>& pools = elements(mem(&intent, "spawnPools"));
             bool bad = !present(roleValue) || pools.empty();
             for (const JsonValue& pool : pools) bad = bad || num(&pool) == 0;
             if (bad)
-                return "Scene operation " + op + (kind == "quiet-spawn-pools" ? " quiets" : " wakes") +
+                return "Scene operation " + op + (kind == "quiet-spawn-pools" ? " quiets" : kind == "hide-spawn-pools" ? " hides" : " wakes") +
                        " no spawn pools, or has no actor holding them.";
         }
         if (kind == "attack") {
@@ -1440,6 +1616,13 @@ std::string evaluateSequence(const JsonValue& scene, const JsonValue& sequence) 
             }
             if (bad) return "Scene operation " + op + " references an invalid combat actor.";
         }
+        // A scene creature to kill (not a public spawn, whose death runs no defeat sequence).
+        if (kind == "kill" && (!present(roleValue) || !actor || actorKind(actor) != 1))
+            return "Scene operation " + op + " has no scene creature to kill.";
+        if (kind == "bark" && (!present(roleValue) || num(mem(&intent, "barkId")) == 0 || !actor || (actorKind(actor) != 0 && actorKind(actor) != 1)))
+            return "Scene operation " + op + " has no bark or no creature to say it.";
+        if (kind == "pose" && (!present(roleValue) || num(mem(&intent, "pose")) > 255 || !actor || (actorKind(actor) != 0 && actorKind(actor) != 1)))
+            return "Scene operation " + op + " has an invalid pose or no creature to take it.";
     }
     for (const JsonValue& intent : character) {
         const std::string kind = str(mem(&intent, "$kind"));
@@ -1472,6 +1655,10 @@ std::string validateScene(int64_t missionId, const JsonValue& scene, const std::
     // ValidateProgressMetadata
     bool metadata = true;
     if (present(mem(&scene, "hiddenObjectiveIds"))) ids(mem(&scene, "hiddenObjectiveIds"), metadata);
+    for (const auto& entry : entries(mem(&scene, "counterGroups"))) {
+        const Opt key = keyNumber(entry.first);
+        if (entry.second.isNull() || !key || !objectiveIds.count(*key)) metadata = false;
+    }
     if (present(mem(&scene, "existingFactObjectiveIds"))) ids(mem(&scene, "existingFactObjectiveIds"), metadata);
     for (const auto& entry : entries(mem(&scene, "objectiveAggregations"))) {
         const Opt key = keyNumber(entry.first);
@@ -1494,6 +1681,8 @@ std::string validateScene(int64_t missionId, const JsonValue& scene, const std::
         for (const JsonValue& intent : elements(mem(&seq.second, "character"))) characterIntents.push_back(&intent);
     for (const JsonValue* intent : characterIntents)
         if (str(mem(intent, "$kind")) == "fail-related-mission") return "Related mission failure belongs to the originating native transition transaction.";
+    for (const JsonValue* intent : characterIntents)
+        if (str(mem(intent, "$kind")) == "take-down-field") return "Taking down a force field belongs to a native transition action (TakeDownField).";
     const JsonValue* items = mem(&scene, "items");
     if (missionId == 0) {
         bool itemIntent = present(items) || present(mem(&scene, "acceptanceItems"));
@@ -1530,6 +1719,9 @@ std::string validateScene(int64_t missionId, const JsonValue& scene, const std::
         }
         if (bad) return mission + ": the items required must be a mission's, item classes, and each once.";
     }
+    // boundMapContextId: a mission's, and not zero.
+    if (const JsonValue* bound = mem(&scene, "boundMapContextId"); present(bound) && (num(bound) == 0 || missionId == 0))
+        return mission + ": a scene map must be a mission's, and not zero (an experience has its own).";
     const JsonValue* category = mem(&scene, "category");
     if ((present(category) && num(category) == 0) || (present(category) && missionId == 0)) return mission + ": a category must be a mission's, and not zero.";
     const JsonValue* audio = mem(&scene, "audio");
@@ -1633,6 +1825,16 @@ std::string validateScene(int64_t missionId, const JsonValue& scene, const std::
         if (!actor || (kind != 1 && kind != 0) || !mem(sequences, std::to_string(num(&defeat.second)).c_str()))
             return mission + ": invalid actor defeat sequence.";
     }
+    for (const auto& damaged : entries(mem(&scene, "damagedSequences"))) {
+        const JsonValue* actor = mem(actors, damaged.first.c_str());
+        const int64_t kind = actorKind(actor);
+        if (!actor || (kind != 1 && kind != 0) || !mem(sequences, std::to_string(num(&damaged.second)).c_str()))
+            return mission + ": invalid actor first-hit sequence.";
+    }
+    // A pose intent names an NpcPose (0 None .. 9 HandTool).
+    for (const auto& seq : entries(sequences))
+        for (const JsonValue& intent : elements(mem(&seq.second, "world")))
+            if (str(mem(&intent, "$kind")) == "pose" && num(mem(&intent, "pose")) > 9) return mission + ": a pose intent names no pose (NpcPose).";
     std::set<std::string> keys;
     for (const auto& seq : entries(sequences)) {
         if (std::string rejection = evaluateSequence(scene, seq.second); !rejection.empty()) return mission + ", sequence " + seq.first + ": " + rejection;
@@ -1700,19 +1902,29 @@ std::vector<std::string> itemErrors(const CatalogMission& m, const std::vector<c
             for (const Executable& e : o->second.executable) acquires = acquires || (e.rule && e.rule->kind == ItemAcquired && !e.itemCounters.empty());
         if (!acquires) out.push_back("Mission item " + str(mem(b, "itemKey")) + " drop must name an item-acquisition objective.");
     }
+    for (const JsonValue* b : m.items) {
+        const int64_t counter = num(mem(b, "counterObjectiveId"));
+        if (counter != 0 && !m.d->objectives.count(counter))
+            out.push_back("Mission item " + str(mem(b, "itemKey")) + " counter names a missing objective " + std::to_string(counter) + ".");
+    }
     std::vector<const Action*> actions;
     for (const auto& o : m.d->objectives)
         for (const Executable& e : o.second.executable)
             for (const Action& a : e.actions) actions.push_back(&a);
     for (const Action* a : actions) {
         const std::string expected = a->kind == 10 ? "issue-mission-item" : a->kind == 11 ? "consume-mission-item" : a->kind == 12 ? "remove-mission-items"
-                                   : a->kind == 13 ? "fail-related-mission" : "";
+                                   : a->kind == 13 ? "fail-related-mission" : a->kind == 14 ? "take-down-field" : "";
         if (a->intentKind != expected) out.push_back("Mission item action " + std::to_string(a->id) + " has an invalid intent discriminator.");
         if (a->intentKind == "fail-related-mission") {
             const int64_t other = num(mem(&a->intent, "missionId"));
             const std::string op = str(mem(&a->intent, "operationKey"));
             if (other == 0 || other == m.d->missionId || blank(op) || op.size() > 160)
                 out.push_back("Related failure action " + std::to_string(a->id) + " must name another mission and a stable operation key.");
+        }
+        if (a->intentKind == "take-down-field") {
+            const std::string op = str(mem(&a->intent, "operationKey"));
+            if (num(mem(&a->intent, "destructibleId")) == 0 || blank(op) || op.size() > 160)
+                out.push_back("Take down field action " + std::to_string(a->id) + " must name a world_destructible row and a stable operation key.");
         }
     }
     std::set<std::string> keys, turnInKeys;
@@ -1734,12 +1946,19 @@ std::vector<std::string> itemErrors(const CatalogMission& m, const std::vector<c
 
 // MissionDialogueValidation.CanSelect
 bool canSelect(const Executable& e, int64_t package, int64_t flag) {
-    if (e.rule || (e.toState && *e.toState != 2 && *e.toState != 3)) return false;
+    if (e.rule) return false;
+    // Incomplete (1): a choice that leaves the objective open (a menu's page) may only set flags and start scenarios.
+    if (e.toState && *e.toState == 1) {
+        for (const Action& a : e.actions)
+            if (a.kind != 8 && a.kind != 5) return false;
+    } else if (e.toState && *e.toState != 2 && *e.toState != 3) {
+        return false;
+    }
     bool conversation = false;
     for (const auto& c : e.conversationKeys) conversation = conversation || (c.first == package && c.second == flag);
     if (!conversation) return false;
     for (const Action& a : e.actions)
-        if (a.kind < 1 || a.kind > 13) return false;
+        if (a.kind < 1 || a.kind > 14) return false;
     return true;
 }
 
@@ -1912,12 +2131,36 @@ void validateCatalogScenes(const std::map<int64_t, Definition>& definitions, con
         for (const auto& credit : m.credit) {
             if (credit.second == 0) continue;
             for (const Executable& e : d.objectives.at(credit.first).executable)
-                if (!e.rule || (!isKill(e.rule->kind) && e.rule->kind != ScenarioEvent)) {
+                if (!e.rule || !isShared(e.rule->kind)) {
                     if (!failed) fail(mission + ": objective " + std::to_string(credit.first) + " cannot share personal actions.", d.missionId, d.revision);
                     failed = true;
                 }
         }
         if (failed) continue;
+        // MissionMarkerProjection.Validate (Rasa.NET 23351216): indicatorMaps = objective id -> indicator id -> map id, for markers
+        // outside the mission's default map; every objective must exist (with a non-null map), every indicator be one of its
+        // indicators, every map id non-zero.
+        if (const JsonValue* maps = mem(&scene, "indicatorMaps"); present(maps)) {
+            for (const auto& objective : entries(maps)) {
+                const auto found = d.objectives.find(keyNumber(objective.first).value_or(-1));
+                if (found == d.objectives.end() || objective.second.isNull()) {
+                    fail(mission + ": indicator maps name an unknown objective.", d.missionId, d.revision);
+                    failed = true;
+                    break;
+                }
+                for (const auto& entry : entries(&objective.second)) {
+                    bool known = false;
+                    for (const auto& ind : found->second.indicators) known = known || ind.first == keyNumber(entry.first).value_or(-1);
+                    if (num(&entry.second) == 0 || !known) {
+                        fail(mission + ": indicator maps require an existing indicator and a nonzero map id.", d.missionId, d.revision);
+                        failed = true;
+                        break;
+                    }
+                }
+                if (failed) break;
+            }
+            if (failed) continue;
+        }
         for (const JsonValue& item : elements(mem(&scene, "items"))) m.items.push_back(&item);
         for (const JsonValue& item : elements(mem(&scene, "acceptanceItems"))) m.acceptanceItems.push_back(&item);
         std::vector<const JsonValue*> sceneIntents;
@@ -2012,7 +2255,16 @@ void validateCatalogScenes(const std::map<int64_t, Definition>& definitions, con
             }
             if (failed) continue;
         }
-        // ValidateSharing
+        // ValidateSharing. First (Rasa.NET 633781a7) squad follow: the encounter's squadFollowObjective is one of the mission's, and
+        // the mission is accepted by radio from the ServerEvent source "squad.follow".
+        if (const int64_t follow = num(mem(mem(&scene, "publicEncounter"), "squadFollowObjective")); follow != 0) {
+            bool source = false;
+            for (const Definition::RadioSource& s : d.radioSources) source = source || (s.kind == 0 && s.key == "squad.follow");
+            if (!d.objectives.count(follow) || !(d.acceptance & 2) || !source) {
+                fail(mission + ": a squad-follow encounter needs its objective and a radio acceptance from the squad.follow source.", d.missionId, d.revision);
+                continue;
+            }
+        }
         const JsonValue* allowJoin = mem(mem(&scene, "publicEncounter"), "allowPartyJoin");
         const bool joins = allowJoin && allowJoin->type == JsonValue::Type::Bool && allowJoin->boolean;
         if (d.row.i("shareable") != 0 && present(script) && (!joins || !supportsSharedAssignment(m, objectiveGraph(d.objectives)))) {
@@ -2647,7 +2899,15 @@ MissionReferences MissionReferences::load(const WorldDatabase& database) {
     each("map_info", [&](const Row& row) { r.mapContextIds.insert(row.i("map_context_id")); });
     each("creature_class_flag", [&](const Row& row) { r.creatureFlagIds.insert(row.i("flag_id")); });
     each("npc_package", [&](const Row& row) { r.npcPackageRows.emplace(row.i("id"), row.i("package_id")); });
-    each("spawnpool", [&](const Row& row) { r.spawnPoolIds.insert(row.i("id")); });
+    each("spawnpool", [&](const Row& row) {
+        r.spawnPoolIds.insert(row.i("id"));
+        r.spawnPools.emplace(row.i("id"), std::make_pair(row.i("mode"), row.i("map_context_id")));
+    });
+    r.hasSpawnPools = database.hasTable("spawnpool");
+    each("world_destructible", [&](const Row& row) {
+        r.destructibles.emplace(row.i("id"), MissionReferences::Destructible{row.i("class_id"), row.i("map_context_id"), row.i("sealed") != 0});
+    });
+    r.hasDestructibles = database.hasTable("world_destructible");
     each("module_class", [&](const Row& row) { r.moduleClasses.emplace(row.i("id"), std::make_pair(row.i("variant_id"), row.i("class_set_id"))); });
     each("modifiable_class", [&](const Row& row) { r.modifiableClasses.emplace(row.i("id"), row.i("class_set_id")); });
     each("itemtemplate", [&](const Row& row) { r.itemTemplateIds.insert(row.i("id")); });
@@ -2836,7 +3096,7 @@ MissionValidationResult validateMissionContent(const std::map<std::string, const
                     std::string error;
                     static const std::set<std::string> kinds = {"reward", "ability", "qualification", "character-flag", "entitlement", "objective", "deadline",
                                                                 "issue-mission-item", "consume-mission-item", "remove-mission-items", "offer-radio-mission",
-                                                                "fail-related-mission"};
+                                                                "fail-related-mission", "take-down-field"};
                     const JsonValue* k = nullptr;
                     if (!parseJson(a.s("item_intent"), intent, error))
                         fatal("Mission " + std::to_string(d.missionId) + " action " + std::to_string(x.id) + " item_intent is not readable JSON (" + error + ").",
@@ -2903,6 +3163,9 @@ MissionValidationResult validateMissionContent(const std::map<std::string, const
             for (const Transition& t : d.transitions)
                 if (t.objective == o.id) own.push_back(&t);
             analyzeObjective(d.missionId, o, own);
+            if (hasScene)
+                if (const JsonValue* groups = scene.member("counterGroups"))
+                    if (const JsonValue* entry = groups->member(std::to_string(o.id)); entry && !entry->isNull()) splitCounters(o, *entry);
             if (o.zeroSubject)
                 fatal("Mission " + std::to_string(d.missionId) + " objective " + std::to_string(o.id) + ": a progress rule has a zero subject (Progress rules require non-zero subjects).",
                       d.missionId, d.revision);
@@ -2997,9 +3260,38 @@ MissionValidationResult validateMissionContent(const std::map<std::string, const
         Context c{references, diagnostics, &d.second};
         validateMission(c, definitions);
     }
+    // A sealed field is only taken down in a squad's copy: logged (no mission id) when a TakeDownField action has read the rows.
+    bool destructiblesRead = false;
+    for (const auto& dp : definitions)
+        for (const Transition& t : dp.second.transitions)
+            for (const Action& a : t.actions) destructiblesRead = destructiblesRead || (a.kind == 14 && a.intentKind == "take-down-field");
+    if (destructiblesRead && references.hasDestructibles)
+        for (const auto& row : references.destructibles)
+            if (row.second.sealed && !isListedSquadMap(row.second.mapContextId)) {
+                MissionDiagnostic m;
+                m.code = "sealed-destructible-not-in-squad-instance";
+                m.message = "world_destructible " + std::to_string(row.first) + " is sealed on map " + std::to_string(row.second.mapContextId) +
+                            ", which is not entered as a squad's instance; outside a copy nothing takes it down.";
+                diagnostics.push_back(std::move(m));
+            }
     // BuildRequiredChainInactiveDiagnostics
     std::set<int64_t> inactive;
-    for (const MissionDiagnostic& m : diagnostics) inactive.insert(m.missionId);
+    for (const MissionDiagnostic& m : diagnostics)
+        if (m.missionId >= 0) inactive.insert(m.missionId);
+    // Missions the loader made not operational: left out, but not validator diagnostics (no chain, no readiness).
+    std::vector<MissionDiagnostic> notOperational;
+    for (const auto& dp : definitions)
+        for (const auto& o : dp.second.objectives)
+            if (!o.second.notOperational.empty()) {
+                MissionDiagnostic m;
+                m.code = "invalid-counter-groups";
+                m.message = o.second.notOperational;
+                m.missionId = dp.first;
+                m.revision = dp.second.revision;
+                m.objectiveId = o.first;
+                m.notOperational = true;
+                notOperational.push_back(std::move(m));
+            }
     bool changed = true;
     while (changed) {
         changed = false;
@@ -3023,6 +3315,7 @@ MissionValidationResult validateMissionContent(const std::map<std::string, const
             changed = true;
         }
     }
+    for (const MissionDiagnostic& m : notOperational) inactive.insert(m.missionId);
     // MissionContentCatalog: the scene bindings and experiences (start-up errors).
     validateCatalogScenes(definitions, inactive, references,
                           [&](const std::string& message, int64_t mission, const std::string& revision) { fatal(message, mission, revision); });
@@ -3035,5 +3328,8 @@ MissionValidationResult validateMissionContent(const std::map<std::string, const
     result.startupFails = !startup.empty();
     result.diagnostics = std::move(startup);
     result.diagnostics.insert(result.diagnostics.end(), diagnostics.begin(), diagnostics.end());
+    result.diagnostics.insert(result.diagnostics.end(), notOperational.begin(), notOperational.end());
     return result;
 }
+
+bool isMissionForceFieldClass(int64_t classId) { return isForceFieldClass(classId); }

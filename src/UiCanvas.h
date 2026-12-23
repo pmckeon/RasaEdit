@@ -2,6 +2,7 @@
 
 #include "assetlibrary.h"
 #include "gamedata.h"
+#include "RichText.h"
 #include "ui.h"
 
 #include <cstdint>
@@ -33,6 +34,15 @@
 // with FreeType.
 class UiCanvas {
 public:
+    // A font range's pixel em at a screen scale, as the exe sizes it: InitMultiFont (FUN_009013c0) size = trunc(pointSize x UIManager
+    // + 0x88 (screen / logical, y)), at least 7, then gfxFontImpl::Create's lfHeight = -MulDiv(size, LOGPIXELSY 96, 72). At 1080:
+    // point 14 -> 15 -> 20, point 12 -> 13 -> 17 (retail's map list, measured), point 9 -> 10 -> 13. The earlier rule round(trunc(point
+    // x 4 / 3) x scale) gave 18 for point 12.
+    static int32_t fontEm(int32_t pointSize, float scale) {
+        int32_t size = int32_t(float(pointSize) * scale);
+        if (size < 7) size = 7;
+        return (size * 96 + 36) / 72;
+    }
     struct Rect {
         int32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
         int32_t width() const { return x1 - x0; }
@@ -169,6 +179,10 @@ public:
     std::string text(const tr::XmlNode& widget);                    // a Text widget's string ("" if none)
     const std::set<std::string>& missingTextures() const { return missingTextures_; }
     const std::set<std::string>& missingFonts() const { return missingFonts_; }
+    // A font family on this machine: the game's line height for it (pixels, at a point size and screen scale; 0 = no such font), and how
+    // many of the characters first..last it has no glyph for (all of them without the font).
+    int32_t faceLineHeight(const std::string& family, int32_t pointSize, float scale);
+    int32_t faceMissing(const std::string& family, uint32_t first, uint32_t last);
     const std::set<std::string>& missingTextIds() const { return missingTextIds_; }
 
 private:
@@ -190,6 +204,7 @@ private:
         float sx = 1, sy = 1;
         uint8_t colour[4] = {255, 255, 255, 255};
         const tr::XmlNode* frame = nullptr;   // the widget is a Frame: its pieces are laid out from its size (framePiece)
+        int32_t windowX = 0, windowY = 0;     // logical origin of the nearest Window at or above it (Target::pixels rounds from it)
     };
     Placed place(const tr::XmlNode& widget, const Placed& parent) const;
     Placed placedAt(const std::vector<int32_t>& path) const;   // the widget at path (the <Widgets> root for an empty path)
@@ -197,6 +212,11 @@ private:
     void drawTexture(const tr::XmlNode& widget, const Rect& rect, const Rect& clip, Target& target);
     void drawColour(const tr::XmlNode& widget, const Rect& rect, const Rect& clip, Target& target);
     void drawText(const tr::XmlNode& widget, const Rect& rect, const Rect& clip, Target& target);
+    // RichText (RichText.h): the markup laid out as the game does, each run drawn as a Text at its place.
+    richtext::RichMeasure richMeasure(float sy);
+    void drawRichText(const tr::XmlNode& widget, const Rect& rect, const Rect& clip, Target& target);
+    int32_t textShiftX_ = 0;                // drawText: pixels added to the text's rectangle (RichText runs sit on pixels)
+    bool textCellAtTop_ = false;            // drawText: the glyph cell's top at the rectangle's top (a RichText run), not the em box
     void fillBackground(Target& target) const;                      // options_.background / backgroundRgba
     void finish(const Target& target, std::vector<uint8_t>& rgba) const;
     // Edit boxes (drawEditText): drawText measures without drawing (measureOnly_), keeps the end of a text too long for the box

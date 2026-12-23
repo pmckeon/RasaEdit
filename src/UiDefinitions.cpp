@@ -457,6 +457,175 @@ std::string UiWorkspace::removeDefinitionChild(tr::UiSection section, const std:
     return editDefinition([&] { doc_->removeElement(section, path); });
 }
 
+// ------------------------------------------------------------------------------------------
+// Cyrillic letters
+// ------------------------------------------------------------------------------------------
+// The exe keeps a font's ranges sorted by RangeEnd and draws a character with the first range that ends at or after it
+// (gfxMultiFont::AddFont 0x006b3f90, FindRange 0x005b8010; the shipped chat fonts have six ranges), so a font takes any number of
+// ranges that do not overlap, in any order; its line height is the tallest range's.
+namespace {
+constexpr long kCyrillicFirst = 0x400, kCyrillicLast = 0x52F;
+
+// Fonts that come with Windows and hold the whole Cyrillic block.
+const char* const kCyrillicFaces[] = {"Arial", "Tahoma", "Microsoft Sans Serif", "Segoe UI", "Calibri"};
+constexpr int kCyrillicFaceCount = 5;
+
+long rangeValue(const tr::XmlNode& range, const char* name) { return std::strtol(range.attribute(name).c_str(), nullptr, 10); }
+bool isCyrillicRange(const tr::XmlNode& c) {
+    return c.tag == "FontRange" && rangeValue(c, "RangeBegin") == kCyrillicFirst && rangeValue(c, "RangeEnd") == kCyrillicLast;
+}
+int32_t rangeHolding(const tr::XmlNode& font, long character) {
+    for (size_t k = 0; k < font.children.size(); ++k)
+        if (font.children[k].tag == "FontRange" && rangeValue(font.children[k], "RangeBegin") <= character && rangeValue(font.children[k], "RangeEnd") >= character)
+            return int32_t(k);
+    return -1;
+}
+bool sameStyle(const tr::XmlNode& a, const tr::XmlNode& b) {     // everything but the characters
+    for (const char* name : {"faceName", "pointSize", "bold", "italic", "shadow", "outline"})
+        if (a.attribute(name) != b.attribute(name)) return false;
+    return true;
+}
+}  // namespace
+
+std::string UiWorkspace::cyrillicFace() const {
+    const tr::XmlNode* root = doc_ ? doc_->node(tr::UiSection::Fonts, {}) : nullptr;
+    std::string face;
+    for (size_t k = 0; root && k < root->children.size(); ++k)
+        for (const tr::XmlNode& c : root->children[k].children) {
+            if (!isCyrillicRange(c)) continue;
+            if (face.empty()) face = c.attribute("faceName");
+            else if (face != c.attribute("faceName")) return "(mixed)";
+        }
+    return face;
+}
+
+std::string UiWorkspace::setCyrillicFace(const std::string& face, size_t& changed) {
+    changed = 0;
+    if (!doc_ || !doc_->node(tr::UiSection::Fonts, {})) return "no UI layout with fonts loaded";
+    if (!face.empty()) {
+        if (sampleCanvas_.faceLineHeight(face, 12, 1.0f) == 0) return "there is no font called " + face + " on this computer";
+        if (sampleCanvas_.faceMissing(face, 0x410, 0x44F) > 0) return face + " has no Russian letters";
+    }
+    const std::string refusal = editDefinition([&] {
+        const size_t count = doc_->node(tr::UiSection::Fonts, {})->children.size();
+        for (size_t f = 0; f < count; ++f) {
+            const std::vector<int32_t> path{int32_t(f)};
+            const tr::XmlNode font = *doc_->node(tr::UiSection::Fonts, path);     // a copy: every edit re-parses
+            if (font.tag != "MultiFont") continue;
+            const int32_t latin = rangeHolding(font, 'A'), at = rangeHolding(font, 0x410);
+            if (latin < 0 || at < 0 || latin == at) continue;              // one range for everything: already alike
+            const tr::XmlNode& old = font.children[size_t(at)];
+            const bool own = isCyrillicRange(old);
+            if (!own && (rangeValue(old, "RangeBegin") >= kCyrillicFirst || rangeValue(old, "RangeEnd") <= kCyrillicLast)) continue;
+            if (face.empty()) {
+                // Back together: the ranges on either side, when they are the two halves of one.
+                if (!own) continue;
+                int32_t before = -1, after = -1;
+                for (size_t k = 0; k < font.children.size(); ++k) {
+                    if (font.children[k].tag != "FontRange") continue;
+                    if (rangeValue(font.children[k], "RangeEnd") == kCyrillicFirst - 1) before = int32_t(k);
+                    if (rangeValue(font.children[k], "RangeBegin") == kCyrillicLast + 1) after = int32_t(k);
+                }
+                if (before < 0 || after < 0 || !sameStyle(font.children[size_t(before)], font.children[size_t(after)])) continue;
+                doc_->setAttributes(tr::UiSection::Fonts, {int32_t(f), before}, {{"RangeEnd", font.children[size_t(after)].attribute("RangeEnd")}}, {});
+                doc_->removeElement(tr::UiSection::Fonts, {int32_t(f), std::max(at, after)});
+                doc_->removeElement(tr::UiSection::Fonts, {int32_t(f), std::min(at, after)});
+                ++changed;
+                continue;
+            }
+            // The size the font's other-script letters have, made smaller while its lines would grow taller for it.
+            long size = rangeValue(old, "pointSize");
+            if (own)
+                for (const tr::XmlNode& c : font.children)
+                    if (c.tag == "FontRange" && rangeValue(c, "RangeBegin") == kCyrillicLast + 1) size = rangeValue(c, "pointSize");
+            const auto taller = [&](long points) {
+                for (const float scale : {1.0f, 1.125f, 1.5f, 2.25f}) {
+                    int32_t line = 0;
+                    for (const tr::XmlNode& c : font.children)
+                        if (c.tag == "FontRange" && !isCyrillicRange(c))
+                            line = std::max(line, sampleCanvas_.faceLineHeight(c.attribute("faceName"), int32_t(rangeValue(c, "pointSize")), scale));
+                    if (line > 0 && sampleCanvas_.faceLineHeight(face, int32_t(points), scale) > line) return true;
+                }
+                return false;
+            };
+            while (size > 7 && taller(size)) --size;                       // the game draws nothing smaller than 7
+            tr::XmlNode range;
+            range.tag = "FontRange";
+            range.attributes = {{"RangeBegin", std::to_string(kCyrillicFirst)}, {"RangeEnd", std::to_string(kCyrillicLast)},
+                                {"faceName", face}, {"pointSize", std::to_string(size)}};
+            for (const char* name : {"bold", "italic", "shadow", "outline"})
+                if (font.children[size_t(latin)].hasAttribute(name)) range.attributes.push_back({name, font.children[size_t(latin)].attribute(name)});
+            if (own) {
+                if (sameStyle(old, range)) continue;
+                doc_->removeElement(tr::UiSection::Fonts, {int32_t(f), at});
+                doc_->insertElement(tr::UiSection::Fonts, path, size_t(at), range);
+            } else {
+                tr::XmlNode rest = old;
+                for (auto& [name, value] : rest.attributes)
+                    if (name == "RangeBegin") value = std::to_string(kCyrillicLast + 1);
+                doc_->setAttributes(tr::UiSection::Fonts, {int32_t(f), at}, {{"RangeEnd", std::to_string(kCyrillicFirst - 1)}}, {});
+                doc_->insertElement(tr::UiSection::Fonts, path, size_t(at) + 1, range);
+                doc_->insertElement(tr::UiSection::Fonts, path, size_t(at) + 2, rest);
+            }
+            ++changed;
+        }
+    });
+    defBuffers_.clear();
+    if (!refusal.empty()) changed = 0;
+    return refusal;
+}
+
+void UiWorkspace::drawCyrillicDialog() {
+    static const char* gameFont = "MS UI Gothic (the game's)";
+    if (openCyrillic_) {
+        openCyrillic_ = false;
+        cyrillicError_.clear();
+        cyrillicChoice_ = 0;
+        const std::string now = cyrillicFace();
+        for (int k = 0; k < kCyrillicFaceCount; ++k)
+            if (now == kCyrillicFaces[k]) cyrillicChoice_ = k;
+        ImGui::OpenPopup("Cyrillic letters");
+    }
+    if (!ImGui::BeginPopupModal("Cyrillic letters", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    const std::string now = cyrillicFace();
+    ImGui::Text("Drawn with now: %s", !doc_ ? "(no UI layout loaded)" : now.empty() ? gameFont : now.c_str());
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 16);
+    if (ImGui::BeginCombo("Font", cyrillicChoice_ == kCyrillicFaceCount ? gameFont : kCyrillicFaces[cyrillicChoice_])) {
+        for (int k = 0; k <= kCyrillicFaceCount; ++k)
+            if (ImGui::Selectable(k == kCyrillicFaceCount ? gameFont : kCyrillicFaces[k], k == cyrillicChoice_)) cyrillicChoice_ = k;
+        ImGui::EndCombo();
+    }
+    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30);
+    ImGui::TextDisabled("The game's own fonts have no Cyrillic letters, and MS UI Gothic spaces them far apart. This changes them in every UI font "
+                        "at once; Latin, Korean, Japanese and Chinese letters stay as they are.");
+    ImGui::TextDisabled("It is part of the UI layout, not of the texts: save here too (Ctrl+S), and give players "
+                        "data/xml/Tabula_Rasa_UI_EXPORT.xml together with the translation.");
+    if (!cyrillicError_.empty()) ImGui::TextColored(kRefused, "%s", cyrillicError_.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::BeginDisabled(!doc_);
+    if (ImGui::Button("Apply")) {
+        size_t changed = 0;
+        cyrillicError_ = setCyrillicFace(cyrillicChoice_ == kCyrillicFaceCount ? "" : kCyrillicFaces[cyrillicChoice_], changed);
+        if (cyrillicError_.empty()) {
+            ctx_.setStatus(changed ? "Cyrillic letters: " + std::to_string(changed) + " font(s) changed - not saved yet"
+                                   : std::string("Cyrillic letters: nothing to change"), false);
+            // One of them in the Definitions preview, with Russian text.
+            const tr::XmlNode* root = doc_->node(tr::UiSection::Fonts, {});
+            for (size_t k = 0; root && k < root->children.size(); ++k)
+                if (definitionId(tr::UiSection::Fonts, k) == "Fonts.A_Conduit_14") selectDefinition(tr::UiSection::Fonts, int32_t(k));
+            std::snprintf(fontSampleText_, sizeof fontSampleText_, "%s",      // "Zadanie vypolneno" in Cyrillic
+                          "\xD0\x97\xD0\xB0\xD0\xB4\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xB2\xD1\x8B\xD0\xBF\xD0\xBE\xD0\xBB\xD0\xBD\xD0\xB5\xD0\xBD\xD0\xBE"
+                          " - Mission complete 0123");
+            focusDefinitions_ = defScroll_ = true;
+            ImGui::CloseCurrentPopup();
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
 void UiWorkspace::selectDefinition(tr::UiSection section, int32_t index) {
     if (defSection_ != section || defIndex_ != index) defBuffers_.clear();
     defSection_ = section;
@@ -468,7 +637,7 @@ void UiWorkspace::selectDefinition(tr::UiSection section, int32_t index) {
 // ------------------------------------------------------------------------------------------
 void UiWorkspace::updateDefinitionPreview() {
     if (previewWanted_ == previewLoaded_) return;
-    if (previewTexture_) SDL_ReleaseGPUTexture(ctx_.device, previewTexture_);
+    if (previewTexture_) gpu::ReleaseTexture(ctx_.device, previewTexture_);
     previewTexture_ = nullptr;
     previewWidth_ = previewHeight_ = 0;
     previewLoaded_ = previewWanted_;
@@ -617,6 +786,10 @@ void UiWorkspace::drawDefinitionList(tr::UiSection section) {
             root = doc_->node(section, {});
         }
     }
+    if (section == tr::UiSection::Fonts) {
+        if (ImGui::Button("Cyrillic letters...")) openCyrillicDialog();
+        ImGui::SetItemTooltip("Choose the font every UI font draws Russian (and other Cyrillic) letters with");
+    }
     ImGui::SetNextItemWidth(std::max(80.0f, ImGui::GetContentRegionAvail().x - 3 * 70.0f));
     ImGui::InputTextWithHint("##filter", "filter by id", defFilter_, sizeof defFilter_);
     ImGui::SameLine();
@@ -755,7 +928,7 @@ void UiWorkspace::updateSamplePreview() {
     std::vector<uint8_t> rgba;
     sampleCanvas_.renderDetached(wanted.widget, wanted.width, wanted.height, wanted.scale, options, wanted.text, rgba);
     // Replaced between frames: no draw list of this frame references the old texture yet.
-    if (sampleTexture_) SDL_ReleaseGPUTexture(ctx_.device, sampleTexture_);
+    if (sampleTexture_) gpu::ReleaseTexture(ctx_.device, sampleTexture_);
     sampleTexture_ = uploadRgbaTexture(ctx_.device, rgba.data(), uint32_t(sampleCanvas_.pixelWidth()), uint32_t(sampleCanvas_.pixelHeight()));
     sampleWidth_ = sampleCanvas_.pixelWidth();
     sampleHeight_ = sampleCanvas_.pixelHeight();
@@ -853,7 +1026,7 @@ void UiWorkspace::drawColourSwatch(const float rgba[4]) {
 }
 
 // The font's sample text drawn the game's way (UiCanvas::drawText: the GDI-style glyphs, the font's ranges per character), in white,
-// at a screen scale - the em follows the screen (round(trunc(pointSize x 4 / 3) x scale)).
+// at a screen scale - the em follows the screen (UiCanvas::fontEm).
 void UiWorkspace::drawFontSample(size_t index) {
     const std::string id = definitionId(tr::UiSection::Fonts, index);
     ImGui::SeparatorText("Preview");
@@ -865,7 +1038,7 @@ void UiWorkspace::drawFontSample(size_t index) {
     const int32_t pixelWidth = std::max(int32_t(ImGui::GetContentRegionAvail().x), 64);
     const tr::UiFont* font = ui() ? ui()->font(id) : nullptr;
     int32_t em = 16;
-    if (font && !font->ranges.empty()) em = int32_t(std::lround(float(font->ranges.front().pointSize * 4 / 3) * scale));
+    if (font && !font->ranges.empty()) em = UiCanvas::fontEm(font->ranges.front().pointSize, scale);
     // Room for a few wrapped lines at the font's size.
     const int32_t pixelHeight = std::clamp(em * 4 + 8, 32, 400);
     SampleRequest& r = sampleWanted_;

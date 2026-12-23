@@ -15,6 +15,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <tuple>
 
 namespace {
 
@@ -215,16 +216,50 @@ bool effectIsTwoSided(const std::string& effect) {
 
 }  // namespace
 
+std::string animPropertyAnimation(const std::string& value) { return value.substr(0, value.find(',')); }
+
+tr::EffectInfo effectInfoFor(tr::AssetLibrary& assets, const std::string& effect) {
+    const std::string file = effect.empty() ? std::string() : tr::compiledEffectName(lower(effect), [&](const std::string& n) { return assets.exists(n); });
+    if (file.empty()) return {};
+    try {
+        return tr::readEffectInfo(assets.read(file));
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+std::string piecePhase(const std::string& materialPhase, const tr::EffectInfo& effect) {
+    std::string phase = lower(materialPhase.empty() ? effect.defaultPhase : materialPhase);
+    if (phase == "opaque") phase.clear();
+    return phase;
+}
+
+std::string pieceTechniqueProblem(const tr::EffectInfo& effect, const std::string& phase, bool skinned, bool* noShadow) {
+    if (noShadow) *noShadow = false;
+    if (!effect.valid) return {};
+    const int32_t transform = skinned ? 1 : 0;
+    if (noShadow) *noShadow = !effect.hasTechnique(1, transform);
+    const bool deferred = effect.hasTechnique(5, transform), forward = effect.hasTechnique(0, transform);
+    const char* kind = skinned ? "skinned" : "static";
+    if (phase == "flora") return deferred || forward ? std::string() : std::string("the effect has no technique for ") + kind + " pieces";
+    if (phase.empty())
+        return deferred ? std::string() : std::string("the effect has no deferred (RenderMode 5) technique for ") + kind + " pieces";
+    return forward ? std::string() : std::string("the effect has no forward (RenderMode 0) technique for ") + kind + " pieces, which its \"" + phase +
+                                         "\" phase needs";
+}
+
 std::vector<std::string> modelOwnAnimations(tr::AssetLibrary& assets, const std::string& geoName) {
     std::vector<std::string> out;
     try {
-        const tr::GeoModel model = tr::readGeo(assets.read(geoName));
+        const tr::GeoModel model = tr::readGeoHeader(assets.read(geoName));
         // Several property groups may name the same file (UI_FE_Char_Select.geo: 12 groups, one animation): list it once.
         for (const tr::GeoProperty& p : model.properties) {
-            if (lower(p.key) != "anim" || p.value.empty() || !assets.exists(p.value)) continue;
+            if (lower(p.key) != "anim") continue;
+            const std::string name = animPropertyAnimation(p.value);
+            if (name.empty() || !assets.exists(name)) continue;
             bool listed = false;
-            for (const std::string& a : out) listed = listed || lower(a) == lower(p.value);
-            if (!listed) out.push_back(p.value);
+            for (const std::string& a : out) listed = listed || lower(a) == lower(name);
+            if (!listed) out.push_back(name);
         }
     } catch (const std::exception&) {
     }
@@ -488,6 +523,7 @@ ModelExchangeReport exportModelGltf(tr::AssetLibrary& assets, const std::string&
         rasaModel.set("omitted", std::move(omitted));
         if (std::find(hidden.begin(), hidden.end(), true) != hidden.end()) lowDetailRoot = hiddenScene("Low detail");
     }
+    std::map<std::string, tr::EffectInfo> effectInfos;     // by lower-case effect name
     for (size_t k = 0; k < file.pieces.size(); ++k) {
         if (!exported[k]) continue;
         const tr::GeoFilePiece& piece = file.pieces[k];
@@ -515,8 +551,17 @@ ModelExchangeReport exportModelGltf(tr::AssetLibrary& assets, const std::string&
         // Blending: additive / translucent effects blend, alpha-tested ones cut out.
         const std::string effect = lower(piece.effect.text);
         const tr::GeoFileParameter* alphaTest = findParameter(piece, "AlphaTestEnable");
-        const tr::GeoFileParameter* phase = findParameter(piece, "Phase");
-        const bool blended = effect.rfind("tradditive", 0) == 0 || (phase && (lower(phase->text) == "additive" || lower(phase->text) == "translucent"));
+        // The phase as the game takes it: the material's Phase, else the effect's default (TREmissive* "emissive", billboards and
+        // PalToolMaterialNoMap "translucent", PalDiffMap "particle" - drawn additively).
+        const tr::GeoFileParameter* phaseParameter = findParameter(piece, "Phase");
+        auto info = effectInfos.find(effect);
+        if (info == effectInfos.end()) info = effectInfos.emplace(effect, effectInfoFor(assets, piece.effect.text)).first;
+        const std::string phase = piecePhase(phaseParameter ? phaseParameter->text : std::string(), info->second);
+        const bool blended = effect.rfind("tradditive", 0) == 0 || effect.rfind("trskyadditive", 0) == 0 || phase == "additive" ||
+                             phase == "translucent" || phase == "particle";
+        bool noShadow = false;
+        const std::string problem = pieceTechniqueProblem(info->second, phase, piece.skinned, &noShadow);
+        if (!problem.empty()) report.warnings.push_back("piece " + std::to_string(k) + " (" + piece.effect.text + "): not drawn in game - " + problem);
         if (blended) {
             material.set("alphaMode", jsonString("BLEND"));
         } else if ((alphaTest && alphaTest->boolValue) || effect.rfind("paldiffalpha", 0) == 0) {
@@ -1065,7 +1110,7 @@ bool writeBlenderSchema(tr::AssetLibrary& assets, const std::string& path, std::
     };
 
     JsonValue root = jsonObject();
-    root.set("schemaVersion", jsonInteger(1));
+    root.set("schemaVersion", jsonInteger(2));              // 2: effects carry compiled / defaultPhase / techniques
     root.set("writer", jsonString("RasaEdit"));
     root.set("models", jsonInteger(int64_t(models)));
     {
@@ -1099,6 +1144,22 @@ bool writeBlenderSchema(tr::AssetLibrary& assets, const std::string& path, std::
             ej.set("name", jsonString(e->name));
             ej.set("pieces", jsonInteger(int64_t(e->pieces)));
             ej.set("skinned", jsonInteger(int64_t(e->skinned)));
+            // What the engine can draw it with (tr::EffectInfo, from the compiled .fxc): the default phase and every technique's
+            // [RenderMode, TransformMode, TechniqueMode] - the add-on warns about pieces the game would not draw.
+            const tr::EffectInfo info = effectInfoFor(assets, e->name);
+            ej.set("compiled", jsonBool(info.valid));
+            ej.set("defaultPhase", jsonString(info.defaultPhase));
+            JsonValue techniques = jsonArray();
+            std::set<std::tuple<int32_t, int32_t, int32_t>> seen;
+            for (const tr::EffectTechnique& t : info.techniques) {
+                if (!seen.insert({t.renderMode, t.transformMode, t.techniqueMode}).second) continue;
+                JsonValue tj = jsonArray();
+                tj.push(jsonInteger(t.renderMode));
+                tj.push(jsonInteger(t.transformMode));
+                tj.push(jsonInteger(t.techniqueMode));
+                techniques.push(std::move(tj));
+            }
+            ej.set("techniques", std::move(techniques));
             JsonValue params = jsonArray();
             for (const std::string& key : e->order) {
                 const ParameterUse& u = e->parameters.at(key);

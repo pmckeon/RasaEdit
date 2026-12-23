@@ -46,6 +46,43 @@ NavBuildSettings rasaWildernessProfile() {
     return s;
 }
 
+NavBuildSettings rasaFineProfile() {
+    NavBuildSettings s;
+    s.cellSize = 0.2f;
+    s.cellHeight = 0.2f;
+    s.tileSize = 256;
+    s.borderSize = 10;
+    s.regionMinSize = 16;
+    s.regionMergeSize = 40;
+    s.edgeMaxLength = 2.0f;
+    s.edgeMaxError = 1.3f;
+    s.detailSampleDistance = 6.0f;
+    s.detailSampleMaxError = 0.5f;
+    return s;
+}
+
+NavBuildSettings onFineGrid(const NavBuildSettings& settings) {
+    NavBuildSettings s = rasaFineProfile();
+    s.agentHeight = settings.agentHeight;
+    s.agentRadius = settings.agentRadius;
+    s.agentMaxClimb = settings.agentMaxClimb;
+    s.agentMaxSlope = settings.agentMaxSlope;
+    s.borderSize = std::max(s.borderSize, int(std::ceil(s.agentRadius / s.cellSize)) + 3);
+    s.vertsPerPoly = settings.vertsPerPoly;
+    s.terrainStep = settings.terrainStep;
+    s.terrainMaxSlope = settings.terrainMaxSlope;
+    s.cutTerrainHoles = settings.cutTerrainHoles;
+    s.walkableMask = settings.walkableMask;
+    s.generatedVolumes = settings.generatedVolumes;
+    s.mapFixes = settings.mapFixes;
+    s.threads = settings.threads;
+    return s;
+}
+
+NavBuildSettings settingsForMap(const NavBuildSettings& settings, const rasanet::NavMapFixes* fixes) {
+    return fixes && settings.mapFixes && fixes->fine ? onFineGrid(settings) : settings;
+}
+
 namespace {
 
 tr::Vec3 rotate(const tr::Quat& q, const tr::Vec3& v) {
@@ -63,6 +100,13 @@ tr::Vec3 placed(const tr::MapEntity& e, const tr::Vec3& v) {
 // The stored 12-bit height of a sample whatever its hole flag (as the game reads height and flags apart; Rasa.NavMesh likewise).
 float rawHeight(const tr::Terrain& terrain, uint32_t row, uint32_t column) {
     return tr::worldHeight(terrain.header, uint16_t(terrain.sampleAt(row, column).word | 0x100));
+}
+// Rasa.NavMesh's reading of a sample's height (Rasa.ClientData TerrainHeightmap): the whole big-endian word, its low flag bits
+// included, x maxY / 65535 - up to a few centimetres above the game's 12-bit height. A map with corrections is fed these heights: the
+// corrections were made and checked on them, and a step at the climb limit joins or parts by those centimetres (Village Ruins' deck).
+float serverHeight(const tr::Terrain& terrain, uint32_t row, uint32_t column) {
+    const uint16_t word = terrain.sampleAt(row, column).word;
+    return float(uint16_t((word << 8) | (word >> 8))) * (terrain.header.bounds.max.y / 65535.0f);
 }
 bool holeSample(const tr::Terrain& terrain, uint32_t row, uint32_t column) { return !tr::terrainFlag(terrain.sampleAt(row, column).word, 0); }
 
@@ -285,8 +329,10 @@ bool hasSolidPieces(const std::string& mesh, const tr::AssetLibrary& assets) {
 }
 
 NavInput gatherNavInput(const tr::MapBundle& map, const std::vector<std::string>& entityMeshes, const tr::AssetLibrary& assets,
-                        const NavBuildSettings& settings, const std::set<uint64_t>& excluded) {
+                        const NavBuildSettings& settings, const std::set<uint64_t>& excluded, const rasanet::NavMapFixes* fixes,
+                        const tr::Vec3* gridOrigin) {
     NavInput in;
+    if (!settings.mapFixes) fixes = nullptr;
     Builder b{in};
     // Terrain (Rasa.NavMesh TerrainHeightmap.AppendTriangles): a vertex every `step` samples over the patch grid, clipped a sample
     // past the bounds and to samples with data; quads steeper than terrainMaxSlope (either triangle) are left out per triangle.
@@ -303,13 +349,19 @@ NavInput gatherNavInput(const tr::MapBundle& map, const std::vector<std::string>
                 const uint32_t sx = std::min(i * step, t.columns - 1);
                 const float x = t.worldX(sx);
                 if (x > t.header.bounds.max.x + t.header.spacing || z > t.header.bounds.max.z + t.header.spacing || !t.hasData(sz, sx)) continue;
-                index[size_t(j) * nx + i] = b.addVertex(tr::Vec3{x, rawHeight(t, sz, sx), z});
+                index[size_t(j) * nx + i] = b.addVertex(tr::Vec3{x, fixes && fixes->found ? serverHeight(t, sz, sx) : rawHeight(t, sz, sx), z});
             }
         }
         auto holeIn = [&](uint32_t i, uint32_t j) {     // a hole sample anywhere in the quad's samples
             for (uint32_t r = j * step; r <= std::min((j + 1) * step, t.rows - 1); ++r)
                 for (uint32_t c = i * step; c <= std::min((i + 1) * step, t.columns - 1); ++c)
                     if (t.hasData(r, c) && holeSample(t, r, c)) return true;
+            return false;
+        };
+        auto unwalkableIn = [&](uint32_t i, uint32_t j) {   // a sample with data but m_bWalkable clear anywhere in the quad
+            for (uint32_t r = j * step; r <= std::min((j + 1) * step, t.rows - 1); ++r)
+                for (uint32_t c = i * step; c <= std::min((i + 1) * step, t.columns - 1); ++c)
+                    if (t.hasData(r, c) && !holeSample(t, r, c) && !tr::terrainWalkable(t.sampleAt(r, c).word)) return true;
             return false;
         };
         auto walkable = [&](int i0, int i1, int i2) {
@@ -320,6 +372,27 @@ NavInput gatherNavInput(const tr::MapBundle& map, const std::vector<std::string>
             const float len = std::sqrt(cx * cx + cy * cy + cz * cz);
             return !(len > 0 && std::fabs(cy) / len < minNormalY);
         };
+        // Rasa.NavMesh's terrain cuts (MapGeometry.CutTerrain): the heightmap where it runs over a tunnel's floor.
+        auto cut = [&](int i0, int i1, int i2) {
+            if (!fixes) return false;
+            tr::Vec3 c{0, 0, 0};
+            for (int k : {i0, i1, i2}) {
+                const float* v = &in.vertices[size_t(k) * 3];
+                c = tr::Vec3{c.x + v[0] / 3, c.y + v[1] / 3, c.z + v[2] / 3};
+            }
+            for (const auto& box : fixes->terrainCuts)
+                if (c.x >= box.first.x && c.x <= box.second.x && c.y >= box.first.y && c.y <= box.second.y && c.z >= box.first.z && c.z <= box.second.z)
+                    return true;
+            return false;
+        };
+        auto addTerrain = [&](int i0, int i1, int i2) {
+            if (cut(i0, i1, i2)) {
+                ++in.terrainCutTriangles;
+                return;
+            }
+            b.triangle(i0, i1, i2);
+            ++in.terrainTriangles;
+        };
         for (uint32_t j = 0; j + 1 < nz; ++j)
             for (uint32_t i = 0; i + 1 < nx; ++i) {
                 const int a = index[size_t(j) * nx + i], bb = index[size_t(j) * nx + i + 1];
@@ -329,12 +402,18 @@ NavInput gatherNavInput(const tr::MapBundle& map, const std::vector<std::string>
                     ++in.holeQuads;
                     continue;
                 }
+                // The level designers' walkability mask (TerrainSample::m_bWalkable, the flag the server-side
+                // GetTerrainWalkable query reads): such quads stay solid but are never walked on, as excluded entities.
+                const bool unwalkable = settings.walkableMask && unwalkableIn(i, j);
+                b.obstacle = unwalkable ? 1 : 0;
+                in.unwalkableQuads += unwalkable;
                 // (x, z), (x, z + 1), (x + 1, z): normal up in Recast's cross product.
                 bool steep = false;
-                if (walkable(a, c, bb)) b.triangle(a, c, bb), ++in.terrainTriangles; else steep = true;
-                if (walkable(bb, c, d)) b.triangle(bb, c, d), ++in.terrainTriangles; else steep = true;
+                if (walkable(a, c, bb)) addTerrain(a, c, bb); else steep = true;
+                if (walkable(bb, c, d)) addTerrain(bb, c, d); else steep = true;
                 in.steepTerrainQuads += steep;
             }
+        b.obstacle = 0;
     }
     // Map entities: walkable surfaces on bones with a WSName, placed by the bind chain then the entity; generated volumes.
     std::map<std::string, std::shared_ptr<tr::GeoFile>> cache;
@@ -413,6 +492,12 @@ NavInput gatherNavInput(const tr::MapBundle& map, const std::vector<std::string>
     for (size_t i = 0; i + 2 < in.vertices.size(); i += 3) {
         in.bounds.min = tr::Vec3{std::min(in.bounds.min.x, in.vertices[i]), std::min(in.bounds.min.y, in.vertices[i + 1]), std::min(in.bounds.min.z, in.vertices[i + 2])};
         in.bounds.max = tr::Vec3{std::max(in.bounds.max.x, in.vertices[i]), std::max(in.bounds.max.y, in.vertices[i + 1]), std::max(in.bounds.max.z, in.vertices[i + 2])};
+    }
+    if (fixes) {
+        in.offMeshLinks = fixes->offMeshLinks;
+        const float tile = 51.2f, ox = gridOrigin ? gridOrigin->x : in.bounds.min.x, oz = gridOrigin ? gridOrigin->z : in.bounds.min.z;
+        for (const auto& t : fixes->fineTiles)
+            in.fineRects.push_back({ox + float(t.first) * tile, oz + float(t.second) * tile, ox + float(t.first + 1) * tile, oz + float(t.second + 1) * tile});
     }
     return in;
 }
@@ -669,6 +754,10 @@ NavTileGrid navTileGrid(const NavInput& in, const NavBuildSettings& s) {
     g.originZ = bmin[2];
     g.tileWorld = float(s.tileSize) * s.cellSize;
     g.borderWorld = float(borderCells(s)) * s.cellSize;
+    if (!in.fineRects.empty()) {
+        const NavBuildSettings fine = onFineGrid(s);
+        g.borderWorld = std::max(g.borderWorld, float(borderCells(fine)) * fine.cellSize);
+    }
     g.valid = true;
     return g;
 }
@@ -707,26 +796,36 @@ void NavMeshBuild::run() {
     if (in.empty()) return finish(false, "nothing to walk on: no terrain or collision triangles");
     if (s.vertsPerPoly < 3 || s.vertsPerPoly > DT_VERTS_PER_POLYGON) return finish(false, "vertices per polygon must be 3 - 6");
     // Recast's config, as recastnavigation's tiled sample (and DotRecast's RcConfig) derive it from the settings.
-    rcConfig base{};
-    base.cs = s.cellSize;
-    base.ch = s.cellHeight;
-    base.walkableSlopeAngle = s.agentMaxSlope;
-    base.walkableHeight = int(std::ceil(s.agentHeight / base.ch));
-    base.walkableClimb = int(std::floor(s.agentMaxClimb / base.ch));
-    base.walkableRadius = int(std::ceil(s.agentRadius / base.cs));
-    base.maxEdgeLen = int(s.edgeMaxLength / s.cellSize);
-    base.maxSimplificationError = s.edgeMaxError;
-    base.minRegionArea = s.regionMinSize * s.regionMinSize;
-    base.mergeRegionArea = s.regionMergeSize * s.regionMergeSize;
-    base.maxVertsPerPoly = s.vertsPerPoly;
-    base.tileSize = s.tileSize;
+    auto configOf = [](const NavBuildSettings& s) {
+        rcConfig base{};
+        base.cs = s.cellSize;
+        base.ch = s.cellHeight;
+        base.walkableSlopeAngle = s.agentMaxSlope;
+        base.walkableHeight = int(std::ceil(s.agentHeight / base.ch));
+        base.walkableClimb = int(std::floor(s.agentMaxClimb / base.ch));
+        base.walkableRadius = int(std::ceil(s.agentRadius / base.cs));
+        base.maxEdgeLen = int(s.edgeMaxLength / s.cellSize);
+        base.maxSimplificationError = s.edgeMaxError;
+        base.minRegionArea = s.regionMinSize * s.regionMinSize;
+        base.mergeRegionArea = s.regionMergeSize * s.regionMergeSize;
+        base.maxVertsPerPoly = s.vertsPerPoly;
+        base.tileSize = s.tileSize;
+        base.borderSize = borderCells(s);
+        base.width = base.tileSize + base.borderSize * 2;
+        base.height = base.tileSize + base.borderSize * 2;
+        base.detailSampleDist = s.detailSampleDistance < 0.9f ? 0 : s.cellSize * s.detailSampleDistance;
+        base.detailSampleMaxError = s.cellHeight * s.detailSampleMaxError;
+        return base;
+    };
+    const rcConfig base = configOf(s);
     const int minimumBorder = base.walkableRadius + 3;
-    base.borderSize = borderCells(s);
     if (base.borderSize < minimumBorder) return finish(false, "the border must cover at least " + std::to_string(minimumBorder) + " cells");
-    base.width = base.tileSize + base.borderSize * 2;
-    base.height = base.tileSize + base.borderSize * 2;
-    base.detailSampleDist = s.detailSampleDistance < 0.9f ? 0 : s.cellSize * s.detailSampleDistance;
-    base.detailSampleMaxError = s.cellHeight * s.detailSampleMaxError;
+    // The fine grid some of the map's tiles are built on (NavInput::fineRects), its tiles as wide as these.
+    NavBuildSettings fineSettings = onFineGrid(s);
+    fineSettings.tileSize = int(std::lround(double(s.tileSize) * s.cellSize / fineSettings.cellSize));
+    const rcConfig fineBase = configOf(fineSettings);
+    if (!in.fineRects.empty() && std::fabs(float(fineSettings.tileSize) * fineSettings.cellSize - float(s.tileSize) * s.cellSize) > 0.001f)
+        return finish(false, "the map's fine tiles need tiles a whole number of 0.2 m cells wide");
     const float bmin[3] = {in.bounds.min.x, in.bounds.min.y, in.bounds.min.z};
     const float bmax[3] = {in.bounds.max.x, in.bounds.max.y, in.bounds.max.z};
     int gridW = 0, gridH = 0;
@@ -736,7 +835,23 @@ void NavMeshBuild::run() {
     r.tilesZ = size_t(tilesZ);
     tilesTotal_ = tilesX * tilesZ;
     const float tileWorld = float(s.tileSize) * s.cellSize;
-    const float borderWorld = float(base.borderSize) * s.cellSize;
+    const float borderWorld = in.fineRects.empty() ? float(base.borderSize) * base.cs
+                                                   : std::max(float(base.borderSize) * base.cs, float(fineBase.borderSize) * fineBase.cs);
+    auto isFine = [&](int x, int z) {                  // the tile's centre lies in one of the fine rectangles
+        const float cx = bmin[0] + (float(x) + 0.5f) * tileWorld, cz = bmin[2] + (float(z) + 0.5f) * tileWorld;
+        for (const auto& f : in.fineRects)
+            if (cx >= f[0] && cx < f[2] && cz >= f[1] && cz < f[3]) return true;
+        return false;
+    };
+    // Off-mesh links as Detour takes them: every tile is given every link and keeps those that start in it.
+    std::vector<float> linkVerts, linkRadius(in.offMeshLinks.size(), 0.6f);
+    std::vector<unsigned char> linkDirection(in.offMeshLinks.size(), DT_OFFMESH_CON_BIDIR), linkArea(in.offMeshLinks.size(), 0);
+    std::vector<unsigned short> linkFlags(in.offMeshLinks.size(), 0x01);
+    std::vector<unsigned> linkId;
+    for (const auto& l : in.offMeshLinks) {
+        linkVerts.insert(linkVerts.end(), {l.first.x, l.first.y, l.first.z, l.second.x, l.second.y, l.second.z});
+        linkId.push_back(unsigned(linkId.size() + 1));
+    }
     {
         char line[200];
         std::snprintf(line, sizeof line, "grid %d x %d cells, %d x %d tiles of %.1f m, border %d cells", gridW, gridH, tilesX, tilesZ, tileWorld,
@@ -808,7 +923,8 @@ void NavMeshBuild::run() {
                 ++tilesDone_;
                 continue;
             }
-            rcConfig cfg = base;
+            rcConfig cfg = isFine(o.x, o.z) ? fineBase : base;
+            const float borderWorld = float(cfg.borderSize) * cfg.cs;
             cfg.bmin[0] = bmin[0] + float(o.x) * tileWorld - borderWorld;
             cfg.bmin[1] = bmin[1];
             cfg.bmin[2] = bmin[2] + float(o.z) * tileWorld - borderWorld;
@@ -906,6 +1022,13 @@ void NavMeshBuild::run() {
                 params.cs = cfg.cs;
                 params.ch = cfg.ch;
                 params.buildBvTree = true;
+                params.offMeshConVerts = linkVerts.data();
+                params.offMeshConRad = linkRadius.data();
+                params.offMeshConFlags = linkFlags.data();
+                params.offMeshConAreas = linkArea.data();
+                params.offMeshConDir = linkDirection.data();
+                params.offMeshConUserID = linkId.data();
+                params.offMeshConCount = int(in.offMeshLinks.size());
                 unsigned char* data = nullptr;
                 int dataSize = 0;
                 if (dtCreateNavMeshData(&params, &data, &dataSize)) {
@@ -950,7 +1073,7 @@ void NavMeshBuild::run() {
             if (outs[ti].failed) r.failedTileIndices.insert(int(ti));
         for (tr::NavTile& t : tiles) {
             t.ref = tr::navTileRef(uint32_t(mesh.tiles.size()));
-            r.polygons += t.polys.size();
+            r.polygons += t.polys.size() - t.offMeshConnections.size();
             for (const tr::NavPoly& p : t.polys) r.underground += p.area() == 1;
             mesh.tiles.push_back(std::move(t));
         }
@@ -969,8 +1092,12 @@ void NavMeshBuild::run() {
     }
     r.failedTiles = r.failedTileIndices.size();
     r.tilesWithPolys = mesh.tiles.size();
+    for (const tr::NavTile& t : mesh.tiles) {
+        r.fineTiles += isFine(t.x, t.y);
+        r.links += t.offMeshConnections.size();
+    }
     for (const tr::NavTile& t : mesh.tiles)
-        if (t.polys.size() > size_t(mesh.maxPolys)) return finish(false, "a tile has more polygons than the mesh's polygon bits allow");
+        if (t.polys.size() > 0xffff) return finish(false, "a tile has more than 65535 polygons");     // mesh.maxPolys does not bind: references are 64-bit here and in DotRecast
     finish(true, std::string());
 }
 

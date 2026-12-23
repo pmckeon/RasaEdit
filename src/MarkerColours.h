@@ -32,6 +32,7 @@ inline const Vec4f region{0.85f, 0.85f, 0.85f, 1};             // regions (surfa
 inline const Vec4f regionUnderground{0.5f, 0.55f, 0.7f, 1};    // regions (underground)
 inline const Vec4f placeholder{0.3f, 0.9f, 1.0f, 1};           // map entity boxes: no model, or an effect
 inline const Vec4f light{1.0f, 1.0f, 1.0f, 1};                 // map lights (lights.xml), Light markers toggle
+inline const Vec4f attachedLight{1.0f, 0.6f, 0.3f, 1};         // lights attached to map entities (models' contact points, use states)
 inline const Vec4f sound{1.0f, 0.6f, 0.9f, 1};                 // map sound emitters (audioemitters.xml), Sound markers toggle
 inline const Vec4f collision{0.0f, 0.85f, 1.0f, 1};            // collision the game uses (walkable surfaces), Collision toggle
 inline const Vec4f collisionDropped{1.0f, 0.2f, 0.2f, 1};      // a walkable surface the game drops (no WSName / map flag)
@@ -39,6 +40,7 @@ inline const Vec4f collisionIgnored{0.6f, 0.6f, 0.6f, 1};      // box / sphere v
 inline const Vec4f navMesh{0.35f, 1.0f, 0.3f, 1};              // navmesh walkable polygons (the server layer and the Navmesh workspace)
 inline const Vec4f navExcluded{1.0f, 0.35f, 0.2f, 1};          // map entities excluded from the navmesh (Navmesh workspace): NPCs go around them
 inline const Vec4f navMeshUnderground{0.75f, 0.35f, 1.0f, 1};  // navmesh polygons flagged underground (caves, tunnels)
+inline const Vec4f navMeshLink{0.2f, 1.0f, 1.0f, 1};           // off-mesh links joining two parts of a navmesh
 inline const Vec4f navMeshCompare{0.3f, 0.6f, 1.0f, 1};        // the server's navmesh shown for comparison in the Navmesh workspace
 inline const Vec4f navMeshCompareUnderground{1.0f, 0.75f, 0.25f, 1};  // ... its underground polygons
 inline const Vec4f navPathCompare{1.0f, 0.5f, 0.15f, 1};       // the path test on the server's navmesh (Navmesh workspace)

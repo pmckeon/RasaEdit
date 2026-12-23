@@ -6,6 +6,7 @@
 #include "ParticleSim.h"
 #include "Renderer.h"
 #include "assetlibrary.h"
+#include "effect.h"
 #include "navmesh.h"
 #include "sky.h"
 #include "WorldDatabase.h"
@@ -16,6 +17,7 @@
 #include <map>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -241,6 +243,10 @@ public:
     void reloadMapLights();
     // The local bounds of a map entity's loaded model (false while loading or without a model) - a new class's bounds.
     bool entityModelBounds(size_t entityIndex, tr::Bounds& bounds) const;
+    bool entityPieceBounds(size_t entityIndex, tr::Bounds& bounds) const;   // the game's body box (every piece's BBOX, Model::pieceBounds)
+    // The model's particle mounts (contact-point psys .pfx) of a loaded map entity: file and frame in model space.
+    std::vector<std::pair<std::string, Mat4>> entityParticleMounts(size_t entityIndex) const;
+    float entityFadeAlpha(size_t entityIndex) const;   // the game's distance fade of a map entity now (1 opaque, <= 0.01 culled)
     // Diagnostic: world skin matrix (placement x skin(time)) of every skeleton bone of an animated map entity's model, by bone
     // name - comparable with the game's gWorldMatrixArray palette (e.g. from an apitrace capture). Empty if not animated.
     std::vector<std::pair<std::string, Mat4>> debugWorldSkinMatrices(size_t entityIndex, float time) const;
@@ -267,6 +273,16 @@ public:
     // drops (no WSName on the bone, or the entity's .map flag bit 1) red; box / sphere volumes, which map objects do not collide with,
     // grey outlines. Depth-tested; off by default.
     bool showCollision = false;
+    // The terrain's walkable mask (TerrainSample::m_bWalkable, 2007 PDB): samples with the flag clear tinted magenta on the terrain,
+    // as the game's Molder world-builder showed them (BuildWalkableTexture). Off by default.
+    bool showWalkableMask = false;
+    // The map's texture layers or clutter sets changed (the bundle's textureLayers / tribbleSets / samples were edited): the terrain's
+    // layer textures, sample textures and clutter are built again before the next terrain draw.
+    void refreshTerrainLayers() { terrainLayersDirty_ = true; }
+    void refreshTerrainScales();           // only a layer's scale changed
+    // Samples rows row0..row1, columns col0..col1 (inclusive) were painted: their texels of the sample textures are uploaded again
+    // before the next terrain draw (rectangles gather until then); clutter: the clutter cells over them are placed again too.
+    void refreshTerrainSamples(uint32_t row0, uint32_t col0, uint32_t row1, uint32_t col1, bool clutter);
     size_t collisionBuildsPerFrame = 4;     // models whose collision meshes are built a frame (each reads its .geo)
     // The server's navmesh (setNavMeshFile): its polygons' surfaces (detail triangles) and outlines, green for ground, violet for
     // polygons flagged underground; the mesh's outer edges brighter. Depth-tested, off by default.
@@ -286,6 +302,7 @@ public:
     // viewDistanceMultiplier: the view object's scalar (+0xEC, at least 1; 1 fits the fountain trace with the user's
     // Client.Graphics.ViewDistance 100); farCullLayerScalar: RQS "Far CullLayer Scalar" (TRRQS + 0x5C, 1 = full quality).
     bool gameDistances = true;
+    bool modelBounds = true;      // map entities cull by the game's run-time culling shape (updateCullingShape); false = the .map's bounds / 1 m stand-in
     float viewDistanceMultiplier = 1.0f;
     float farCullLayerScalar = 1.0f;
     // The game draws trunc(N x factor) of each clutter container's shuffled instances, factor = FloraDensity x the RQS
@@ -394,7 +411,7 @@ public:
     float startTimeOfDay() const { return startTimeOfDay_; }
     bool skyLighting = true;                // false: plain editor lighting
     bool showFog = true;                    // distance fog in the sky colour (the .sky's own "Used" flag is false everywhere)
-    bool showMapLights = true;              // the map's lights.xml (up to 32 in view, nearest first)
+    bool showMapLights = true;              // the map's lights.xml (every one in view, nearest first)
     bool blackBackground = false;           // clear to black instead of the sky colour (the front-end SceneView's SetClearColor)
     // A fixed light set instead of the sky's (the front-end SceneView widgets' SetupSceneView lights, AssetPreview); placed lights still add.
     std::optional<SceneLighting> fixedLighting;
@@ -472,6 +489,24 @@ public:
     void reloadAudioEmitters();                      // after the map's audioemitters.xml text changed
     // A map light as drawn this frame: with its modifiers (lights.xml <Mods>) applied when animateLights is on.
     tr::PlacedLight displayedMapLight(size_t index) const;
+    // Lights attached to a map entity, in world space as lit this frame: its model's contact-point lights (lsys .ltmp templates) and,
+    // for a map usable in a server-sent use state, that state's persistent special-FX lights and its accessories' contact-point lights -
+    // the lights lighting() takes from the entity. Light markers draw them (markerColour::attachedLight); a pick on one selects its entity.
+    struct AttachedLight {
+        enum class Source : uint8_t { Model, StateAccessory, StatePackage };
+        Source source = Source::Model;
+        tr::PlacedLight light;
+        std::string templateFile;              // Model / StateAccessory: the .ltmp
+        std::string contactPoint;              // the point it hangs on
+        std::vector<std::pair<std::string, std::string>> overrides;   // the contact point's beginlight .. endlight pairs
+        std::string accessory;                 // StateAccessory: the accessory model
+        const tr::SfxLight* event = nullptr;   // StatePackage: the SLIT event
+    };
+    std::vector<AttachedLight> entityAttachedLights(size_t entity) const;
+    // The attached light the inspector shows (its reach is drawn): light attachedLightFocus of entity attachedLightEntity, -1 = none.
+    // pick() sets it when the click lands on an attached light's marker.
+    mutable size_t attachedLightEntity = 0;
+    mutable int attachedLightFocus = -1;
     // The lights.xml <Mods> tracks attached to a light (by its ID; none for ID 0).
     size_t mapLightModifierTracks(const tr::PlacedLight& light) const;
     // World animation clock in seconds (advanceLights): light modifiers, object and material animations, creature idles. With
@@ -494,6 +529,14 @@ public:
     // Why an entity draws the way it does: "model", "water", "effect (no geometry)", "failed: ...", etc.
     std::string modelStatus(size_t entityIndex) const;
     size_t drawnEntities() const { return drawnEntities_; }
+    // A map entity's culling sphere as the frustum test and distance fade use it (world space); false until its run-time culling shape
+    // has been built (its model loaded and a frame queued; with modelBounds off it is the .map's stored box, and true).
+    bool entityCullSphere(size_t entity, tr::Vec3& centre, float& radius) const {
+        if (entity >= placements_.size()) return false;
+        centre = placements_[entity].centre;
+        radius = placements_[entity].radius;
+        return placements_[entity].cullShapeReady || !modelBounds;
+    }
     size_t fadingForwardPieces() const { return fadingForwardPieces_; }
     // Diagnostic: milliseconds the last queueDraws spent per section - 0 setup + terrain, 1 map entities, 2 clutter, 3 particles,
     // 4 sky, 5 server objects.
@@ -507,20 +550,45 @@ private:
     struct Model;
     struct ModelPiece {
         GpuMesh mesh;
-        SDL_GPUTexture* texture = nullptr;     // owned by textures_; nullptr = untextured
+        gpu::Texture* texture = nullptr;     // owned by textures_; nullptr = untextured
         bool alphaTest = false;
         float alphaReference = 0.5f;           // texture alpha below it is discarded (see loadModel)
         bool water = false;                    // TRWater* effect: drawn as a translucent surface
         bool hued = false;                     // "Hue" effect: a colour is added, weighted by the diffuse alpha
         float colourScale = 1;                 // 2 for "VertColor" effects (texture x vertex colour x 2)
-        SDL_GPUTexture* glow = nullptr;        // GlowTexture (owned by textures_), added after lighting
+        gpu::Texture* glow = nullptr;        // GlowTexture (owned by textures_), added after lighting
         bool additive = false;                 // Additive phase: drawn additively with Effects on, not pickable
         bool translucent = false;              // Translucent phase: alpha-blended, lit
         // Pal* materials (PalDiffNormalGloss...): normal map and gloss map (r spec power, g spec intensity); see
         // CLAUDE.md "Material maps". Environment reflection (gloss b) not applied yet.
-        SDL_GPUTexture* normalMap = nullptr;
-        SDL_GPUTexture* glossMap = nullptr;
-        SDL_GPUTexture* palDecal = nullptr;     // Pal*Dec* decal map (DecalTexture on UV set DecalTexCoord, in texU2)
+        gpu::Texture* normalMap = nullptr;
+        gpu::Texture* glossMap = nullptr;
+        gpu::Texture* palDecal = nullptr;     // Pal*Dec* decal map (DecalTexture on UV set DecalTexCoord, in texU2)
+        gpu::Texture* skyDetail = nullptr;    // TREmissiveDiffMapDetMapDecMapVertColor: detail (texU1) and decal (texU2) maps
+        gpu::Texture* skyDecal = nullptr;
+        uint32_t emissiveClamp = 0;             // TREmissiveDiffMapDetMapDecMapVertColor: diffuse (bit 0) / detail (1) / decal (2) clamped
+        bool noShadowTechnique = false;         // the effect has no shadow technique: casts no shadow
+        // The engine draws a piece only with a technique of its render mode (gfxDisplayList::AddPieceInstance, see tr::EffectInfo): a
+        // piece in a deferred phase (Opaque) of an effect without a deferred (RenderMode 5) technique for its transform mode is not
+        // drawn in a deferred frame (e.g. the skinned pieces of TRDiffMapDetMapDecMapVertColor / TRDiffMapGlowMapVertColor /
+        // TRDiffMapDetMapVertColor, TRMaterialNoMapStatic); without a forward (0) one it is not drawn in a forward phase or frame.
+        bool noDeferredTechnique = false;
+        bool noForwardTechnique = false;
+        bool deferredPhase = true;              // its phase (own or the effect's default) is the deferred one: Opaque / none
+        // Untextured material effects (disassembled 2026-11-04, PalDiffMapSP_2b.shc / the effects' own passes): 1 PalMaterialNoMap
+        // (deferred vsVertColorDeferred + psMaterialNoMapDeferred: albedo = MatDiffuse, no texture / vertex colour / specular / glow;
+        // forward vsVertHemiDirPntArrayNoMap + psMaterialNoMapDefault), 2 TRMaterialNoMapStatic (forward only: the same vertex shader +
+        // PS11NoMap = 2 x oD0), 3 PalToolMaterialNoMap (forward only, default phase Translucent: passes Ghost - ZFUNC GREATER, no z write,
+        // alpha GhostAlpha - and Solid, 2 x the lit vertex colour). Forward colour (scene.hlsl mode 7): K (D V sun sat(N.L) + A V hemi
+        // + E), D / A / E = MatDiffuse / MatAmbient (kind 3: MatDiffuse) / MatEmissive x gModulateScale 0.5, V the vertex colour (kind 3)
+        // or 1, K 1 (kind 1) or 2.
+        int32_t noMapKind = 0;
+        Vec4f noMapDiffuse{0.5f, 0.5f, 0.5f, 1}, noMapAmbient{0.5f, 0.5f, 0.5f, 1}, noMapEmissive{0, 0, 0, 1};
+        float ghostAlpha = 0.4f, depthBias = 0.0f;     // kind 3's GhostAlpha / DepthBias (effect defaults 0.4 / 0)
+        // TREmissive* outside the sky (Renderer::drawEmissive): tint = MatDiffuse x 0.5 x 4, offset = (MatEmissive x 0.5 - 0.5) x 2.
+        Vec4f emissiveTint{2, 2, 2, 1}, emissiveOffset{-1, -1, -1, 0};
+        // Not drawn in this view: the technique the engine would ask for is missing (deferred phase and not fading: deferred; else forward).
+        bool undrawn(bool fading) const { return deferredPhase && !fading ? noDeferredTechnique : noForwardTechnique; }
         bool skyEmissive = false;               // TREmissive* piece: drawn as a sky layer by queueSky (unlit, MatDiffuse x 4)
         bool environment = false;              // Pal*Env* material: reflects the region's environment cube by gloss.b
         bool hueUnweighted = false;            // alpha-tested Pal*Hue: Hue added without the diffuse-alpha weight
@@ -535,6 +603,11 @@ private:
         // TRDiffMapVertColorWave: the vertex sway's gSwayRate / gSwayAmplitude (the piece's, else the effect's defaults 25 / 1);
         // UV set 1 (the sway weights) is in texU1 / texV1.
         bool sway = false;
+        // A Translucent / Additive-phase piece drawn with its material maps through the fading-forward path (TR effects with a
+        // fadeAlphaMode; skinned ones only for TRDiffGlossMapEnvMapVertColor, whose skinned technique shares the pixel shader - the
+        // others' skinned Fallback techniques have diffuse + detail only). Pal* ones use the Pal forward path (palFading).
+        bool forwardMaterial = false;
+        bool forwardEmissive = false;   // its forward pixel shader adds MatEmissive (trBits 0x200)
         bool palFading = false;     // fadeAlphaMode 6 = Pal* forward (alpha MatDiffuse.a x gBlendFade), drawn through draw()
         float swayRate = 25.0f, swayAmplitude = 1.0f;
         bool lavaForward = false;              // TRLava: forward-only effect (no deferred technique), drawn after the composite - not in the light buffer
@@ -548,7 +621,9 @@ private:
         // Phase pieces of non-TRAdditive effects are drawn with their forward technique (verified in game: absent from
         // /dl_showdiffuse): lit per vertex, detail layer, opacity x MatDiffuse alpha.
         bool forwardLit = false;
-        SDL_GPUTexture* detail = nullptr;
+        // PalDiffMap (tec0 = vsStaticNoLight + an inline ps_2_0 "texld; mov oC0", disassembled 2026-11-04): the texture as is, no light
+        bool forwardUnlit = false;
+        gpu::Texture* detail = nullptr;
         int detailSet = 0;                     // DetailTexCoord: the detail map's UV set (0 / 1 / 2)
         // The forward technique's TexCoordTransforms (vsBasicStatic2TexVertColor, disassembled 2026-10-15: diffuse = UV set 0 x
         // TexCoordTransform0, detail = UV set n x TexCoordTransform<n>); only the transform fields are used.
@@ -568,7 +643,7 @@ private:
         AnisoMaterial anisoMaterial;           // textures owned by textures_
         // Object animation (X.anm of X.geo): a skinned piece blended over several bones keeps its stored (unskinned) vertices
         // in its mesh and is skinned on the GPU each frame (SceneView::setPieceSkin); null for every other piece.
-        SDL_GPUBuffer* skinBuffer = nullptr;   // SkinVertex per vertex: skeleton bones and weights
+        gpu::Buffer* skinBuffer = nullptr;   // SkinVertex per vertex: skeleton bones and weights
         bool skinNormals = true;               // false for TRAdditiveAnisoSpec*: the game skins only the position
         const Model* skinOwner = nullptr;         // the model whose skeleton and animation pose it
         // Model animation's material tracks (index into animation.materialTracks, -1: none) for TexCoordTransform0..2.
@@ -595,6 +670,11 @@ private:
         // in the game (slot 0x58, not decoded); the stored box here.
         tr::Bounds pieceBounds;
         bool hasPieceBounds = false;
+        // Per LOD level (the pieces' USDA LOD): the box of that level's pieces, placed as above (low-detail ones too). The culling shape
+        // takes the highest level that has pieces (retail gfxBody rebuild FUN_005dd5b0: the LOD handler's levels from the last down to the
+        // first with pieces; one level without a handler). See SceneView::updateCullingShape.
+        std::vector<tr::Bounds> lodBounds;
+        std::vector<uint8_t> lodHasBounds;
         bool loaded = false;
         bool failed = false;
         bool effectOnly = false;               // every piece is additive (glows, light cones, particle placeholders)
@@ -613,14 +693,22 @@ private:
             std::vector<uint32_t> indices;
             Mat4 boneWorld = identityMatrix();     // the static piece's bone, frame 0 / bind (model space)
             int32_t animBone = -1;                 // follows this bone in object animations (-1: static)
-            SDL_GPUTexture* texture = nullptr;
+            gpu::Texture* texture = nullptr;
             Vec4f diffuse{0.5f, 0.5f, 0.5f, 1}, ambient{0.5f, 0.5f, 0.5f, 1}, emissive{0, 0, 0, 0};   // x gModulateScale 0.5 (rgb)
+            bool cylindrical = false;              // TRCylBillboard: turns about the world vertical only (see queueBillboards)
         };
         std::vector<Billboard> billboards;
         // Lights on contact points ("lsys" .ltmp templates), in model space: position = contact point frame x Offset,
         // spot/globe orientation = frame rotation x the template's. Placed per entity in lighting().
         std::vector<tr::PlacedLight> lights;
         std::vector<int32_t> lightBones;       // per light: its contact point's skeleton bone (-1: none)
+        // Per light: where it comes from (the inspector's attached-light list) - the contact point's lsys value names the template.
+        struct LightSource {
+            std::string templateFile;          // the .ltmp
+            std::string contactPoint;          // the point the light hangs on (its cpName, else "cp <id>")
+            std::vector<std::pair<std::string, std::string>> overrides;   // beginlight .. endlight pairs set on the light
+        };
+        std::vector<LightSource> lightSources;
         // Every contact point by its CPDF id (special-FX particles and lights attach by id): model-space frame, rotation.
         struct ContactFrame {
             uint32_t id = 0;                   // CPDF id
@@ -640,6 +728,8 @@ private:
         std::vector<int> boneTracks;           // per bone: its track in animation (-1: none)
         bool animated = false;
         bool materialAnimated = false;         // some drawn piece has material (texture transform) tracks
+        bool multiAnimation = false;           // its animation merges several (tracks wrap on their own periods: sample at the raw time)
+        size_t firstMaterialTracks = 0;        // multiAnimation: material tracks before this index are the first animation's
         bool skinAnimated = false;             // some piece has a skinBuffer
         mutable uint64_t boneFrame = 0;        // frame whose bone palette was uploaded (setPieceSkin)
         mutable uint32_t boneBase = 0;
@@ -651,6 +741,7 @@ private:
     };
     // Per-piece matrices of an animated model at time t (loops over the animation's duration); empty if not animated.
     std::vector<Mat4> animatedPieceMatrices(const Model& model, float time) const;
+    void worldModelLights(const Model& model, const Mat4& world, std::vector<tr::PlacedLight>& out) const;
     // Before drawing a piece: GPU skinning on (its model's bone palette at lightTime, uploaded once per frame) or off.
     void setPieceSkin(const ModelPiece& piece);
     // The model's skin matrices this frame: animated objects at lightTime (held while the clock is stopped), else as loaded.
@@ -684,6 +775,7 @@ private:
         size_t eventIndex = 0;
         float startTime = 0;            // lightTime when it fired
     };
+    bool stateLightWorld(const StateLight& sl, const Model* model, const Mat4& world, tr::PlacedLight& out) const;
     struct StateBeam {                  // ACBM (see Beams.h): both ends on this body's contact points
         Model* body = nullptr;
         tr::SfxBeam event;
@@ -694,6 +786,9 @@ private:
     struct StateEffects {
         std::vector<Model*> accessories;
         std::vector<uint32_t> accessoryMarkers;
+        std::vector<uint32_t> accessoryContactPoints;   // per accessory: the connection point (type 1, usage 1) it hangs on, 0 = the body
+        std::vector<Model*> accessoryBodies;             // per accessory: the body it hangs on (nullptr: the object's own model)
+        std::vector<uint8_t> accessoryBodyScale;         // per accessory: tr::SfxAccessory::bodyScale (else drawn at scale 1)
         std::vector<StateParticle> particles;
         std::vector<StateLight> lights;
         std::vector<StateBeam> beams;
@@ -758,6 +853,13 @@ private:
         Model* model = nullptr;     // nullptr: no mesh
         bool classKnown = true;
         bool hasBounds = false;
+        // centre / radius: the .map's bounds until the model has loaded (a 2.44 map stores none: a 1 m stand-in), then the body's culling
+        // shape as the game builds it at run time (updateCullingShape), rebuilt when its live particle systems change (cullShapeSystems).
+        // A 2.44 entity's box (localBounds, boxWorld: picking, selection outline) becomes its pieces' box then (boundsFromModel).
+        bool boundsFromModel = false;
+        bool cullShapeReady = false;
+        uint32_t cullShapeSystems = 0;
+        tr::Bounds localBounds;     // the box in the entity's own space (the .map's, the model's or the stand-in)
         int32_t cullingLayer = 3;   // map cullLayer, else the class's vizsetting layer
         bool neverDrawn = false;    // culling layer 6
         bool castsShadow = true;    // the class's vizsetting castsShadowFlag (see setClassShadowCasting)
@@ -818,6 +920,7 @@ private:
         int32_t idleDelayLower = 0, idleDelayUpper = 0;     // milliseconds before each animation (the spec's delay range)
         mutable IdleSequence idle;
         Vec4f skinHue;                  // w: 1 = hue flesh pieces
+        Vec4f bodyHue;                  // non-avatar creatures: creature_tint's hue on every hued piece (w 1); w 0 = the materials' own
         Vec4f colour;
         float ringRadius = 0;           // spawn radius / trigger radius (0: none)
         bool linked = false;            // draw a line to linkTarget (an arrival point's spawn pool, a patrol step's next step)
@@ -877,6 +980,7 @@ private:
     std::function<std::string(int32_t)> meshForClass_;
     std::function<bool(int32_t)> classKnown_;
     Placement makePlacement(const tr::MapEntity& e);
+    void updateCullingShape(size_t placement, uint32_t liveSystems);
     std::vector<Placement::MapParticleMount> mapParticlesFor(const tr::MapEntity& e) const;
     std::function<bool(int32_t, tr::HueColour&, tr::HueColour&)> classHue_;
     std::function<bool(int32_t)> castsShadowForClass_;
@@ -905,6 +1009,8 @@ private:
     static uint32_t sequenceSeed(size_t placementIndex) { return uint32_t((placementIndex * 7919u + 104729u) % 2147483646u) + 1u; }
     void queueSky();                        // the active sky's layers (TRasa::SkyLayer bodies), see the comment at queueSky
     void queueSkyLayers(const tr::Sky& sky, float fade);
+    void queueSkyLayerParticles(const tr::Sky& sky, size_t layer);   // that layer body's own systems (SkyParticles), in the Sky phase
+    Mat4 skyLayerWorld(const tr::SkyLayer& layer) const;   // the layer body's node: its rotation at the camera + the offset keys
     void queueBillboards(const Model& model, const Mat4& placementWorld, const std::vector<Mat4>& animatedMatrices, const SceneLighting& light);
     SceneLighting frameLighting_;           // this frame's lighting (queueDraws)
     // The rigid bodies of a server placement that carry their own model lights and particle systems, as map entities' models do:
@@ -923,6 +1029,9 @@ private:
     const std::vector<int>& poseBoneIndices(const Model& part, const Model& base);
     std::map<std::pair<const Model*, const Model*>, std::vector<int>> poseBoneIndices_;
     std::unordered_map<const Model*, uint32_t> skinOverride_;
+    // The idle / state pick a posed model is drawn with this draw (poseSequenceAt) and its time: its material tracks drive the pieces'
+    // texture transforms (animatedUvTransforms), not the model's own first animation. Cleared with skinOverride_.
+    std::unordered_map<const Model*, std::pair<const tr::Animation*, float>> idleMaterial_;
     std::vector<Mat4> idlePosed_;
     SceneLighting skyLightingAt() const;       // the sky part of lighting()
     // Puts the camera distance metres from target, looking at it (see focusOn).
@@ -946,9 +1055,16 @@ private:
     int32_t terrainFixedLevel_ = -1;             // >= 0: every chunk at this level
     size_t terrainFullDetail_ = 0;
     void buildTerrainMaterial();
+    void uploadTerrainSampleTextures();     // the per-sample index / relative opacity textures (again when showWalkableMask changes)
+    bool terrainLayersDirty_ = false;       // refreshTerrainLayers: rebuilt before the next terrain draw
+    bool walkableMaskUploaded_ = false;
+    void terrainSampleTexels(uint32_t row, uint32_t column, tr::Rgba8& index, tr::Rgba8& relativeOpacities) const;
+    void uploadTerrainSampleRegion();       // the refreshTerrainSamples rectangle
+    bool samplesDirty_ = false, samplesClutterDirty_ = false;
+    uint32_t dirtyRow0_ = 0, dirtyCol0_ = 0, dirtyRow1_ = 0, dirtyCol1_ = 0;
     void loadModel(const std::string& name, Model& model);
-    SDL_GPUTexture* texture(const std::string& name);       // cached; nullptr if missing or unreadable
-    SDL_GPUTexture* volumeTexture(const std::string& name); // 3D (volume DDS); cached; nullptr if missing or unreadable
+    gpu::Texture* texture(const std::string& name);       // cached; nullptr if missing or unreadable
+    gpu::Texture* volumeTexture(const std::string& name); // 3D (volume DDS); cached; nullptr if missing or unreadable
 
     Renderer* renderer_;                    // where draws go (the own renderer, or a PVS view's - setDrawTarget)
     // Placed-light shadow maps kept in a renderer's atlas (one cache per renderer): an entry per light that has had a shadow - its
@@ -979,15 +1095,25 @@ private:
     // views (evicting entries not used this frame, oldest first); -1 when the atlas cannot hold it.
     int shadowCacheEntry(ShadowCache& cache, const tr::PlacedLight& light, uint32_t size, int views) const;
     mutable std::vector<int> frameShadowEntries_;    // this frame's shadow lights (by mask bit) -> their cache entry
+    // The frame's light slots for the forward triage (lighting() fills them): Priority, and whether a forward body may take the light (a
+    // point light whose RenderMode is not 1, Deferred). forwardLightMask(centre, radius): TRasa::LightTriage's pick for a body there.
+    mutable std::array<float, SceneLighting::maxLocalLights> slotPriority_{};
+    mutable std::array<uint8_t, SceneLighting::maxLocalLights> slotForward_{};
+    mutable SceneLighting frameSlots_;
+    uint32_t forwardLightMask(const tr::Vec3& centre, float radius) const;
     mutable uint64_t shadowFrame_ = 0;
     uint64_t shadowCasterVersion_ = 1;
     uint64_t shadowCasterSignature_ = 0;
     Renderer* ownRenderer_;
     const tr::AssetLibrary& assets_;
+    // Compiled effects' technique tables and default phases, by the effect name a material names (lower case); read once.
+    const tr::EffectInfo& effectInfo(const std::string& effectName);
+    std::map<std::string, std::unique_ptr<tr::EffectInfo>> effectInfos_;
+    std::mutex effectInfoMutex_;
     const tr::MapBundle& map_;
     ViewCamera camera_;
     TerrainMaterial terrainMaterial_;
-    std::unordered_map<std::string, SDL_GPUTexture*> textures_;   // lower-case file name -> texture (or nullptr)
+    std::unordered_map<std::string, gpu::Texture*> textures_;   // lower-case file name -> texture (or nullptr)
     std::map<std::string, std::string> textureErrors_;
     GpuMesh unitBox_;
     GpuMesh unitBoxLines_;
@@ -1000,7 +1126,7 @@ private:
     std::unordered_map<int32_t, int32_t> regionPriority_; // map region id -> MapRegion.priority
     std::unordered_map<int32_t, int32_t> regionFlags_;    // map region id -> MapRegion.enabledFlags
     std::unordered_map<int32_t, std::string> regionEnvironmentMap_;   // map region id -> lower-case env cube name (may be empty)
-    std::unordered_map<std::string, SDL_GPUTexture*> environmentCubes_;   // lower-case name -> cube (nullptr: failed)
+    std::unordered_map<std::string, gpu::Texture*> environmentCubes_;   // lower-case name -> cube (nullptr: failed)
     std::map<std::string, std::string> environmentMapErrors_;
     void readRegionSettings();
     float startTimeOfDay_ = 0.5f;
@@ -1036,6 +1162,9 @@ private:
         std::vector<StateLight>* lights = nullptr;
         std::vector<StateBeam>* beams = nullptr;
     };
+    // A state accessory's world: the object's world x the contact frame of the connection point it hangs on (on its body: the object's
+    // model, or for a nested package's accessory the outer accessory, recursively). Unknown accessory or point: the object's world.
+    Mat4 stateAccessoryWorld(const PackagePlayer& player, const Model* accessory, const Model* objectModel, const Mat4& world, int depth = 0) const;
     EffectLists effectLists(Placement& p);
     EffectLists effectLists(ServerPlacement& s);
     // Starts a package on an object: its events wait in the player, marker 0 fires (warm: the world's long-running states).
@@ -1079,6 +1208,16 @@ private:
         bool frozen = false;
     };
     std::vector<LiveParticles> liveParticles_;
+    // Sky layers' own particle systems. BaseWeatherManager::CreateSkyLayer (2007 0x00859f90) wraps each layer's gfxBody in a SceneBody
+    // (SetGraphicsBody 0x0085bb60 -> AddEmbeddedParticles / Lights / PlayEmbeddedAnimations) and adds it to the world scene, so a layer
+    // model's psys mounts run like a map body's - e.g. sky_arieki_default_sun.geo's "1,sky_arieki_sun_fx.pfx" on hps_vfx1, the Arieki
+    // sun's ejecta and flares. Made when the layer's model is in, kept while its sky is drawn; the system follows the layer's node.
+    struct SkyParticles {
+        const tr::Sky* sky = nullptr;
+        size_t layer = 0, mount = 0;
+        std::unique_ptr<ParticleInstance> instance;
+    };
+    std::vector<SkyParticles> skyParticles_;
     // Persistent accessory beams (durationMs 0, both targets 0) of server objects' and map usables' use states, made when they come
     // within particleDistance (BeamInstance: the trigger's branches, then the noise and ribbons each frame).
     struct LiveBeam {
@@ -1116,6 +1255,7 @@ private:
         float radius = 0;
         GpuMesh ground, underground;        // detail triangles
         GpuMesh edges, outerEdges;          // polygon outlines; edges with no neighbour (the mesh's boundary)
+        GpuMesh links;                      // off-mesh links: an arc between the ends, a ring at each
     };
     std::string navMeshPath_;
     std::string navMeshStatus_;
@@ -1155,11 +1295,17 @@ private:
         tr::Vec3 position;
         float scale = 1;
     };
-    struct ClutterGroup {                        // one tribble model's instances in a cell
+    struct ClutterGroup {                        // one tribble model's instances in a cell (one TribbleGeoContainer)
         Model* model = nullptr;
         float drawDistance = 0;
+        float swayRate = 0;                      // gSwayRate / gSwayAmplitude the container gives its pieces (0 / 0: not Swaying)
+        float swayAmplitude = 0;
+        bool castsShadows = true;                // false: not drawn into the sun's shadow map
         std::vector<ClutterInstance> instances;
     };
+    bool clutterSwayActive_ = false;             // drawing clutter: setPieceSkin takes the group's sway, not the material's
+    float clutterSwayRate_ = 0;
+    float clutterSwayAmplitude_ = 0;
     struct ClutterCell {
         uint32_t index = 0;
         tr::Vec3 centre;

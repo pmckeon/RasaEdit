@@ -538,6 +538,7 @@ class RASAEDIT_PT_material(bpy.types.Panel):
             row.label(text="Effect: %s" % material.get("rasaEffect", schema.DEFAULT_EFFECT + " (default)"))
             row.operator(RASAEDIT_OT_set_effect.bl_idname, text="", icon='VIEWZOOM')
             layout.label(text="New material: RasaEdit copies a shipped piece's parameters for this effect", icon='INFO')
+            draw_technique_status(layout, context, data, material.get("rasaEffect", schema.DEFAULT_EFFECT), material)
             layout.operator(RASAEDIT_OT_customise_material.bl_idname)
             return
         row = layout.row(align=True)
@@ -546,6 +547,7 @@ class RASAEDIT_PT_material(bpy.types.Panel):
         known = {p[0]: p for p in schema.effect_parameters(data, g.effect)} if data else {}
         if data and not known:
             layout.label(text="This effect is not used by any shipped model", icon='ERROR')
+        draw_technique_status(layout, context, data, g.effect, material)
         missing = [k for k in known if k not in {p.key for p in g.params}]
         if missing:
             row = layout.row()
@@ -737,3 +739,27 @@ def unregister():
     del bpy.types.Material.rasa
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
+
+def material_phase(material):
+    """The material's own Phase parameter ("" when it sets none), from its rasaMaterial JSON."""
+    try:
+        rm = json.loads(material["rasaMaterial"]) if "rasaMaterial" in material.keys() else {}
+    except (ValueError, TypeError):
+        return ""
+    for entry in rm.get("parameters", []):
+        if len(entry) >= 3 and entry[0] == "Phase" and isinstance(entry[2], str):
+            return entry[2]
+    return ""
+
+
+def draw_technique_status(layout, context, data, effect_name, material):
+    """Whether the game can draw this material on the active mesh (static or skinned) - the engine has no fallback technique."""
+    obj = getattr(context, "object", None)
+    if data is None or obj is None or obj.type != 'MESH':
+        return
+    skinned = any(m.type == 'ARMATURE' and m.object is not None for m in obj.modifiers)
+    problem = schema.technique_problem(data, effect_name, material_phase(material), skinned)
+    if problem:
+        layout.label(text="Not drawn in game on %s: %s" % (obj.name, problem), icon='ERROR')
+    elif schema.casts_no_shadow(data, effect_name, material_phase(material), skinned):
+        layout.label(text="Casts no shadow in game (no shadow technique for %s pieces)" % ("skinned" if skinned else "static"), icon='INFO')

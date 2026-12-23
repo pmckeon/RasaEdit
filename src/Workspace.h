@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Gpu.h"
 #include "EditorContext.h"
 
 #include <SDL3/SDL.h>
@@ -22,7 +23,7 @@ public:
     virtual void handleShortcuts() {}
     virtual void drawEditMenu() {}                               // contents of the Edit menu
     virtual void drawPanels() = 0;
-    virtual void renderViewport(SDL_GPUCommandBuffer* commands) = 0;
+    virtual void renderViewport(gpu::CommandBuffer* commands) = 0;
 
     virtual bool hasUnsavedChanges() const { return false; }
     virtual bool saveChanges() { return true; }

@@ -1,3 +1,4 @@
+#include "Gpu.h"
 #include "PvsBuilder.h"
 
 #include <algorithm>
@@ -92,7 +93,7 @@ std::vector<tr::Vec3> sphereDirections() {
 
 }  // namespace
 
-PvsBuilder::PvsBuilder(SDL_GPUDevice* device, SceneView& scene, const tr::MapBundle& map, const tr::VisFile& vis)
+PvsBuilder::PvsBuilder(gpu::Device* device, SceneView& scene, const tr::MapBundle& map, const tr::VisFile& vis)
     : scene_(scene), map_(map), vis_(vis) {
     leafCount_ = vis.leafCount;
     leafNodes_.assign(leafCount_, -1);
@@ -105,7 +106,8 @@ PvsBuilder::PvsBuilder(SDL_GPUDevice* device, SceneView& scene, const tr::MapBun
         terrainW_ = int32_t((h.bounds.max.x - h.bounds.min.x) / spacing + 0.1f);
         terrainH_ = int32_t((h.bounds.max.z - h.bounds.min.z) / spacing + 0.1f);
     }
-    renderer_ = std::make_unique<Renderer>(device);
+    renderer_ = createRenderer(device);
+    renderer_->setDeferred(false);
     renderer_->resize(kViewSize, kViewSize);
     std::vector<Renderer::PvsNodeGpu> nodes(vis.nodes.size());
     for (size_t n = 0; n < vis.nodes.size(); ++n) {

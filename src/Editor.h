@@ -1,8 +1,10 @@
 #pragma once
 
+#include "Gpu.h"
 #include "AssetsWorkspace.h"
 #include "ClientWorkspace.h"
 #include "NavMeshWorkspace.h"
+#include "NewMapDialog.h"
 #include "EditorContext.h"
 #include "ServerWorkspace.h"
 #include "TextWorkspace.h"
@@ -17,7 +19,7 @@
 // each with its own panels and docking layout), the menu bar, queued loads and unsaved-change prompts.
 class Editor {
 public:
-    Editor(SDL_Window* window, SDL_GPUDevice* device);
+    Editor(SDL_Window* window, gpu::Device* device);
     ~Editor();
 
     const char* imguiIniPath() const { return context_->imguiIniPath.c_str(); }
@@ -28,8 +30,8 @@ public:
     // Builds the UI for this frame (between ImGui::NewFrame() and ImGui::Render()).
     void drawUi();
     // Records the active workspace's 3D viewport (after ImGui::Render(), before the swapchain pass).
-    void renderViewport(SDL_GPUCommandBuffer* commands);
-    // Releases GPU resources. Call after SDL_WaitForGPUIdle(), before destroying the device.
+    void renderViewport(gpu::CommandBuffer* commands);
+    // Releases GPU resources. Call after gpu::WaitForIdle(), before destroying the device.
     void releaseGpuResources();
     // Called when the window is asked to close: true if it may close now; otherwise the editor asks
     // about unsaved changes and quitApproved() turns true once the user has chosen.
@@ -50,6 +52,7 @@ private:
     std::unique_ptr<ServerWorkspace> server_;
     std::unique_ptr<AssetsWorkspace> assets_;
     std::unique_ptr<NavMeshWorkspace> navmesh_;
+    std::unique_ptr<NewMapDialog> newMap_;     // File > New Map
     Workspace* active_ = nullptr;
 
     PromptAction promptAction_ = PromptAction::None;

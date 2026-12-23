@@ -1,6 +1,6 @@
 """Inject mission-content defects into a World database copy, one per mission (defects.py <source.db> <copy.db>), for comparing the
 server's mission checks (viewport_test RASA_MISSIONCHECK) with Rasa.NET's own validator (mvharness)."""
-import shutil, sqlite3, sys
+import json, re, shutil, sqlite3, sys
 
 src, dst = sys.argv[1], sys.argv[2]
 shutil.copyfile(src, dst)
@@ -17,11 +17,15 @@ def pick(sql):
         if row is not None:
             used.add(m)
             return m, r, row
-    raise SystemExit('no mission for: ' + sql)
+    raise LookupError(sql)
 
 applied = []
 def defect(name, sql, change):
-    m, r, row = pick(sql)
+    try:
+        m, r, row = pick(sql)
+    except LookupError:
+        print(f'     - {name}: skipped, no unused mission has the shape')
+        return
     try:
         change(m, r, row)
     except sqlite3.IntegrityError as e:
@@ -103,5 +107,29 @@ if any(col[1] == 'module_1' for col in c.execute('pragma table_info(mission_rewa
            f'select i.reward_id, i.item_id from mission_reward_item i join itemtemplate_itemclass t on t.itemTemplateId=i.item_template_id '
            f'where i.{K.replace(" and ", " and i.")} and t.itemClassId not in (select id from modifiable_class)',
            lambda m, r, row: modules(m, r, row, (armor[0], 0, 0, 0)))
+# Development ac4ad95f (Plateau / Pools quests): take-down-field actions, cleared spawn pools, player detection, counter groups,
+# mission-rewarded radio sources (the last two are logged without a mission id, or fail the scene phase).
+if any(col[1] == 'sealed' for col in c.execute('pragma table_info(world_destructible)')):
+    defect('take down missing destructible', f"select objective_id, transition_id, action_id, item_intent from mission_action where {K} and kind=14",
+           lambda m, r, row: c.execute(f'update mission_action set item_intent=?6 where {K} and objective_id=?3 and transition_id=?4 and action_id=?5',
+                                       (m, r, row[0], row[1], row[2], row[3].replace('"destructibleId":750', '"destructibleId":990'))))
+    defect('take down unsealed field', f"select objective_id, transition_id, action_id, item_intent from mission_action where {K} and kind=14",
+           lambda m, r, row: c.execute('update world_destructible set sealed=0 where id=?1', (json.loads(row[3])['destructibleId'],)))
+defect('cleared pool not automatic', f'select objective_id, transition_id, trigger_id, subject_id from mission_trigger where {K} and kind=2 and event_kind=17',
+       lambda m, r, row: c.execute('update spawnpool set mode=2 where id=?1', (row[3],)))
+defect('cleared pool with a counter', f'select objective_id, transition_id, trigger_id from mission_trigger where {K} and kind=2 and event_kind=17',
+       lambda m, r, row: c.execute(f'update mission_trigger set counter_id=0, initial_value=0, target_value=1 where {K} and objective_id=?3 and transition_id=?4', (m, r, row[0], row[1])))
+defect('detection pool missing', f'select objective_id, transition_id, trigger_id from mission_trigger where {K} and kind=2 and event_kind=18',
+       lambda m, r, row: c.execute(f'update mission_trigger set subject_id=99999999 where {K} and objective_id=?3 and transition_id=?4 and trigger_id=?5', (m, r, *row)))
+defect('scoped scene target above the count', f'select objective_id, transition_id from mission_trigger where {K} and kind=2 and event_kind=10 and target_value is not null',
+       lambda m, r, row: c.execute(f'update mission_trigger set target_value=target_value+50 where {K} and objective_id=?3 and transition_id=?4', (m, r, *row)))
+def regroup(m, r, row):                # counter groups that do not part the set (one event left out)
+    binding = json.loads(row[0])
+    key = next(iter(binding['counterGroups']))
+    binding['counterGroups'][key][0] = binding['counterGroups'][key][0][1:]
+    c.execute(f'update mission_scene_binding set bindings=?3 where {K}', (m, r, json.dumps(binding)))
+defect('counter groups not parting the set', f"select bindings from mission_scene_binding where {K} and bindings like '%\"counterGroups\"%'", regroup)
+defect('rewarded source mission missing', f"select radio_sources from mission_channel_policy where {K} and radio_sources like '%mission.rewarded:%'",
+       lambda m, r, row: c.execute(f'update mission_channel_policy set radio_sources=?3 where {K}', (m, r, re.sub(r'mission\.rewarded:\d+', 'mission.rewarded:99999', row[0]))))
 c.commit()
 for name, m in applied: print(f'{m:6d} {name}')

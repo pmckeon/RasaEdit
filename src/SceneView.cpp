@@ -272,7 +272,7 @@ TrDescription trDescription(const std::string& effect) {
     } else if (is("trdiffmapdetmapdecmapvertcolor")) {
         d.slot1 = "DetailTexture"; d.slot1Uv = "DetailTexCoord"; d.kind1 = 2;
         d.slot2 = "DecalTexture"; d.slot2Uv = "DecalTexCoord"; d.kind2 = 3;
-        d.bits = 0x2;                                        // no specular (oC1 = 0, 0, 0, 1)
+        d.bits = 0x2 | 0x400;                                // no specular: oC1 = (0, 0, 0, 1) - power 0, intensity 1 (0x400)
     } else if (is("trdiffmapdecmapvertcolor")) {
         d.slot1 = "DecalTexture"; d.slot1Uv = "DecalTexCoord"; d.kind1 = 3;
         d.bits = 0x4;
@@ -285,14 +285,39 @@ TrDescription trDescription(const std::string& effect) {
     } else if (is("trdiffmapvertcolorwave")) {
         // psWaveDeferred[1] (disassembled 2026-10-20): diffuse x vertex colour x 2 + MatEmissive (0 on 310 of 313 shipped pieces),
         // texkill diffuse.a < 0.25 (the piece's cut-out), oC1 = (0, 0, 0, 1): no specular. Its vertex sway (gSwayRate /
-        // gSwayAmplitude / gTime) is not reproduced.
-        d.bits = 0x0;
+        // gSwayAmplitude / gTime) is not reproduced. oC1 = (0, 0, 0, 1): power 0, intensity 1 (0x400) - only the spec intensity debug
+        // view shows it (specular needs power > 0).
+        d.bits = 0x400;
     } else if (is("trdiffmapvertcolor") || is("trdiffmapglowmapvertcolor") || is("trdiffmapglowmaphuevertcolor")) {
         d.bits = 0x4;                                        // diffuse (and glow map) only; specular from MatSpecular
+    } else if (is("trdiffmapvertcolornofog")) {
+        // psDiffMapVertColor[AT] (front-end scenes; disassembled 2026-11-04): 2 x vertex colour x MatDiffuse x diffuse, alpha diffuse.a
+        // x v0.a, oC1 = 0: no specular. Known here so its material tracks (the login / character select backgrounds) play.
+        d.bits = 0x0;
     } else {
         d.known = false;
     }
     return d;
+}
+
+// lights.xml lights: Position and WorldOrientation set the light's world node (LightImplSpot::SetPosition / SetWorldOrientation, node
+// 3), Offset its local transform (Property_LightImplProps*_OffsetRef -> matTransform::SetPosition(light + 0x234)), composed by
+// Light::UpdateWorldState: the light sits at Position + WorldOrientation x Offset (71 map lights have one; traced 2026-11-04 - the
+// composition order of matTransform::PostTransform is read as the local transform under the world one, UNVERIFIED in a frame).
+void mapLightOffsets(std::vector<tr::PlacedLight>& lights) {
+    for (tr::PlacedLight& l : lights) {
+        if (l.offset.x == 0 && l.offset.y == 0 && l.offset.z == 0) continue;
+        const Mat4 r = rotationMatrix(l.hasWorldOrientation ? l.worldOrientation : tr::Quat{0, 0, 0, 1});
+        l.position = add(l.position, transformPoint(r, l.offset));
+    }
+}
+
+// The shadow passes' cut-out (see Renderer DrawItem::shadowCut): 0.8 for alpha-tested pieces and TRHair, a lower colour cut (the
+// swaying foliage's 0.25) kept.
+template <typename Piece>
+float shadowCutOf(const Piece& piece) {
+    if (piece.hairCutout) return 0.8f;
+    return piece.alphaTest ? (piece.alphaReference > 0.0f && piece.alphaReference < 0.3f ? piece.alphaReference : 0.8f) : 0.0f;
 }
 
 // A map entity's hue1 as SetHue takes it (bytes / 255); (0, 0, 0, 255) is the client's "not set" value (w = 0).
@@ -388,6 +413,7 @@ SceneView::SceneView(Renderer& renderer, const tr::AssetLibrary& assets, const t
     if (!map_.lightsXml.empty()) {
         try {
             mapLights_ = tr::readLights(map_.lightsXml);
+            mapLightOffsets(mapLights_);
             lightModifiers_ = tr::readLightModifiers(map_.lightsXml);
             loadGlobeMaps();
         } catch (const std::exception& e) {
@@ -420,6 +446,7 @@ void SceneView::setClassHues(const std::function<bool(int32_t, tr::HueColour&, t
 
 void SceneView::setRegionSkies(const std::vector<std::pair<int32_t, std::string>>& regionSkies) {
     skies_.clear();
+    skyParticles_.clear();          // they point into skies_
     skyCurrent_ = skyPrevious_ = size_t(-1);
     skyIndex = 0;
     bool haveRegion0 = false;
@@ -549,7 +576,7 @@ void SceneView::setRegionEnvironmentMaps(const std::vector<std::pair<int32_t, st
     }
     for (const std::string& name : names) {
         if (environmentCubes_.count(name)) continue;
-        SDL_GPUTexture* cube = nullptr;
+        gpu::Texture* cube = nullptr;
         try {
             tr::Bytes data;
             if (assets_.tryRead(name, data)) cube = uploadDdsCubeTexture(renderer_->device(), data);
@@ -685,6 +712,149 @@ int SceneView::shadowCacheEntry(ShadowCache& cache, const tr::PlacedLight& light
     }
 }
 
+// TRasa::LightTriage (2007 PDB, traced 2026-11-04 - lighttriage.cpp, ghidra_out/trtriage2007.c / lmtriage2007.c): LightMaster::UpdateTriage
+// gathers, for a forward-drawn body, the lights of its spatial partition whose volume encloses the body's box (QueryEnclosingSet), that
+// have a legacy (forward) implementation (LightSupportsLegacyMode: only gfxLightImplPoint / Hemispheric / Directional exist, so point
+// lights; spot and plane none) and whose RenderMode is the frame's legacy mode or 2 (AcceptLightByRenderMode), clipped to the frame's
+// light subspace; AddLegacyLight keeps per light type a sorted list of at most 3 (LegacyData {light, priority, squared distance};
+// LegacyDataCmp: higher priority first, then nearer), and SetCurrent hands them to the passes in that order (a repeatable pass draws the
+// rest). Here: the frame's selected lights, a sphere test (light range + the body's radius), distance from the body's centre (the
+// engine's body point is UNVERIFIED), the 3 best - the passes' own LightCount_Point is not applied (UNVERIFIED for passes below 3).
+uint32_t SceneView::forwardLightMask(const tr::Vec3& centre, float radius) const {
+    // viewport_test RASA_NOFORWARDTRIAGE=1: every selected light (point lights still only), as before 2026-11-04.
+    // RASA_NOFORWARDTRIAGE=2: none (a test that the mask reaches the shader).
+    static const int noTriage = [] { const char* v = std::getenv("RASA_NOFORWARDTRIAGE"); return v && *v ? std::atoi(v) : 0; }();
+    if (noTriage == 1) return 0xffffffffu;
+    if (noTriage == 2) return 0;
+    struct Candidate {
+        float priority, distance2;
+        int slot;
+    };
+    Candidate best[4];
+    int count = 0;
+    for (int i = 0; i < frameSlots_.localCount && i < int(slotForward_.size()); ++i) {
+        if (!slotForward_[size_t(i)]) continue;
+        const Vec4f& p = frameSlots_.localPosition[i];
+        const tr::Vec3 d{p.x - centre.x, p.y - centre.y, p.z - centre.z};
+        const float d2 = d.x * d.x + d.y * d.y + d.z * d.z;
+        const float reach = p.w + radius;
+        if (d2 >= reach * reach) continue;
+        Candidate c{slotPriority_[size_t(i)], d2, i};
+        int at = count;
+        while (at > 0 && (best[at - 1].priority < c.priority || (best[at - 1].priority == c.priority && best[at - 1].distance2 > c.distance2))) {
+            if (at < 4) best[at] = best[at - 1];
+            --at;
+        }
+        if (at < 2) best[at] = c;   // retail's LightTriage keeps 2 (FUN_0087be70; a body at relevance 100 - RasaEdit's frozen preview - has the point cap 2)
+        count = std::min(count + 1, 2);
+    }
+    // Renderer::setForwardLightMask: the light indices + 1 (the cap is at most 2).
+    uint32_t lights = 0;
+    for (int k = 0; k < count && k < 2; ++k) lights |= uint32_t(best[k].slot + 1) << (16u * uint32_t(k));
+    return lights;
+}
+
+// A map entity's or server object's contact-point lights (Model::lights) in world space as lit this frame: the light modifiers
+// applied (animateLights), lights on animated bones following them. Range as the property says (the point pass reads LightRange
+// from the light's properties, FUN_00875360), not scaled with the entity.
+void SceneView::worldModelLights(const Model& model, const Mat4& world, std::vector<tr::PlacedLight>& out) const {
+    if (!model.loaded || model.lights.empty()) return;
+    const tr::Quat rotation = quatFromMatrix(world);
+    // A light on a contact point of an animated bone follows it (e.g. prop_hum_light_rotate_v01's beacon).
+    const std::vector<Mat4> animated = animatedPieceMatrices(model, lightTime);
+    for (size_t k = 0; k < model.lights.size(); ++k) {
+        tr::PlacedLight light = animateLights ? modifiedLight(model.lights[k]) : model.lights[k];
+        const int32_t bone = k < model.lightBones.size() ? model.lightBones[k] : -1;
+        if (bone >= 0 && size_t(bone) < animated.size()) {
+            light.position = transformPoint(animated[size_t(bone)], light.position);
+            light.worldOrientation = multiplyQuat(quatFromMatrix(animated[size_t(bone)]), light.worldOrientation);
+        }
+        light.position = transformPoint(world, light.position);
+        light.worldOrientation = multiplyQuat(rotation, light.worldOrientation);
+        out.push_back(light);
+    }
+}
+
+// Special-FX lights of use states (SLIT; see tr::SfxLight): persistent ones only (durationMs 0) on the object itself or an
+// accessory (target 0), at contact point frame x (Position + Offset) - the same placement rule as the model lights (UNVERIFIED
+// for these); the curves are evaluated on the light clock. False: not lit now (timed out, switched off, no contact point).
+bool SceneView::stateLightWorld(const StateLight& sl, const Model* model, const Mat4& world, tr::PlacedLight& out) const {
+    const tr::SfxLight& e = sl.event;
+    if (e.target != 0) return false;
+    // Each light runs from its own firing (the product's clock, FUN_00771410); timed ones only for their duration.
+    const float lightTime = this->lightTime - sl.startTime;
+    if (e.durationMs != 0 && (lightTime < 0 || lightTime * 1000.0f > float(e.durationMs))) return false;
+    Mat4 frame;
+    tr::Quat cpRotation;
+    if (!contactFrame(sl.body ? sl.body : model, e.contactPoint, 1, frame, cpRotation)) return false;
+    tr::PlacedLight light;
+    light.kind = e.spot ? tr::PlacedLight::Kind::Spot : tr::PlacedLight::Kind::Point;
+    light.colour = tr::Vec3{tr::sfxCurveValue(e.colourR, lightTime), tr::sfxCurveValue(e.colourG, lightTime), tr::sfxCurveValue(e.colourB, lightTime)};
+    light.range = tr::sfxCurveValue(e.range, lightTime);
+    if (light.range < 0.06f) return false;               // the product switches the light off (FUN_00771410, 0x00c2b8f8)
+    light.falloffPercent = tr::sfxCurveValue(e.falloffPercent, lightTime);
+    light.intensity = tr::sfxCurveValue(e.intensity, lightTime);
+    light.penumbraAngle = tr::sfxCurveValue(e.penumbraAngle, lightTime);
+    light.coneAngle = tr::sfxCurveValue(e.coneAngle, lightTime);
+    light.globeMap = e.globeMap;
+    light.castsShadows = e.castsShadows;
+    // The SLIT trigger (FUN_0075a510) sets ShadowQuality (the map size, FUN_00808b70) and, from v5, RenderMode (0 forward only,
+    // 1 deferred only, 2 both - 3 of 1,112 events). Older events: the light's default, taken as 1 (UNVERIFIED). Priority (also
+    // set) orders only the forward light triage, which is not reproduced; ShadowBiasPercent names no light property (no
+    // Property_*_ShadowBiasPercentRef in either build: proObject::SetValue finds none and does nothing).
+    light.shadowQuality = e.shadowQuality;
+    light.renderMode = e.version >= 5 ? e.renderMode : 1;
+    light.isStatic = false;          // the SLIT trigger (FUN_0075a510) sets IsStatic "false" on every light it makes
+    light.position = transformPoint(world, transformPoint(frame, add(e.position, e.offset)));
+    // The whole contact-point frame (bone world x the point's rotation), not the point's rotation relative to its bone: the
+    // dropship beam's spot on HPS_Projectile ("Bip01 Tele_Spinners", rotation = the bone's inverse) pointed sideways.
+    light.worldOrientation = multiplyQuat(quatFromMatrix(world), multiplyQuat(quatFromMatrix(frame), e.rotation));
+    out = light;
+    return true;
+}
+
+std::vector<SceneView::AttachedLight> SceneView::entityAttachedLights(size_t entity) const {
+    std::vector<AttachedLight> out;
+    if (entity >= placements_.size()) return out;
+    const Placement& p = placements_[entity];
+    if (p.neverDrawn) return out;                // culling layer 6: the game never adds the body to the scene
+    std::vector<tr::PlacedLight> lights;
+    auto addModel = [&](const Model& model, const Mat4& world, AttachedLight::Source source, const std::string& accessory) {
+        lights.clear();
+        worldModelLights(model, world, lights);
+        for (size_t k = 0; k < lights.size(); ++k) {
+            AttachedLight a;
+            a.source = source;
+            a.light = lights[k];
+            a.accessory = accessory;
+            if (k < model.lightSources.size()) {
+                a.templateFile = model.lightSources[k].templateFile;
+                a.contactPoint = model.lightSources[k].contactPoint;
+                a.overrides = model.lightSources[k].overrides;
+            }
+            out.push_back(std::move(a));
+        }
+    };
+    if (p.model) addModel(*p.model, p.world, AttachedLight::Source::Model, "");
+    if (showStateEffects && p.useState >= 0) {
+        for (const StateLight& sl : p.stateLights) {
+            AttachedLight a;
+            a.source = AttachedLight::Source::StatePackage;
+            a.event = &sl.event;
+            a.contactPoint = "connection point " + std::to_string(sl.event.contactPoint);
+            if (stateLightWorld(sl, p.model, p.world, a.light)) out.push_back(std::move(a));
+        }
+        for (const Model* acc : p.stateAccessories)
+            if (acc && !acc->lights.empty()) {
+                std::string name;                // the model's key (its .geo, with a "|@anim" / "%pose" suffix when animated)
+                for (const auto& [key, model] : models_)
+                    if (&model == acc) { name = key; break; }
+                addModel(*acc, stateAccessoryWorld(p.player, acc, p.model, p.world), AttachedLight::Source::StateAccessory, name);
+            }
+    }
+    return out;
+}
+
 SceneLighting SceneView::lighting() const {
     SceneLighting l = fixedLighting ? *fixedLighting : skyLightingAt();
     l.specular = specularLighting;
@@ -722,7 +892,7 @@ SceneLighting SceneView::lighting() const {
     };
     std::vector<ShadowCandidate> shadowPool;
     auto consider = [&](const tr::PlacedLight& light) {
-        if (!light.enabled || light.range <= 0 || light.intensity <= 0) return;
+        if (!light.enabled || light.range <= 0 || light.intensity <= 0 || light.renderMode == 3) return;   // 3 = kRenderMode_None
         // The light node's bounds (tabula_rasa.exe, decoded 2026-10-18) - the sphere TRasa::SubmitVisibleLights (FUN_00811410) tests
         // against the view frustum's planes (FUN_005e6960: plane distance >= -radius) and whose radius (+ 0xc) the shadow selection's
         // value subtracts:
@@ -764,24 +934,11 @@ SceneLighting SceneView::lighting() const {
         if (gap <= drawDistance) nearest.emplace_back(gap, light);
     };
     for (const tr::PlacedLight& light : mapLights_) consider(animateLights ? modifiedLight(light) : light);
+    std::vector<tr::PlacedLight> worldLights;
     auto considerModelLights = [&](const Model& model, const Mat4& world) {
-        if (!model.loaded || model.lights.empty()) return;
-        // Range is used as the property says (the point pass reads LightRange from the light's properties,
-        // FUN_00875360), not scaled with the entity.
-        const tr::Quat rotation = quatFromMatrix(world);
-        // A light on a contact point of an animated bone follows it (e.g. prop_hum_light_rotate_v01's beacon).
-        const std::vector<Mat4> animated = animatedPieceMatrices(model, lightTime);
-        for (size_t k = 0; k < model.lights.size(); ++k) {
-            tr::PlacedLight light = animateLights ? modifiedLight(model.lights[k]) : model.lights[k];
-            const int32_t bone = k < model.lightBones.size() ? model.lightBones[k] : -1;
-            if (bone >= 0 && size_t(bone) < animated.size()) {
-                light.position = transformPoint(animated[size_t(bone)], light.position);
-                light.worldOrientation = multiplyQuat(quatFromMatrix(animated[size_t(bone)]), light.worldOrientation);
-            }
-            light.position = transformPoint(world, light.position);
-            light.worldOrientation = multiplyQuat(rotation, light.worldOrientation);
-            consider(light);
-        }
+        worldLights.clear();
+        worldModelLights(model, world, worldLights);
+        for (const tr::PlacedLight& light : worldLights) consider(light);
     };
     for (const Placement& p : placements_)
         if (!p.neverDrawn && p.model) considerModelLights(*p.model, p.world);
@@ -794,29 +951,8 @@ SceneLighting SceneView::lighting() const {
     // object itself or an accessory (target 0), at contact point frame x (Position + Offset) - the same placement rule as
     // the model lights (UNVERIFIED for these); the curves are evaluated on the light clock.
     auto considerStateLight = [&](const StateLight& sl, const Model* model, const Mat4& world) {
-            const tr::SfxLight& e = sl.event;
-            if (e.target != 0) return;
-            // Each light runs from its own firing (the product's clock, FUN_00771410); timed ones only for their duration.
-            const float lightTime = this->lightTime - sl.startTime;
-            if (e.durationMs != 0 && (lightTime < 0 || lightTime * 1000.0f > float(e.durationMs))) return;
-            Mat4 frame;
-            tr::Quat cpRotation;
-            if (!contactFrame(sl.body ? sl.body : model, e.contactPoint, 1, frame, cpRotation)) return;
-            tr::PlacedLight light;
-            light.kind = e.spot ? tr::PlacedLight::Kind::Spot : tr::PlacedLight::Kind::Point;
-            light.colour = tr::Vec3{tr::sfxCurveValue(e.colourR, lightTime), tr::sfxCurveValue(e.colourG, lightTime), tr::sfxCurveValue(e.colourB, lightTime)};
-            light.range = tr::sfxCurveValue(e.range, lightTime);
-            if (light.range < 0.06f) return;               // the product switches the light off (FUN_00771410, 0x00c2b8f8)
-            light.falloffPercent = tr::sfxCurveValue(e.falloffPercent, lightTime);
-            light.intensity = tr::sfxCurveValue(e.intensity, lightTime);
-            light.penumbraAngle = tr::sfxCurveValue(e.penumbraAngle, lightTime);
-            light.coneAngle = tr::sfxCurveValue(e.coneAngle, lightTime);
-            light.globeMap = e.globeMap;
-            light.castsShadows = e.castsShadows;
-            light.isStatic = false;          // the SLIT trigger (FUN_0075a510) sets IsStatic "false" on every light it makes
-            light.position = transformPoint(world, transformPoint(frame, add(e.position, e.offset)));
-            light.worldOrientation = multiplyQuat(quatFromMatrix(world), multiplyQuat(cpRotation, e.rotation));
-            consider(light);
+        tr::PlacedLight light;
+        if (stateLightWorld(sl, model, world, light)) consider(light);
     };
     for (const ServerPlacement& s : serverPlacements_) {
         if (!showStateEffects) break;
@@ -827,7 +963,7 @@ SceneLighting SceneView::lighting() const {
         if (!showStateEffects || p.neverDrawn || p.useState < 0) continue;
         for (const StateLight& sl : p.stateLights) considerStateLight(sl, p.model, p.world);
         for (const Model* a : p.stateAccessories)
-            if (a) considerModelLights(*a, p.world);
+            if (a) considerModelLights(*a, stateAccessoryWorld(p.player, a, p.model, p.world));
     }
     std::sort(nearest.begin(), nearest.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     // Which shadow-casting spot lights get their shadow this frame - the game's selection (tabula_rasa.exe, traced 2026-10-17):
@@ -846,6 +982,7 @@ SceneLighting SceneView::lighting() const {
         // FUN_008475b0: with deferred lighting active (render settings + 0xbf, set by FUN_007bfd10 in render mode 5) the limit is
         // 25 + 50 x ShadowDistance while the RQS option "Shadow Distance" is on, 25 when it is off (otherwise -1).
         const float maxValue = 25.0f + 50.0f * (rqsShadowDistance ? std::clamp(shadowDistance, 0.0f, 1.0f) : 0.0f);
+        l.sunShadowLimit = maxValue;   // the same limit sizes the sun's map (Renderer::shadowExtent)
         std::vector<ShadowCandidate> chosen;
         for (const ShadowCandidate& c : shadowPool)
             if (c.value <= maxValue) chosen.push_back(c);
@@ -883,17 +1020,23 @@ SceneLighting SceneView::lighting() const {
         const tr::PlacedLight& light = n.second;
         const int i = l.localCount++;
         l.localPosition[i] = Vec4f{light.position.x, light.position.y, light.position.z, light.range};
+        if (i < int(slotPriority_.size())) {
+            slotPriority_[size_t(i)] = light.priority;
+            slotForward_[size_t(i)] = light.kind == tr::PlacedLight::Kind::Point && light.renderMode != 1 ? 1 : 0;
+        }
         // Fade start distance: the engine sets LightFalloff = (1 - falloff) * LightRange (tabula_rasa.exe FUN_00879150 /
         // FUN_00875360), i.e. FalloffPercent is the outer part of the range that fades (0.25: full to 75%, then fade).
         // That the field is FalloffPercent is inferred from its name and use (the serializer's offsets are unclear).
         const tr::Vec3 c{std::pow(light.colour.x, lightColourGamma), std::pow(light.colour.y, lightColourGamma), std::pow(light.colour.z, lightColourGamma)};
         l.localColour[i] = Vec4f{c.x * light.intensity, c.y * light.intensity, c.z * light.intensity,
                                  (1.0f - std::clamp(light.falloffPercent, 0.0f, 1.0f)) * light.range};
-        // w = 1: a deferred-only light (RenderMode 1) - forward pieces skip it (lighting.hlsli localLights).
+        // w = 1: a deferred-only light (RenderMode 1) - forward pieces skip it; w = 2: a legacy-only light (RenderMode 0, 8 map lights
+        // and 1 template) - only forward pieces take it (lighting.hlsli localLights). RenderMode 3 (None) lights are not selected.
         // viewport_test RASA_FORWARDALLLIGHTS=1: every light reaches forward pieces (the rule before 2026-10-20).
         static const bool forwardAllLights = [] { const char* v = std::getenv("RASA_FORWARDALLLIGHTS"); return v && *v == '1'; }();
         l.localBackColour[i] = Vec4f{light.backColour.x * light.intensity, light.backColour.y * light.intensity,
-                                     light.backColour.z * light.intensity, light.renderMode == 1 && !forwardAllLights ? 1.0f : 0.0f};
+                                     light.backColour.z * light.intensity,
+                                     forwardAllLights ? 0.0f : light.renderMode == 1 ? 1.0f : light.renderMode == 0 ? 2.0f : 0.0f};
         if (light.kind == tr::PlacedLight::Kind::Spot) {
             const tr::Vec3 d = normalized(light.direction());
             const float outer = std::max(light.penumbraAngle, light.coneAngle) * 0.5f * 0.0174533f;   // full angles (UNVERIFIED)
@@ -1005,6 +1148,7 @@ SceneLighting SceneView::lighting() const {
         for (int i = 0; i < l.localCount; ++i)
             if (i != onlyLight) l.localColour[i] = Vec4f{0, 0, 0, l.localColour[i].w};
     }
+    frameSlots_ = l;
     return l;
 }
 
@@ -1130,10 +1274,19 @@ tr::PlacedLight SceneView::modifiedLight(const tr::PlacedLight& light) const {
                     }
                     break;
                 }
-                case tr::LightModifierTrack::Kind::Position:
-                    // Offset: the light's child-node translation (see "Lights on models"); for map lights added to Position.
-                    out.position = add(light.position, add(track.offset1, scaled(subtract(track.offset2, track.offset1), w)));
+                case tr::LightModifierTrack::Kind::Position: {
+                    // Offset: the light's child-node translation (local transform, light + 0x234), composed under its world node
+                    // (Position / WorldOrientation) by Light::UpdateWorldState: a map light's position already holds R x its own
+                    // Offset (mapLightOffsets); the modifier's Offset replaces it.
+                    const tr::Vec3 offset = add(track.offset1, scaled(subtract(track.offset2, track.offset1), w));
+                    if (template_) {
+                        out.position = add(light.position, offset);
+                    } else {
+                        const Mat4 r = rotationMatrix(light.hasWorldOrientation ? light.worldOrientation : tr::Quat{0, 0, 0, 1});
+                        out.position = add(subtract(light.position, transformPoint(r, light.offset)), transformPoint(r, offset));
+                    }
                     break;
+                }
                 default:
                     break;
             }
@@ -1290,7 +1443,7 @@ SceneLighting SceneView::skyLightingAt() const {
 }
 
 SceneView::~SceneView() {
-    SDL_GPUDevice* device = renderer_->device();
+    gpu::Device* device = renderer_->device();
     for (TerrainChunk& chunk : terrainChunks_)
         for (uint32_t level = 0; level < 4; ++level) renderer_->destroyMesh(chunkLevel(chunk, level));
     renderer_->destroyMesh(unitBox_);
@@ -1300,9 +1453,9 @@ SceneView::~SceneView() {
     for (auto& c : collisionMeshes_)
         for (GpuMesh* m : {&c.second.used, &c.second.usedEdges, &c.second.dropped, &c.second.droppedEdges, &c.second.ignored}) renderer_->destroyMesh(*m);
     for (NavTileMesh& t : navTiles_)
-        for (GpuMesh* m : {&t.ground, &t.underground, &t.edges, &t.outerEdges}) renderer_->destroyMesh(*m);
+        for (GpuMesh* m : {&t.ground, &t.underground, &t.edges, &t.outerEdges, &t.links}) renderer_->destroyMesh(*m);
     for (NavTileMesh& t : builtNavTiles_)
-        for (GpuMesh* m : {&t.ground, &t.underground, &t.edges, &t.outerEdges}) renderer_->destroyMesh(*m);
+        for (GpuMesh* m : {&t.ground, &t.underground, &t.edges, &t.outerEdges, &t.links}) renderer_->destroyMesh(*m);
     for (NavPathMesh& p : navPaths_) renderer_->destroyMesh(p.line);
     renderer_->destroyMesh(arrow_);
     renderer_->destroyMesh(pole_);
@@ -1312,12 +1465,12 @@ SceneView::~SceneView() {
             renderer_->destroyBuffer(piece.skinBuffer);
         }
     for (auto& t : textures_)
-        if (t.second) SDL_ReleaseGPUTexture(device, t.second);
+        if (t.second) gpu::ReleaseTexture(device, t.second);
     for (auto& t : environmentCubes_)
-        if (t.second) SDL_ReleaseGPUTexture(device, t.second);
+        if (t.second) gpu::ReleaseTexture(device, t.second);
     renderer_->setEnvironmentMap(nullptr);
-    for (SDL_GPUTexture* t : {terrainMaterial_.layers, terrainMaterial_.layerIndices, terrainMaterial_.layerWeights})
-        if (t) SDL_ReleaseGPUTexture(device, t);
+    for (gpu::Texture* t : {terrainMaterial_.layers, terrainMaterial_.layerIndices, terrainMaterial_.layerRelativeOpacities})
+        if (t) gpu::ReleaseTexture(device, t);
 }
 
 size_t SceneView::texturesLoaded() const {
@@ -1328,12 +1481,12 @@ size_t SceneView::texturesLoaded() const {
 }
 
 // A volume DDS (the water's VolumeMapTexture) as a 3D texture; cached with the 2D textures under "volume:<name>".
-SDL_GPUTexture* SceneView::volumeTexture(const std::string& name) {
+gpu::Texture* SceneView::volumeTexture(const std::string& name) {
     if (name.empty()) return nullptr;
     const std::string key = "volume:" + tr::toLowerAscii(name);
     const auto it = textures_.find(key);
     if (it != textures_.end()) return it->second;
-    SDL_GPUTexture* result = nullptr;
+    gpu::Texture* result = nullptr;
     tr::Bytes data;
     try {
         if (assets_.tryRead(tr::toLowerAscii(name), data)) result = uploadDdsVolumeTexture(renderer_->device(), data);
@@ -1346,12 +1499,12 @@ SDL_GPUTexture* SceneView::volumeTexture(const std::string& name) {
     return result;
 }
 
-SDL_GPUTexture* SceneView::texture(const std::string& name) {
+gpu::Texture* SceneView::texture(const std::string& name) {
     if (name.empty()) return nullptr;
     const std::string key = tr::toLowerAscii(name);
     const auto it = textures_.find(key);
     if (it != textures_.end()) return it->second;
-    SDL_GPUTexture* result = nullptr;
+    gpu::Texture* result = nullptr;
     tr::Bytes data;
     try {
         if (assets_.tryRead(key, data)) result = uploadDdsTexture(renderer_->device(), data);
@@ -1372,7 +1525,7 @@ void SceneView::buildTerrainMaterial() {
     const uint32_t size = 512;
     std::vector<tr::Bytes> files;
     for (const tr::TextureLayer& layer : map_.textureLayers) {
-        std::string file = layer.texture;
+        std::string file = layer.textureName;
         const size_t slash = file.find_last_of("/\\");
         if (slash != std::string::npos) file = file.substr(slash + 1);
         tr::Bytes data;
@@ -1382,7 +1535,7 @@ void SceneView::buildTerrainMaterial() {
             data.clear();
         }
         files.push_back(std::move(data));
-        terrainMaterial_.tilings.push_back(layer.tiling);
+        terrainMaterial_.scales.push_back(layer.scale);
     }
     terrainMaterial_.layers = uploadDxt1Array(renderer_->device(), files, size);
     if (!terrainMaterial_.layers) {
@@ -1402,32 +1555,119 @@ void SceneView::buildTerrainMaterial() {
         terrainMaterial_.layers = uploadRgbaArray(renderer_->device(), layers, size);
     }
 
-    // Per-sample layer indices and coverages, one texel per sample (row = z index, column = x index). Coverage as the
-    // client's alpha masks (tr::slotCoverage).
+    uploadTerrainSampleTextures();
+}
+
+void SceneView::refreshTerrainScales() {
+    terrainMaterial_.scales.clear();
+    for (const tr::TextureLayer& layer : map_.textureLayers) terrainMaterial_.scales.push_back(layer.scale);
+}
+
+void SceneView::uploadTerrainSampleTextures() {
+    // Per-sample layer indices and relative opacities, one texel per sample (row = z index, column = x index). Relative opacity as the
+    // client's alpha masks (tr::slotRelativeOpacity).
+    for (gpu::Texture** texture : {&terrainMaterial_.layerIndices, &terrainMaterial_.layerRelativeOpacities})
+        if (*texture) gpu::ReleaseTexture(renderer_->device(), *texture), *texture = nullptr;
+    walkableMaskUploaded_ = showWalkableMask;
     const tr::Terrain& t = map_.terrain;
-    const size_t layerCount = map_.textureLayers.size();
-    std::vector<tr::Rgba8> indices(size_t(t.columns) * t.rows), weights(size_t(t.columns) * t.rows);
-    for (size_t k = 0; k < t.samples.size(); ++k) {
-        const tr::TerrainSample& s = t.samples[k];
-        // Texture array slice = the texlayers.tab entry (layer - 1); slots without one get slice 0 and no coverage.
-        const auto slice = [&](int slot) -> uint8_t {
-            const int entry = tr::textureLayerOf(tr::sampleLayer(s, slot));
-            return entry >= 0 && size_t(entry) < layerCount ? uint8_t(entry) : 0;
-        };
-        const auto coverage = [&](int slot) -> uint8_t {
-            const int entry = tr::textureLayerOf(tr::sampleLayer(s, slot));
-            return entry >= 0 && size_t(entry) < layerCount ? tr::slotCoverage(s, slot) : 0;
-        };
-        indices[k] = tr::Rgba8{slice(0), slice(1), slice(2), slice(3)};
-        weights[k] = tr::Rgba8{coverage(0), coverage(1), coverage(2), coverage(3)};
-    }
+    std::vector<tr::Rgba8> indices(size_t(t.columns) * t.rows), relativeOpacities(size_t(t.columns) * t.rows);
+    for (size_t k = 0; k < t.sampleCount(); ++k) terrainSampleTexels(uint32_t(k / t.columns), uint32_t(k % t.columns), indices[k], relativeOpacities[k]);
+    samplesDirty_ = false;
     terrainMaterial_.layerIndices = uploadRgbaTexture(renderer_->device(), indices.data(), t.columns, t.rows);
-    terrainMaterial_.layerWeights = uploadRgbaTexture(renderer_->device(), weights.data(), t.columns, t.rows);
+    terrainMaterial_.layerRelativeOpacities = uploadRgbaTexture(renderer_->device(), relativeOpacities.data(), t.columns, t.rows);
     terrainMaterial_.originX = t.worldX(0);
     terrainMaterial_.originZ = t.worldZ(0);
     terrainMaterial_.inverseSpacing = 1.0f / t.header.spacing;
     terrainMaterial_.columns = t.columns;
     terrainMaterial_.rows = t.rows;
+}
+
+void SceneView::terrainSampleTexels(uint32_t row, uint32_t column, tr::Rgba8& index, tr::Rgba8& relativeOpacities) const {
+    const tr::Terrain& t = map_.terrain;
+    const size_t layerCount = map_.textureLayers.size();
+    const tr::TerrainSample s = t.sampleAt(row, column);
+    // Texture array slice = the texlayers.tab entry (layer - 1); slots without one get slice 0 and no relative opacity.
+    const auto slice = [&](int slot) -> uint8_t {
+        const int entry = tr::textureLayerOf(tr::sampleLayer(s, slot));
+        return entry >= 0 && size_t(entry) < layerCount ? uint8_t(entry) : 0;
+    };
+    const auto relativeOpacity = [&](int slot) -> uint8_t {
+        const int entry = tr::textureLayerOf(tr::sampleLayer(s, slot));
+        return entry >= 0 && size_t(entry) < layerCount ? tr::slotRelativeOpacity(s, slot) : 0;
+    };
+    // Bit 7 of the first index: no terrain here - the sample's flag 0 clear (a terrain hole), no patch data, or outside the
+    // .thd bounds (the game's GetSample fails there and the sample's exists flag is cleared, LoadedHeightField::Initialize).
+    // terrain.hlsl filters this per pixel as the game's base mask (layer indices stay below 128: scales[32] x 4).
+    const bool hole = row >= t.boundedRows() || column >= t.boundedColumns() || !t.hasData(row, column) || !tr::terrainFlag(s.word, 0);
+    // Bit 7 of the second index (only while showWalkableMask): the sample exists but its m_bWalkable flag is clear - terrain.hlsl
+    // tints it magenta, the colour the Molder's BuildWalkableTexture gave unwalkable samples.
+    const bool unwalkable = showWalkableMask && !hole && !tr::terrainWalkable(s.word);
+    index = tr::Rgba8{uint8_t(slice(0) | (hole ? 0x80 : 0)), uint8_t(slice(1) | (unwalkable ? 0x80 : 0)), slice(2), slice(3)};
+    relativeOpacities = tr::Rgba8{relativeOpacity(0), relativeOpacity(1), relativeOpacity(2), relativeOpacity(3)};
+}
+
+void SceneView::refreshTerrainSamples(uint32_t row0, uint32_t col0, uint32_t row1, uint32_t col1, bool clutter) {
+    const tr::Terrain& t = map_.terrain;
+    if (t.rows == 0 || t.columns == 0) return;
+    row1 = std::min(row1, t.rows - 1);
+    col1 = std::min(col1, t.columns - 1);
+    if (row0 > row1 || col0 > col1) return;
+    if (!samplesDirty_) {
+        dirtyRow0_ = row0, dirtyCol0_ = col0, dirtyRow1_ = row1, dirtyCol1_ = col1;
+        samplesDirty_ = true;
+    } else {
+        dirtyRow0_ = std::min(dirtyRow0_, row0), dirtyCol0_ = std::min(dirtyCol0_, col0);
+        dirtyRow1_ = std::max(dirtyRow1_, row1), dirtyCol1_ = std::max(dirtyCol1_, col1);
+    }
+    if (!clutter) return;
+    // Cells cover samples x0 .. x0 + 32 (edges shared with the next cell): drop those over the rectangle; updateClutterCells places them again.
+    const uint32_t cellsX = tr::tribbleCellsX(t);
+    if (cellsX == 0) return;
+    const uint32_t cx0 = col0 > 0 ? (col0 - 1) >> 5 : 0, cz0 = row0 > 0 ? (row0 - 1) >> 5 : 0, cx1 = col1 >> 5, cz1 = row1 >> 5;
+    clutterCells_.erase(std::remove_if(clutterCells_.begin(), clutterCells_.end(),
+                                       [&](const ClutterCell& c) {
+                                           const uint32_t x = c.index % cellsX, z = c.index / cellsX;
+                                           return x >= cx0 && x <= cx1 && z >= cz0 && z <= cz1;
+                                       }),
+                        clutterCells_.end());
+}
+
+void SceneView::uploadTerrainSampleRegion() {
+    samplesDirty_ = false;
+    if (!terrainMaterial_.layerIndices || !terrainMaterial_.layerRelativeOpacities) return;
+    const uint32_t w = dirtyCol1_ - dirtyCol0_ + 1, h = dirtyRow1_ - dirtyRow0_ + 1;
+    const size_t bytes = size_t(w) * h * 4;
+    std::vector<tr::Rgba8> indices(size_t(w) * h), relativeOpacities(size_t(w) * h);
+    for (uint32_t r = 0; r < h; ++r)
+        for (uint32_t c = 0; c < w; ++c) terrainSampleTexels(dirtyRow0_ + r, dirtyCol0_ + c, indices[size_t(r) * w + c], relativeOpacities[size_t(r) * w + c]);
+    gpu::Device* device = renderer_->device();
+    gpu::TransferBufferCreateInfo info = {};
+    info.usage = gpu::TRANSFERBUFFERUSAGE_UPLOAD;
+    info.size = uint32_t(bytes * 2);
+    gpu::TransferBuffer* transfer = gpu::CreateTransferBuffer(device, &info);
+    if (!transfer) return;
+    auto* mapped = static_cast<uint8_t*>(gpu::MapTransferBuffer(device, transfer, false));
+    std::memcpy(mapped, indices.data(), bytes);
+    std::memcpy(mapped + bytes, relativeOpacities.data(), bytes);
+    gpu::UnmapTransferBuffer(device, transfer);
+    gpu::CommandBuffer* commands = gpu::AcquireCommandBuffer(device);
+    gpu::CopyPass* copy = gpu::BeginCopyPass(commands);
+    for (int k = 0; k < 2; ++k) {
+        gpu::TextureTransferInfo source = {};
+        source.transfer_buffer = transfer;
+        source.offset = uint32_t(k * bytes);
+        gpu::TextureRegion destination = {};
+        destination.texture = k == 0 ? terrainMaterial_.layerIndices : terrainMaterial_.layerRelativeOpacities;
+        destination.x = dirtyCol0_;
+        destination.y = dirtyRow0_;
+        destination.w = w;
+        destination.h = h;
+        destination.d = 1;
+        gpu::UploadToTexture(copy, &source, &destination, false);
+    }
+    gpu::EndCopyPass(copy);
+    gpu::SubmitCommandBuffer(commands);
+    gpu::ReleaseTransferBuffer(device, transfer);
 }
 
 GpuMesh& SceneView::chunkLevel(TerrainChunk& chunk, uint32_t level) {
@@ -1575,6 +1815,16 @@ GpuMesh SceneView::buildTerrainChunkMesh(const TerrainChunk& chunk, uint32_t lev
 }
 
 void SceneView::queueTerrain(const std::function<bool(const tr::Vec3&, float)>& visible) {
+    if (terrainLayersDirty_ && map_.hasTerrain) {
+        terrainLayersDirty_ = false;
+        if (terrainMaterial_.layers) gpu::ReleaseTexture(renderer_->device(), terrainMaterial_.layers);
+        terrainMaterial_.layers = nullptr;
+        terrainMaterial_.scales.clear();
+        buildTerrainMaterial();                 // also the sample textures
+        clutterCells_.clear();                  // placed again from the new layers' clutter sets
+    }
+    if (showWalkableMask != walkableMaskUploaded_ && terrainMaterial_.layerIndices) uploadTerrainSampleTextures();
+    if (samplesDirty_) uploadTerrainSampleRegion();
     // Level by distance from the camera to the chunk's bounding sphere; finer levels built a few per frame (nearest first),
     // and released once the camera is well beyond their range. Until a level exists the next coarser one is drawn.
     auto wantedLevel = [&](const TerrainChunk& chunk) -> uint32_t {
@@ -1602,12 +1852,19 @@ void SceneView::queueTerrain(const std::function<bool(const tr::Vec3&, float)>& 
     terrainFullDetail_ = 0;
     const float maxDistance = drawDistance + 64.0f;
     for (TerrainChunk& chunk : terrainChunks_) {
-        if (length(subtract(chunk.centre, camera_.position)) - chunk.radius > maxDistance || !visible(chunk.centre, chunk.radius)) continue;
+        if (length(subtract(chunk.centre, camera_.position)) - chunk.radius > maxDistance) continue;
+        const bool inView = visible(chunk.centre, chunk.radius);
+        if (!inView && !renderer_->sunMapCovers(chunk.centre, chunk.radius)) continue;   // out of view: a sun shadow caster only
+        struct ShadowOnlyScope {
+            Renderer& renderer;
+            ~ShadowOnlyScope() { renderer.setShadowOnly(false); }
+        } shadowOnlyScope{*renderer_};
+        renderer_->setShadowOnly(!inView);
         const GpuMesh* mesh = nullptr;
         for (uint32_t level = wantedLevel(chunk); level < 4 && !mesh; ++level)
             if (chunkLevel(chunk, level).vertices) mesh = &chunkLevel(chunk, level);
         if (!mesh) continue;
-        if (mesh == &chunk.level0) ++terrainFullDetail_;
+        if (mesh == &chunk.level0 && inView) ++terrainFullDetail_;
         if (showTextures && terrainMaterial_.layers) renderer_->drawTerrain(*mesh, terrainMaterial_);
         else renderer_->draw(*mesh, identityMatrix(), Vec4f{1, 1, 1, 1}, true);     // height-tinted vertex colours
     }
@@ -1641,7 +1898,7 @@ void SceneView::loadModel(const std::string& name, Model& model) {
         std::vector<Mat4> posedBones;              // per skeleton bone: posed world (contact points of posed models)
         bool objectAnimation = false;
         // Bone-less models load their object animation too: its material (EFCT) tracks still apply.
-        if (bar != std::string::npos && (!geo.bones.empty() || name.compare(bar + 1, 1, "@") == 0)) {
+        if (bar != std::string::npos && (!geo.bones.empty() || name.compare(bar + 1, 1, "@") == 0 || name.compare(bar + 1, 1, "%") == 0)) {
             try {
                 std::string animationName = name.substr(bar + 1, bar2 == std::string::npos ? std::string::npos : bar2 - bar - 1);
                 const bool marked = !animationName.empty() && animationName[0] == '@';     // a map object's own animation
@@ -1649,12 +1906,54 @@ void SceneView::loadModel(const std::string& name, Model& model) {
                 if (marked || avatarPose) animationName = animationName.substr(1);
                 tr::GeoModel skeletonGeo;
                 if (bar2 != std::string::npos) skeletonGeo = tr::readGeo(assets_.read(name.substr(bar2 + 1)));
-                const tr::Animation animation = tr::readAnimation(assets_.read(animationName));
+                // Several animations ("a.anm;b.anm", objectAnimationFor): SceneBody::PlayEmbeddedAnimations blends each in at weight 1,
+                // looping. Merged here: every track wraps on its own animation's length (period); a bone two animations drive keeps
+                // the lower-priority track (the AnimationBlender's lowest priority group takes the whole weight; equal: the first),
+                // a material group / parameter the first. animationName / duration stay the first's (its markers).
+                std::vector<std::string> animationNames;
+                for (size_t from = 0; from <= animationName.size();) {
+                    const size_t semi = animationName.find(';', from);
+                    const std::string part = animationName.substr(from, semi == std::string::npos ? std::string::npos : semi - from);
+                    if (!part.empty()) animationNames.push_back(part);
+                    if (semi == std::string::npos) break;
+                    from = semi + 1;
+                }
+                if (animationNames.empty()) animationNames.push_back(animationName);
+                animationName = animationNames.front();
+                tr::Animation animation = tr::readAnimation(assets_.read(animationName));
+                const bool multiAnimation = animationNames.size() > 1;
+                const size_t firstMaterialTracks = animation.materialTracks.size();
+                if (multiAnimation) {
+                    for (tr::AnimTrack& t : animation.tracks) t.period = animation.duration;
+                    for (tr::MaterialTrack& t : animation.materialTracks) t.period = animation.duration;
+                    for (size_t a = 1; a < animationNames.size(); ++a) {
+                        tr::Animation extra = tr::readAnimation(assets_.read(animationNames[a]));
+                        if (extra.duration <= 0.0f) continue;
+                        for (tr::AnimTrack& t : extra.tracks) {
+                            t.period = extra.duration;
+                            auto same = std::find_if(animation.tracks.begin(), animation.tracks.end(), [&](const tr::AnimTrack& o) {
+                                return tr::toLowerAscii(o.name) == tr::toLowerAscii(t.name);
+                            });
+                            if (same == animation.tracks.end()) animation.tracks.push_back(t);
+                            else if (t.flags < same->flags) *same = t;
+                        }
+                        for (tr::MaterialTrack& t : extra.materialTracks) {
+                            t.period = extra.duration;
+                            const bool taken = std::any_of(animation.materialTracks.begin(), animation.materialTracks.end(), [&](const tr::MaterialTrack& o) {
+                                return tr::toLowerAscii(o.group) == tr::toLowerAscii(t.group) && o.parameter == t.parameter;
+                            });
+                            if (!taken) animation.materialTracks.push_back(t);
+                        }
+                        if (animation.duration <= 0.0f) animation.duration = extra.duration;
+                    }
+                }
                 skin = skinMatrices(geo, animation, 0.0f, bar2 != std::string::npos ? &skeletonGeo : nullptr, &posedBones);
                 if (bar2 == std::string::npos && animation.duration > 0.0f) {
                     // Map objects' own animations: blended skinned pieces are played too; creatures' idles stay posed.
                     objectAnimation = marked;
                     model.animation = animation;
+                    model.multiAnimation = multiAnimation;
+                    model.firstMaterialTracks = firstMaterialTracks;
                     model.animationName = animationName;
                     model.skeleton.bones = geo.bones;
                     model.boneTracks = boneTrackIndices(model.skeleton, model.animation);
@@ -1696,8 +1995,60 @@ void SceneView::loadModel(const std::string& name, Model& model) {
         // of the LOD 0 geometry. A model made only of such pieces is drawn whole.
         auto lowDetail = [](const tr::GeoPiece& piece) { return piece.lod > 0 || piece.swapId == 99; };
         const bool skipLowDetail = std::any_of(geo.pieces.begin(), geo.pieces.end(), [&](const tr::GeoPiece& piece) { return !lowDetail(piece); });
+        // Every piece's share of its LOD level's box (Model::lodBounds, the culling shape's pieces).
+        auto addLodPoint = [&model](size_t level, const tr::Vec3& c) {
+            if (model.lodBounds.size() <= level) {
+                model.lodBounds.resize(level + 1);
+                model.lodHasBounds.resize(level + 1, 0);
+            }
+            tr::Bounds& lb = model.lodBounds[level];
+            if (!model.lodHasBounds[level]) {
+                lb = tr::Bounds{c, c};
+                model.lodHasBounds[level] = 1;
+            }
+            lb.min = tr::Vec3{std::min(lb.min.x, c.x), std::min(lb.min.y, c.y), std::min(lb.min.z, c.z)};
+            lb.max = tr::Vec3{std::max(lb.max.x, c.x), std::max(lb.max.y, c.y), std::max(lb.max.z, c.z)};
+        };
+        std::vector<Mat4> bindSkin;                  // skinned pieces' culling boxes (filled on first use)
         for (const tr::GeoPiece& piece : geo.pieces) {
-            if (skipLowDetail && lowDetail(piece)) continue;
+            const bool lowLevel = skipLowDetail && lowDetail(piece);
+            const size_t lodLevel = size_t(std::max<int32_t>(0, int32_t(piece.lod)));
+            // A skinned piece's culling shape (gfxGeometryPieceSkinned::BuildCullingShape, retail 0x00684b30; OpenRasa 6210f96): one box per
+            // palette bone of the stored vertices weighted >= 0.499 on it (a vertex's influences walked until the rest is under 0.499 - the
+            // pick boxes, FUN_00682e20), each non-empty box's 8 corners through that bone's skin matrix. Built once, at the body's first
+            // culling-shape query (its dirty bit is set again only by TickleCullingShape - no shipped script calls it - or a TCKL package
+            // event), when the skeleton still holds its bind pose (BodyContainerAABSP::AddBody, 2007 0x00865ae0, asks for the shape as the body enters the scene; BlendAnimationIn evaluates no pose): the bind skin here.
+            if (piece.skinned && !geo.bones.empty()) {
+                if (bindSkin.empty()) bindSkin = skinMatrices(geo, tr::Animation{}, 0.0f);
+                struct BoneBox { tr::Vec3 min, max; bool empty = true; };
+                std::vector<BoneBox> boxes(piece.skinBones.size());
+                for (const tr::GeoVertex& gv : piece.vertices) {
+                    float used = 0;
+                    for (uint32_t i = 0; i < 4; ++i) {
+                        const float w = tr::blendWeight(gv, i);
+                        used += w;
+                        const uint32_t slot = tr::blendIndex(gv, i);
+                        if (w >= 0.499f && slot < boxes.size()) {
+                            BoneBox& b = boxes[slot];
+                            if (b.empty) { b.min = b.max = gv.position; b.empty = false; }
+                            b.min = tr::Vec3{std::min(b.min.x, gv.position.x), std::min(b.min.y, gv.position.y), std::min(b.min.z, gv.position.z)};
+                            b.max = tr::Vec3{std::max(b.max.x, gv.position.x), std::max(b.max.y, gv.position.y), std::max(b.max.z, gv.position.z)};
+                        }
+                        if (1.0f - used < 0.499f) break;
+                    }
+                }
+                for (size_t slot = 0; slot < boxes.size(); ++slot) {
+                    if (boxes[slot].empty) continue;
+                    int bone = -1;
+                    for (size_t k = 0; k < geo.bones.size() && bone < 0; ++k)
+                        if (geo.bones[k].name == piece.skinBones[slot]) bone = int(k);
+                    const Mat4 m = bone >= 0 && size_t(bone) < bindSkin.size() ? bindSkin[size_t(bone)] : identityMatrix();
+                    for (int corner = 0; corner < 8; ++corner)
+                        addLodPoint(lodLevel, transformPoint(m, tr::Vec3{(corner & 1) ? boxes[slot].max.x : boxes[slot].min.x,
+                                                                         (corner & 2) ? boxes[slot].max.y : boxes[slot].min.y,
+                                                                         (corner & 4) ? boxes[slot].max.z : boxes[slot].min.z}));
+                }
+            }
             {
                 Mat4 place = identityMatrix();
                 if (!piece.skinned && !piece.boneName.empty())
@@ -1718,6 +2069,9 @@ void SceneView::loadModel(const std::string& name, Model& model) {
                     const tr::Vec3 c = transformPoint(place, tr::Vec3{(corner & 1) ? piece.bounds.max.x : piece.bounds.min.x,
                                                                      (corner & 2) ? piece.bounds.max.y : piece.bounds.min.y,
                                                                      (corner & 4) ? piece.bounds.max.z : piece.bounds.min.z});
+                    // Every static piece into its own LOD level's box; skinned pieces gave their bone boxes above.
+                    if (!piece.skinned || geo.bones.empty()) addLodPoint(lodLevel, c);
+                    if (lowLevel) continue;
                     if (!model.hasPieceBounds) {
                         model.pieceBounds = tr::Bounds{c, c};
                         model.hasPieceBounds = true;
@@ -1726,11 +2080,14 @@ void SceneView::loadModel(const std::string& name, Model& model) {
                     model.pieceBounds.max = tr::Vec3{std::max(model.pieceBounds.max.x, c.x), std::max(model.pieceBounds.max.y, c.y), std::max(model.pieceBounds.max.z, c.z)};
                 }
             }
+            if (lowLevel) continue;
             // Additive pieces (TRAdditive* effects: glows, holograms, light cones, mist planes) are drawn additively when
             // Effects are shown; they are not pickable and do not count towards the bounds. A model made only of them is
             // an effect (also shown as a cyan box with Placeholders on).
             const std::string effect = tr::toLowerAscii(piece.effectName);
             const bool namedAdditive = effect.find("additive") != std::string::npos;
+            const int32_t noMapKind = effect.rfind("palmaterialnomap.", 0) == 0 ? 1 : effect.rfind("trmaterialnomapstatic.", 0) == 0 ? 2
+                                    : effect.rfind("paltoolmaterialnomap.", 0) == 0 ? 3 : 0;
             // The material's "Phase" parameter picks the render phase, whose own effect sets the blending (effects.glm
             // PhaseAdditive.fx: SRCALPHA/ONE, PhaseTranslucent.fx: SRCALPHA/INVSRCALPHA, both without depth writes;
             // PhaseOpaque.fx: no blending). 1,081 pieces set it (Additive 877, Translucent 158, Opaque 46), e.g.
@@ -1741,10 +2098,23 @@ void SceneView::loadModel(const std::string& name, Model& model) {
             std::string phase;
             for (const tr::GeoParameter& gp : piece.parameters)
                 if (gp.key == "Phase") phase = tr::toLowerAscii(gp.value);
+            // An effect's own default Phase (its "Phase" parameter, tr::EffectInfo::defaultPhase) applies when the piece sets none:
+            // TREmissive* "Emissive", billboards / PalToolMaterialNoMap "Translucent", TRDiffMapVertColorWave "Flora", water "Water".
+            // PalDiffMap's is "Particle" (prop_hum_seismicdevice_v02; tec0 = vsStaticNoLight + an inline ps that outputs the texture as is,
+            // SrcBlend / DestBlend from the piece: 2 / 2 = ONE / ONE) - drawn additively.
+            const tr::EffectInfo& fxInfo = effectInfo(effect);
+            if (phase.empty()) phase = tr::toLowerAscii(fxInfo.defaultPhase);
+            if (phase == "particle" && effect.rfind("paldiffmap.", 0) == 0) phase = "additive";
+            if (phase == "opaque") phase.clear();
             const bool aniso = effect.rfind("tradditiveanisospec", 0) == 0;
             // The other TRAdditive* effects (TRAdditiveDiffMapVertColor, TRAdditiveDiffMapDetMapDecMapVertColor[Hue]) share the
             // aniso vertex shader layout and fog; drawn with AnisoMaterial::plain.
-            const bool plainAdditive = !aniso && effect.rfind("tradditive", 0) == 0;
+            // TRSkyAdditiveDiffMapVertColor (the sun halo / glow sky layers): vsAdditiveDiff / PSAdditiveMatDiffuseCompiled (in
+            // TRAdditiveDiffMapSP_*.shc, disassembled 2026-11-04) = the plain additive shader x MatDiffuse.rgb (AnisoMaterial hue.w 2).
+            const bool skyAdditive = effect.rfind("trskyadditive", 0) == 0;
+            const bool plainAdditive = !aniso && (effect.rfind("tradditive", 0) == 0 || skyAdditive);
+            // TREmissiveDiffMapDetMapDecMapVertColor (sky mattes): vsStatic3TexVertColor[DetailTexCoord x 3 + DecalTexCoord].
+            const bool emissiveDetDec = effect.rfind("tremissivediffmapdetmapdec", 0) == 0;
             const bool additive = namedAdditive || phase == "additive";
             const bool translucent = !additive && phase == "translucent";
             if (additive) ++effectPieces;
@@ -1754,10 +2124,12 @@ void SceneView::loadModel(const std::string& name, Model& model) {
             // Refraction shells (TRRefract, e.g. around npc_eloh_hologram_large) are drawn by their own pass (refract.hlsl).
             const bool helperShape = piece.diffuseTexture.empty() && effect.find("diffmap") != std::string::npos;
             const bool refraction = effect.rfind("trrefract", 0) == 0;
-            if (effect.rfind("trsphbillboard", 0) == 0 && !piece.diffuseTexture.empty() && !piece.vertices.empty()) {
+            const bool cylBillboard = effect.rfind("trcylbillboard", 0) == 0;
+            if ((effect.rfind("trsphbillboard", 0) == 0 || cylBillboard) && !piece.diffuseTexture.empty() && !piece.vertices.empty()) {
                 // TRSphBillboard (trsphbillboardsp_2.fxc, technique TRSphBillboard_Default, disassembled 2026-10-14): camera-facing
                 // sprites, expanded per frame (queueBillboards).
                 Model::Billboard bb;
+                bb.cylindrical = cylBillboard;
                 bb.vertices = piece.vertices;
                 bb.indices = piece.indices;
                 bb.texture = texture(piece.diffuseTexture);
@@ -1788,7 +2160,9 @@ void SceneView::loadModel(const std::string& name, Model& model) {
                 ++effectPieces;
                 continue;
             }
-            const bool water = effect.find("water") != std::string::npos;
+            // TRLava (TRLavaSP_3.fxc, Phase "Water"): drawn by the water phase like TRWater*, its own pixel shader (water.hlsl lava).
+            const bool lava = effect.rfind("trlava", 0) == 0;
+            const bool water = effect.find("water") != std::string::npos || lava;
             // "VertColor" effects: albedo = texture x vertex colour x 2 (the game's G-buffer pass, trdiffmapvertcolor).
             // The vertex colours are authored greyscale occlusion (they do not encode the map's lights).
             const bool vertexColour = effect.find("vertcolor") != std::string::npos;
@@ -1815,7 +2189,14 @@ void SceneView::loadModel(const std::string& name, Model& model) {
             if (refraction) glowUvSet = 1;                 // TRRefract: the normal map is on UV set 1 (vertex shader: v4)
             // TR* deferred materials (stage 3): which maps fill slots 1 and 2, and their UV sets (vertex shader array element =
             // the *TexCoord parameters, e.g. vsDiffDetDecEnvDeferredArray[DetailTexCoord x 3 + DecalTexCoord]).
-            const TrDescription trDesc = (!additive && !translucent && !water) ? trDescription(effect) : TrDescription{};
+            // Translucent / Additive-phase pieces too (2026-11-04): their forward technique uses the same maps (ModelPiece::forwardMaterial).
+            const TrDescription trDesc = !water ? trDescription(effect) : TrDescription{};
+            // An alpha-tested TRDiffMapVertColor piece cuts on texture alpha x vertex alpha (2 x diffuse.a x vertex.a x MatDiffuse.a below
+            // 0.9): its vertices keep their alpha (7 shipped pieces have some below 255).
+            bool vertexAlphaCut = false;
+            if (effect.rfind("trdiffmapvertcolor.", 0) == 0)
+                for (const tr::GeoParameter& gp : piece.parameters)
+                    if (gp.key == "AlphaTestEnable" && gp.value == "true") vertexAlphaCut = true;
 
             auto parameterInt = [&](const char* key, int fallback) {
                 for (const tr::GeoParameter& gp : piece.parameters)
@@ -1824,9 +2205,9 @@ void SceneView::loadModel(const std::string& name, Model& model) {
             };
             // TRAdditiveAnisoSpec*: vs2x_AnisoDetDec[DetailTexCoord x 3 + DecalTexCoord] (element layout, 2026-10-13).
             // vsAdditive_Array (plain TRAdditive*): the same element layout (disassembled 2026-10-14).
-            const int uvSet1 = aniso || plainAdditive ? parameterInt("DetailTexCoord", 0) : trDesc.slot1Uv ? parameterInt(trDesc.slot1Uv, 0) : 0;
+            const int uvSet1 = aniso || plainAdditive || emissiveDetDec ? parameterInt("DetailTexCoord", 0) : trDesc.slot1Uv ? parameterInt(trDesc.slot1Uv, 0) : 0;
             const bool palDecal = palDeferred && !hair && effect.find("dec") != std::string::npos;    // Pal*Dec* effects
-            const int uvSet2 = aniso || plainAdditive || palDecal ? parameterInt("DecalTexCoord", 0) : trDesc.slot2Uv ? parameterInt(trDesc.slot2Uv, 0) : 0;
+            const int uvSet2 = aniso || plainAdditive || palDecal || emissiveDetDec ? parameterInt("DecalTexCoord", 0) : trDesc.slot2Uv ? parameterInt(trDesc.slot2Uv, 0) : 0;
             auto uvOfSet = [](const tr::GeoVertex& gv, int set) { return set == 2 ? gv.uv2 : set == 1 ? gv.uv1 : gv.uv; };
             // Static pieces attached to a bone are moved by it (as in the OBJ exporter).
             const tr::GeoBone* bone = nullptr;
@@ -1909,8 +2290,9 @@ void SceneView::loadModel(const std::string& name, Model& model) {
                 v.tangentX = tangent.x; v.tangentY = tangent.y; v.tangentZ = tangent.z;
                 v.binormalX = binormal.x; v.binormalY = binormal.y; v.binormalZ = binormal.z;
                 v.colour = refraction ? packColour(255, 255, 255, uint8_t(gv.colour >> 24))    // TRRefract uses the vertex alpha only
-                         : vertexColour || palDeferred ? packColour(uint8_t(gv.colour >> 16), uint8_t(gv.colour >> 8), uint8_t(gv.colour),     // ARGB
-                                                     additive || translucent || trDesc.kind1 == 1 || effect.rfind("tremissive", 0) == 0 ||
+                         : lava ? packColour(uint8_t(gv.colour >> 16), uint8_t(gv.colour >> 8), uint8_t(gv.colour), uint8_t(gv.colour >> 24))
+                         : vertexColour || palDeferred || noMapKind == 3 ? packColour(uint8_t(gv.colour >> 16), uint8_t(gv.colour >> 8), uint8_t(gv.colour),     // ARGB
+                                                     additive || translucent || trDesc.kind1 == 1 || effect.rfind("tremissive", 0) == 0 || vertexAlphaCut ||
                                                          effect.rfind("trdiffmapvertcolorwave", 0) == 0     // vsWave*: alpha = the sway rate's weight
                                                      ? uint8_t(gv.colour >> 24) : 255)
                                         : packColour(255, 255, 255, 255);
@@ -1918,7 +2300,7 @@ void SceneView::loadModel(const std::string& name, Model& model) {
                 v.texV = gv.uv.y;
                 v.texU1 = glowUvSet == 0 ? gv.uv.x : gv.uv1.x;
                 v.texV1 = glowUvSet == 0 ? gv.uv.y : gv.uv1.y;
-                if (trDesc.slot1 || aniso || plainAdditive) {
+                if (trDesc.slot1 || aniso || plainAdditive || emissiveDetDec) {
                     v.texU1 = uvOfSet(gv, uvSet1).x;
                     v.texV1 = uvOfSet(gv, uvSet1).y;
                 }
@@ -1936,6 +2318,17 @@ void SceneView::loadModel(const std::string& name, Model& model) {
                     const tr::Vec2 vol = setOf(parameterInt("VolMapTexCoord", 3));
                     v.texU1 = n0.x; v.texV1 = n0.y;
                     v.texU2 = n1.x; v.texV2 = n1.y;
+                    v.texU3 = vol.x; v.texV3 = vol.y;
+                }
+                if (lava) {
+                    // VS_LavaCompiled[16 VolumeMapTexCoord + 4 DecalTexCoord + EmissiveTexCoord] (each min(set, 3), the pass's index
+                    // expression): emissive on EmissiveTexCoord x TexCoordTransform1, decal on DecalTexCoord x TexCoordTransform2, volume
+                    // on VolumeMapTexCoord x TexCoordTransform3 (effect defaults 0; shipped pieces 1 / 2 / 3).
+                    auto setOf = [&](int set) { set = std::clamp(set, 0, 3); return set == 3 ? gv.uv3 : uvOfSet(gv, set); };
+                    const tr::Vec2 e = setOf(parameterInt("EmissiveTexCoord", 0)), d = setOf(parameterInt("DecalTexCoord", 0));
+                    const tr::Vec2 vol = setOf(parameterInt("VolumeMapTexCoord", 0));
+                    v.texU1 = e.x; v.texV1 = e.y;
+                    v.texU2 = d.x; v.texV2 = d.y;
                     v.texU3 = vol.x; v.texV3 = vol.y;
                 }
                 vertices.push_back(v);
@@ -1974,6 +2367,10 @@ void SceneView::loadModel(const std::string& name, Model& model) {
                     part.skinOwner = &model;
                     model.skinAnimated = true;
                 } else if (model.avatarPose && staticBone >= 0 && size_t(staticBone) < skin.size()) {
+                    // Its normals are now in the bone's frame: an aniso piece's facing term (unskinned normals) takes that bone's
+                    // matrix, as the game's static piece is drawn with its bone node's (a Logos stone's "eloh energy glow" sphere, on a
+                    // bone turned 180 degrees, faced away and vanished once posed).
+                    if (aniso) part.anisoNormalBone = staticBone;
                     // A posed creature's static piece (e.g. the pistol in an ambient figure's hand): skinned wholly to its bone on
                     // the GPU. Stored = inverse(skin0[bone]) x the frame-0 vertex, so skin(t)[bone] x stored = posed world(t) x local.
                     const Mat4 back = affineInverse(skin[size_t(staticBone)]);
@@ -2004,6 +2401,30 @@ void SceneView::loadModel(const std::string& name, Model& model) {
                 }
                 part.water = water;
                 model.hasWater = model.hasWater || water;
+                if (lava) {
+                    // TRLava's LavaTec (see water.hlsl): diffuse, emissive (in the normal map slot), decal (normal map 1 slot), the
+                    // ModifierTexture ramp (LavaAlphaMapSampler) and the volume; ClampDepth 4 by default.
+                    WaterMaterial& w = part.waterMaterial;
+                    part.waterShader = true;
+                    w.lava = true;
+                    w.clampDepth = 4.0f;
+                    for (const tr::GeoParameter& gp : piece.parameters) {
+                        if (gp.key == "DiffuseTexture") w.diffuse = texture(gp.value);
+                        if (gp.key == "EmissiveTexture") w.normalMap = texture(gp.value);
+                        if (gp.key == "DecalTexture") w.normalMap1 = texture(gp.value);
+                        if (gp.key == "ModifierTexture") w.modifier = texture(gp.value);
+                        if (gp.key == "VolumeMapTexture") w.volume = volumeTexture(gp.value);
+                        if (gp.key == "ClampDepth") w.clampDepth = float(std::atof(gp.value.c_str()));
+                        for (int slot = 0; slot < 4; ++slot) {
+                            if (gp.key != "TexCoordTransform" + std::to_string(slot)) continue;
+                            float e[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+                            std::istringstream values(gp.value);
+                            for (float& x : e) values >> x;
+                            w.transform[slot * 2] = Vec4f{e[0], e[4], e[8], 0};
+                            w.transform[slot * 2 + 1] = Vec4f{e[1], e[5], e[9], 0};
+                        }
+                    }
+                }
                 if (water && effect.rfind("trwaterreflectrefract", 0) == 0) {
                     WaterMaterial& w = part.waterMaterial;
                     part.waterShader = true;
@@ -2019,6 +2440,9 @@ void SceneView::loadModel(const std::string& name, Model& model) {
                         if (gp.key == "VolumeDisplacement") w.volumeDisplacement = float(std::atof(gp.value.c_str()));
                         if (gp.key == "MatSpecular") w.matSpecular = parseColour(gp.value);
                         if (gp.key == "MatRefractColor") w.matRefractColour = parseColour(gp.value);
+                        // ModifierTextureSampler (s2 of every water pixel shader) takes ModifierAddressU / V from the material: 73
+                        // shipped pieces 3 (clamp), 6 pieces 1 (wrap) - at thickness 1 a wrapping bilinear sample blends in texel 0.
+                        if (gp.key == "ModifierAddressU" || gp.key == "ModifierAddressV") w.modifierWrap = gp.value == "1";
                         for (int slot = 0; slot < 4; ++slot) {      // MATRIX_COLUMNS, as the TR vertex shaders (c10.. in the trace)
                             if (gp.key != "TexCoordTransform" + std::to_string(slot)) continue;
                             float e[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
@@ -2073,6 +2497,57 @@ void SceneView::loadModel(const std::string& name, Model& model) {
                 part.hueUnweighted = effect.rfind("paldiffalpha", 0) == 0 && part.hued;
                 part.hairCutout = hair;
                 part.skyEmissive = effect.rfind("tremissive", 0) == 0;
+                // Which techniques the effect has for this piece's transform mode (0 static, 1 skinned), from its compiled file
+                // (tr::EffectInfo): no RenderMode 1 (shadow) technique - casts nothing (e.g. TRDiffuseDiffMap, PalMaterialNoMap,
+                // TRDiffMapVertColorNoFog, the skinned pieces of TRDiffMapDetMapDecMapVertColor / TRDiffMapGlowMapVertColor); no deferred
+                // (5) technique in a deferred phase / no forward (0) technique in a forward phase - not drawn (ModelPiece). An effect
+                // whose file is not found keeps the old name rule for shadows and is drawn.
+                const int32_t transformMode = piece.skinned ? 1 : 0;
+                if (fxInfo.valid) {
+                    part.noShadowTechnique = !fxInfo.hasTechnique(1, transformMode);
+                    part.noDeferredTechnique = !fxInfo.hasTechnique(5, transformMode);
+                    part.noForwardTechnique = !fxInfo.hasTechnique(0, transformMode);
+                    part.deferredPhase = phase.empty();
+                } else {
+                    part.noShadowTechnique = effect.rfind("trdiffusediffmap.", 0) == 0 || effect.rfind("palmaterialnomap.", 0) == 0 ||
+                                             effect.rfind("trdiffmapvertcolornofog.", 0) == 0 ||
+                                             (piece.skinned && (effect.rfind("trdiffmapdetmapdecmapvertcolor.", 0) == 0 ||
+                                                                effect.rfind("trdiffmapglowmapvertcolor.", 0) == 0));
+                }
+                if (part.skyEmissive) {
+                    Vec4f d{1, 1, 1, 1}, e{0, 0, 0, 1};
+                    for (const tr::GeoParameter& gp : piece.parameters) {
+                        if (gp.key == "MatDiffuse") d = parseColour(gp.value);
+                        if (gp.key == "MatEmissive") e = parseColour(gp.value);
+                    }
+                    part.emissiveTint = Vec4f{d.x * 2.0f, d.y * 2.0f, d.z * 2.0f, d.w};
+                    part.emissiveOffset = Vec4f{e.x - 1.0f, e.y - 1.0f, e.z - 1.0f, 0};
+                }
+                if (noMapKind != 0) {
+                    part.noMapKind = noMapKind;
+                    Vec4f d{1, 1, 1, 1}, a{1, 1, 1, 1}, e{0, 0, 0, 1};
+                    for (const tr::GeoParameter& gp : piece.parameters) {
+                        if (gp.key == "MatDiffuse") d = parseColour(gp.value);
+                        if (gp.key == "MatAmbient") a = parseColour(gp.value);
+                        if (gp.key == "MatEmissive") e = parseColour(gp.value);
+                        if (gp.key == "GhostAlpha") part.ghostAlpha = std::strtof(gp.value.c_str(), nullptr);
+                        if (gp.key == "DepthBias") part.depthBias = std::strtof(gp.value.c_str(), nullptr);
+                    }
+                    if (noMapKind == 3) a = d;
+                    part.noMapDiffuse = Vec4f{d.x * 0.5f, d.y * 0.5f, d.z * 0.5f, d.w};
+                    part.noMapAmbient = Vec4f{a.x * 0.5f, a.y * 0.5f, a.z * 0.5f, a.w};
+                    part.noMapEmissive = Vec4f{e.x * 0.5f, e.y * 0.5f, e.z * 0.5f, e.w};
+                }
+                if (emissiveDetDec)
+                    for (const tr::GeoParameter& gp : piece.parameters) {
+                        if (gp.key == "DetailTexture") part.skyDetail = texture(gp.value);
+                        if (gp.key == "DecalTexture") part.skyDecal = texture(gp.value);
+                        // PerVertex's pass sets the three samplers' AddressU / V from these (TREmissiveDiffMapDetMapDecMapVertColorSP_3.fxc
+                        // pass expressions); 3 = CLAMP. TREmissiveDiffMapVertColor sets none (repeat).
+                        if ((gp.key == "DiffuseAddressU" || gp.key == "DiffuseAddressV") && gp.value == "3") part.emissiveClamp |= 0x1;
+                        if ((gp.key == "DetailAddressU" || gp.key == "DetailAddressV") && gp.value == "3") part.emissiveClamp |= 0x2;
+                        if ((gp.key == "DecalAddressU" || gp.key == "DecalAddressV") && gp.value == "3") part.emissiveClamp |= 0x4;
+                    }
                 part.animBone = rigidBone;
                 if (aniso) {
                     if (!palette.empty() && palette.front() >= 0) part.anisoNormalBone = palette.front();
@@ -2085,6 +2560,7 @@ void SceneView::loadModel(const std::string& name, Model& model) {
                     part.refract = true;
                     RefractMaterial& m = part.refractMaterial;
                     m.diffuse = part.texture;
+                    m.worldNormals = piece.skinned;
                     for (const tr::GeoParameter& gp : piece.parameters) {
                         if (gp.key == "NormalMapTexture") m.normalMap = texture(gp.value);
                         else if (gp.key == "ModifierTexture") m.fade = texture(gp.value);
@@ -2115,14 +2591,16 @@ void SceneView::loadModel(const std::string& name, Model& model) {
                             part.fadeAlphaMode = 2;     // PerVertex psPixelShader / psNormal: diffuse.a x v0.w x MatDiffuse.a
                         else if (base == "trdiffmapdecmapvertcolor" || base == "trdiffmapdetmapdecmapvertcolor")
                             part.fadeAlphaMode = 3;     // PerVertex psPixelShader: diffuse.a x MatDiffuse.a (v0 has no alpha)
-                        else if (base == "trdiffglossmapenvmapvertcolor" || base == "trdiffmapvertcolorwave")
-                            part.fadeAlphaMode = 4;     // psGlossEnvVertexLitMatAlpha / wave: v0.w x MatDiffuse.a
+                        else if (base == "trdiffglossmapenvmapvertcolor" || base == "trdiffmapvertcolorwave" ||
+                                 base == "trdiffmapdetglossmapenvmapdecmapvertcolor" || base == "trdiffmapdetglossmapdecmapenvmapvertcolor")
+                            part.fadeAlphaMode = 4;     // psGlossEnvVertexLitMatAlpha / wave / the DetGloss pair's inline ps (rechecked
+                                                        // 2026-11-04: mul r0.w, v0.w, c0.w): v0.w x MatDiffuse.a
                         else if (base == "trdiffmapvertcolor")
                             part.fadeAlphaMode = 5;     // psNormal: 2 x diffuse.a x v0.w x MatDiffuse.a
                     }
                     part.lavaForward = effect.rfind("trlava", 0) == 0;
                     m.active = true;
-                    auto textureOf = [&](const char* key) -> SDL_GPUTexture* {
+                    auto textureOf = [&](const char* key) -> gpu::Texture* {
                         for (const tr::GeoParameter& gp : piece.parameters)
                             if (gp.key == key) return texture(gp.value);
                         return nullptr;
@@ -2137,6 +2615,9 @@ void SceneView::loadModel(const std::string& name, Model& model) {
                     }
                     for (const tr::GeoParameter& gp : piece.parameters) {
                         if (gp.key == "MatSpecular") m.specular = parseColour(gp.value);
+                        // TRDiffMapGlowMapHueVertColor's ps2xDeferred[0] (preshader): spec power clamp(MatSpecular.x, 0, 255) / 255.
+                        if (gp.key == "MatSpecular" && effect.rfind("trdiffmapglowmaphuevertcolor", 0) == 0)
+                            m.specular.x = std::clamp(m.specular.x, 0.0f, 255.0f) / 255.0f;
                         if (gp.key == "MatEmissive") {
                             const Vec4f e = parseColour(gp.value);
                             m.emissive = Vec4f{e.x * 0.5f, e.y * 0.5f, e.z * 0.5f, e.w};       // x gModulateScale (FUN_005bd040)
@@ -2162,9 +2643,17 @@ void SceneView::loadModel(const std::string& name, Model& model) {
                             }
                         }
                 }
-                // Alpha cut-out thresholds of the TR pixel shader arrays' AlphaTestEnable elements (2a - 0.9 < 0 kills below 0.45).
-                if (part.alphaTest && (effect.rfind("trdiffmapvertcolor.", 0) == 0 || effect.rfind("trdiffmapdetmapdecmapvertcolor", 0) == 0))
-                    part.alphaReference = 0.45f;
+                // Alpha cut-out thresholds of the TR deferred pixel shader arrays' AlphaTestEnable elements (rechecked 2026-11-04):
+                // TRDiffMapVertColor psDiffMapVertColorArry[1] kills 2 x diffuse.a x vertex.a x MatDiffuse.a - 0.9 < 0 (below 0.45; the
+                // vertex alpha is not applied here - 7 shipped alpha-tested pieces have one below 255); TRDiffMapDetMapDecMapVertColor
+                // psPixelShaderDeferred[1] diffuse.a x MatDiffuse.a - 0.9 (below 0.9). The DetGloss pair's deferred / forward pixel
+                // shaders have no texkill at all: AlphaTestEnable cuts only their shadow pass (psShadowArray[1], 0.8) - reference 0.
+                // Negative: x the vertex alpha (kept on these pieces' vertices, vertexAlphaCut).
+                if (part.alphaTest && effect.rfind("trdiffmapvertcolor.", 0) == 0) part.alphaReference = -0.45f;
+                if (part.alphaTest && effect.rfind("trdiffmapdetmapdecmapvertcolor", 0) == 0) part.alphaReference = 0.9f;
+                if (part.alphaTest && (effect.rfind("trdiffmapdetglossmapenvmapdecmapvertcolor", 0) == 0 ||
+                                       effect.rfind("trdiffmapdetglossmapdecmapenvmapvertcolor", 0) == 0))
+                    part.alphaReference = 0.0f;
                 for (const tr::GeoParameter& gp : piece.parameters)
                     if (gp.key == "Hue") {
                         float h[4] = {0, 0, 0, 0};
@@ -2183,12 +2672,39 @@ void SceneView::loadModel(const std::string& name, Model& model) {
                         if (gp.key == "DecalTexture" && palDecal) part.palDecal = texture(gp.value);
                     }
                 part.forwardLit = (additive || translucent) && !namedAdditive && !aniso;
+                part.forwardUnlit = part.forwardLit && effect.rfind("paldiffmap.", 0) == 0;
+                // The Pal normal-map effects and TRHair read no TexCoordTransform (2026-11-04: none of their vertex or pixel shaders -
+                // vs2x_OffsetVS[NoParallax] / _Skin3Bones, ps2x_* in TRDiff_NorHeight_Gloss_Env_ParallaxSP_3.shc - declares one; only the
+                // Overdraw / Complexity debug techniques' vsStaticNoLight do), so their stored transforms and EFCT UV tracks do nothing.
+                // PalDiffMap's vsStaticNoLight does: TexCoordTransform0, MATRIX_COLUMNS.
+                const bool ignoresUvTransforms = (pal && effect.rfind("paldiffmap.", 0) != 0) || effect.rfind("trhair", 0) == 0;
+                // The forward pixel shaders (disassembled 2026-11-04): TRDiffGlossMapEnvMapVertColor psGlossEnvVertexLitMatAlpha =
+                // lerp(diffuse, env(reflect), diffuse.a x MatSpecular.z) x lit vertex colour x 2 + MatEmissive (oT6), alpha vertex.a x
+                // MatDiffuse.a - the static and skinned techniques share it; TRDiffMapDetMapDecMapVertColor psPixelShader = lerp(diffuse +
+                // detail - 0.5, decal, decal.a) x (2 x lit vertex colour + MatEmissive), alpha diffuse.a x MatDiffuse.a (its skinned
+                // Fallback psDiffDetailVertBasic2 has no decal); TRDiffMapDecMap / DetMap / GlowMap / VertColor psPixelShader / ps2xNormal /
+                // psNormal end "x 2 + t4 + t5" (MatEmissive, as OpenRasa bb497a0). Translucent / Additive-phase pieces lost these maps.
+                if (part.forwardLit && part.trMaterial.active && part.fadeAlphaMode >= 1 && part.fadeAlphaMode <= 5 && !water) {
+                    const bool glossEnv = effect.rfind("trdiffglossmapenvmapvertcolor", 0) == 0;
+                    part.forwardMaterial = !piece.skinned || glossEnv;
+                    const Vec4f e = part.trMaterial.emissive;
+                    part.forwardEmissive = part.fadeAlphaMode != 1 && !(int(part.trMaterial.flags.w) & 0x2) && (e.x != 0.0f || e.y != 0.0f || e.z != 0.0f);
+                }
+                // TR effects' preferred forward pixel shaders end "... x 2 + MatEmissive" (x gModulateScale 0.5); TRDiffMapDiffMap*'s read none
+                // (OpenRasa bb497a0; 48 of the 224 shipped non-billboard forward pieces set one). Used by the plain forward draw path
+                // (forwardUv); material-map forward pieces carry theirs in trMaterial.
+                static const bool noForwardEmissive = [] { const char* v = std::getenv("RASA_NOFORWARDEMISSIVE"); return v && *v == '1'; }();   // viewport_test
+                const bool forwardEmissiveEffect = !noForwardEmissive && effect.rfind("tr", 0) == 0 && effect.rfind("trdiffmapdiffmap", 0) != 0;
                 if (part.forwardLit)
                     for (const tr::GeoParameter& gp : piece.parameters) {
+                        if (gp.key == "MatEmissive" && forwardEmissiveEffect) {
+                            const Vec4f e = parseColour(gp.value);
+                            part.forwardUv.emissive = Vec4f{e.x * 0.5f, e.y * 0.5f, e.z * 0.5f, e.w};
+                        }
                         if (gp.key == "DetailTexture" && !water) part.detail = texture(gp.value);
                         if (gp.key == "DetailTexCoord") part.detailSet = std::clamp(std::atoi(gp.value.c_str()), 0, 2);
                         if (gp.key == "MatDiffuse") part.matDiffuseAlpha = parseColour(gp.value).w;
-                        for (int slot = 0; slot < 3; ++slot) {
+                        for (int slot = 0; slot < 3 && !ignoresUvTransforms; ++slot) {
                             if (gp.key != "TexCoordTransform" + std::to_string(slot)) continue;
                             float e[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
                             std::istringstream values(gp.value);
@@ -2209,7 +2725,12 @@ void SceneView::loadModel(const std::string& name, Model& model) {
                     part.aniso = true;
                     AnisoMaterial& m = part.anisoMaterial;
                     m.plain = plainAdditive;
-                    if (plainAdditive && effect.find("hue") != std::string::npos) m.hue = part.materialHue.w > 0.5f ? part.materialHue : Vec4f{0.5f, 0.5f, 0.5f, 1};
+                    if (skyAdditive) m.hue = Vec4f{0, 0, 0, 2};     // rgb x MatDiffuse.rgb
+                    // TRAdditiveAnisoSpecMapDiffMapVertColor (no detail / decal: prop_brann_spotlight's light cones): its ps_1_1 (from
+                    // OpenRasa's tabula_rasa.1.trace, 2026-12-06) writes the colour without alpha - alpha counted once by the SRCALPHA / ONE
+                    // blend, where the DetMapDecMap variant's has it in the colour as well (scene.hlsl anisoAdditive, hue.w 3).
+                    if (aniso && effect.rfind("tradditiveanisospecmapdiffmapvertcolor.", 0) == 0) m.hue = Vec4f{0, 0, 0, 3};
+                    if (plainAdditive && !skyAdditive && effect.find("hue") != std::string::npos) m.hue = part.materialHue.w > 0.5f ? part.materialHue : Vec4f{0.5f, 0.5f, 0.5f, 1};
                     m.diffuse = part.texture;
                     for (const tr::GeoParameter& p : piece.parameters) {
                         if (p.key == "DetailTexture") m.detail = texture(p.value);
@@ -2217,6 +2738,9 @@ void SceneView::loadModel(const std::string& name, Model& model) {
                         if (p.key == "LightTexture") m.light = texture(p.value);
                         if (p.key == "MatSpecular") m.specular = parseColour(p.value);
                         if (p.key == "MatDiffuse") m.diffuseAlpha = parseColour(p.value);
+                        if ((p.key == "DiffuseAddressU" || p.key == "DiffuseAddressV") && p.value == "3") m.clampMask |= 0x1;
+                        if ((p.key == "DetailAddressU" || p.key == "DetailAddressV") && p.value == "3") m.clampMask |= 0x2;
+                        if ((p.key == "DecalAddressU" || p.key == "DecalAddressV") && p.value == "3") m.clampMask |= 0x4;
                         // TexCoordTransform<n>: MATRIX_COLUMNS in vs2x_AnisoDetDec as in the TR shaders (u row e0 e4 e8, v row
                         // e1 e5 e9).
                         for (int slot = 0; slot < 3; ++slot) {
@@ -2233,9 +2757,10 @@ void SceneView::loadModel(const std::string& name, Model& model) {
                 }
                 part.group = piece.swapGroup;
                 // Material animation: the model animation's EFCT tracks whose group is this piece's GPCE group.
-                for (size_t t = 0; t < model.animation.materialTracks.size(); ++t) {
+                for (size_t t = 0; t < model.animation.materialTracks.size() && !ignoresUvTransforms; ++t) {
                     const tr::MaterialTrack& track = model.animation.materialTracks[t];
-                    if (track.group != piece.swapGroup || track.keys.empty()) continue;
+                    // Groups match ignoring case (string ids: utlStringTable::LookupString compares with _stricmp).
+                    if (tr::toLowerAscii(track.group) != tr::toLowerAscii(piece.swapGroup) || track.keys.empty()) continue;
                     if (track.parameter == "TexCoordTransform0") part.uvTrack0 = int(t);
                     if (track.parameter == "TexCoordTransform1") part.uvTrack1 = int(t);
                     if (track.parameter == "TexCoordTransform2") part.uvTrack2 = int(t);
@@ -2279,7 +2804,19 @@ void SceneView::loadModel(const std::string& name, Model& model) {
         for (const tr::ParticleAttachment& a : tr::particleAttachments(geo)) {
             const tr::GeoContactPoint* cp = tr::findContactPoint(geo, a.contactPoint);
             if (!cp) continue;                 // 7 of the shipped references name a point the model lacks
-            model.particles.push_back(Model::ParticleMount{contactPointFrame(geo, *cp), a.file});
+            // The game gives an attached system the BODY's scale, not its bone's (AddParticleToCP -> FUN_00625300
+            // gfxBodyBase::AttachBody, system node scale FUN_00437d20 matTransform::SetScale): the bone chain's scale is
+            // divided out of the frame's rotation columns. vfx_waterfall_*.geo's bone Plane16 (scale 0.04, 0.01, 0.01)
+            // drew Eloh Vale's waterfall spray at about 1 % before.
+            Mat4 frame = contactPointFrame(geo, *cp);
+            const auto unitColumn = [](float& a, float& b, float& c) {
+                const float len = std::sqrt(a * a + b * b + c * c);
+                if (len > 0) a /= len, b /= len, c /= len;
+            };
+            unitColumn(frame.row0.x, frame.row1.x, frame.row2.x);
+            unitColumn(frame.row0.y, frame.row1.y, frame.row2.y);
+            unitColumn(frame.row0.z, frame.row1.z, frame.row2.z);
+            model.particles.push_back(Model::ParticleMount{frame, a.file});
         }
         // Lights on contact points ("lsys" "<cp>,<file>.ltmp"; tabula_rasa.exe FUN_00816bf0 = SceneBody::AddLightToCP):
         // the pairs that directly follow the lsys pair between "beginlight" and "endlight" are set on the light by
@@ -2303,9 +2840,16 @@ void SceneView::loadModel(const std::string& name, Model& model) {
                 const tr::GeoContactPoint* target = tr::findContactPoint(geo, uint32_t(std::strtoul(value.c_str(), nullptr, 10)));
                 if (!target) continue;
                 std::map<std::string, std::string> overrides;
+                Model::LightSource source;
+                source.templateFile = value.substr(comma + 1);
+                for (const auto& kv : target->values)
+                    if (tr::toLowerAscii(kv.key) == "cpname") source.contactPoint = kv.value;
+                if (source.contactPoint.empty()) source.contactPoint = "cp " + std::to_string(target->id);
                 if (k + 1 < cp.values.size() && tr::toLowerAscii(cp.values[k + 1].key) == "beginlight")
-                    for (size_t j = k + 2; j < cp.values.size() && tr::toLowerAscii(cp.values[j].key) != "endlight"; ++j)
+                    for (size_t j = k + 2; j < cp.values.size() && tr::toLowerAscii(cp.values[j].key) != "endlight"; ++j) {
                         overrides[cp.values[j].key] = cp.values[j].value;
+                        source.overrides.emplace_back(cp.values[j].key, cp.values[j].value);
+                    }
                 tr::Bytes data;
                 if (!assets_.tryRead(value.substr(comma + 1), data)) continue;
                 std::vector<tr::PlacedLight> lights;
@@ -2326,6 +2870,7 @@ void SceneView::loadModel(const std::string& name, Model& model) {
                     light.worldOrientation = multiplyQuat(target->rotation, light.localOrientation);
                     model.lights.push_back(light);
                     model.lightBones.push_back(target->bone);
+                    model.lightSources.push_back(source);
                 }
             }
         }
@@ -2465,6 +3010,7 @@ void SceneView::advanceParticles(float dt) {
     }
     if (!showParticles || !showEntities) {
         liveParticles_.clear();
+        skyParticles_.clear();
         liveBeams_.clear();
         for (const Placement& p : placements_) p.particlesStarted = false;
         return;
@@ -2597,7 +3143,8 @@ void SceneView::advanceParticles(float dt) {
             const Model* a = p.stateAccessories[b];
             if (!a || !a->loaded) continue;
             for (size_t m = 0; m < a->particles.size(); ++m)
-                start(particleSystem(a->particles[m].file), multiply(p.world, a->particles[m].local), int(b), m, !previewTimedEffects);
+                start(particleSystem(a->particles[m].file), multiply(stateAccessoryWorld(p.player, a, p.model, p.world), a->particles[m].local), int(b), m,
+                      !previewTimedEffects);
         }
     }
     // Accessory beams (ACBM) of server objects' and map usables' use states: the persistent ones (durationMs 0) whose two ends are on
@@ -2675,6 +3222,45 @@ void SceneView::advanceParticles(float dt) {
             liveParticles_.push_back(std::move(l));
         }
     }
+    // Sky layers' own systems (see SkyParticles): one per psys mount of each drawn sky's layers; the others go.
+    {
+        std::vector<SkyWeight> weights;
+        if (showSkyDome && skyLighting) weights = skyWeights();
+        skyParticles_.erase(std::remove_if(skyParticles_.begin(), skyParticles_.end(), [&](const SkyParticles& sp) {
+                                return std::none_of(weights.begin(), weights.end(), [&](const SkyWeight& w) { return &skies_[w.index].sky == sp.sky; });
+                            }),
+                            skyParticles_.end());
+        for (const SkyWeight& w : weights) {
+            const tr::Sky& sky = skies_[w.index].sky;
+            for (size_t li = 0; li < sky.layers.size(); ++li) {
+                const tr::SkyLayer& layer = sky.layers[li];
+                if (!layer.enabled || layer.geoFilename.empty()) continue;
+                Model* model = objectModelFor(layer.geoFilename);
+                if (!model || !model->loaded || model->particles.empty()) continue;
+                const Mat4 world = skyLayerWorld(layer);
+                for (size_t m = 0; m < model->particles.size(); ++m) {
+                    auto it = std::find_if(skyParticles_.begin(), skyParticles_.end(),
+                                           [&](const SkyParticles& sp) { return sp.sky == &sky && sp.layer == li && sp.mount == m; });
+                    const Mat4 at = multiply(world, model->particles[m].local);
+                    if (it == skyParticles_.end()) {
+                        const tr::ParticleSystem* system = particleSystem(model->particles[m].file);
+                        if (!system) continue;
+                        SkyParticles sp;
+                        sp.sky = &sky;
+                        sp.layer = li;
+                        sp.mount = m;
+                        sp.instance = std::make_unique<ParticleInstance>(*system, at, uint32_t(w.index * 4099u + li * 7919u + m * 104729u + 3u));
+                        sp.instance->setGeoPoints(geoPointSource());
+                        skyParticles_.push_back(std::move(sp));
+                    } else {
+                        it->instance->setWorld(at);
+                    }
+                }
+            }
+        }
+        if (animate)
+            for (SkyParticles& sp : skyParticles_) sp.instance->update(std::clamp(dt, 0.0f, 1.0f));
+    }
     // The ParticleSystemManager's frame (FUN_007d8d90 -> FUN_00867700 per system): budgets of 100 steps a frame for systems with a finite
     // duration and 50 for endless ones (flag 0x40000, set by SceneParticle::Load FUN_00866fc0 when the system's duration + 0x1a8 is
     // 100000; counters DAT_00d44ad8 / DAT_00d44adc). A system whose body was drawn (SceneBody + 0x5c =
@@ -2716,7 +3302,7 @@ std::vector<Mat4> SceneView::animatedPieceMatrices(const Model& model, float tim
     std::vector<Mat4> matrices;
     if (!model.animated || model.animation.duration <= 0.0f) return matrices;
     // Looping is assumed (the object animation's playback mode is not decoded); the phase is the editor's clock.
-    const float t = std::fmod(std::max(time, 0.0f), model.animation.duration);
+    const float t = (model.multiAnimation ? std::max(time, 0.0f) : std::fmod(std::max(time, 0.0f), model.animation.duration));
     const std::vector<Mat4> skin = skinMatrices(model.skeleton, model.animation, t, nullptr, nullptr, &model.boneTracks);
     matrices.resize(skin.size());
     for (size_t k = 0; k < skin.size() && k < model.restInverse.size(); ++k) matrices[k] = multiply(skin[k], model.restInverse[k]);
@@ -2724,10 +3310,50 @@ std::vector<Mat4> SceneView::animatedPieceMatrices(const Model& model, float tim
 }
 
 bool SceneView::animatedUvTransforms(const Model& model, const ModelPiece& piece, float time, UvTransforms& out) const {
+    // A posed model drawn with an idle / state pick: that animation's material tracks (EFCT, effUVAnimTarget: the pieces whose group
+    // matches, ignoring case) at the pick's time. A slot the pick has no track for keeps the material's stored transform (UNVERIFIED: what
+    // the engine leaves in a target when the animation driving it changes is not traced).
+    // RASA_NOIDLEMATERIAL=1 (viewport_test): the model's own first animation's tracks, as before 2026-11-04.
+    static const bool noIdleMaterial = std::getenv("RASA_NOIDLEMATERIAL") != nullptr;
+    const auto pick = noIdleMaterial ? idleMaterial_.end() : idleMaterial_.find(&model);
+    if (pick != idleMaterial_.end() && pick->second.first) {
+        if (!(piece.aniso || piece.refract || piece.trMaterial.active || piece.waterShader || piece.forwardLit)) return false;
+        bool any = false;
+        // The model's embedded animations merged after the first (a map usable's "%state;embedded" model): they keep playing beside the
+        // pick on the light clock - the AnimationBlender runs every animation it holds; the pick's tracks below win where both drive one.
+        if (model.multiAnimation && model.animation.duration > 0.0f) {
+            auto embedded = [&](int track, Vec4f& u, Vec4f& v) {
+                if (track < 0 || size_t(track) < model.firstMaterialTracks) return;
+                tr::Vec3 ru, rv;
+                tr::materialKeyTransform(tr::sampleMaterialTrack(model.animation.materialTracks[size_t(track)], std::max(time, 0.0f)), ru, rv);
+                u = Vec4f{ru.x, ru.y, ru.z, 0};
+                v = Vec4f{rv.x, rv.y, rv.z, 0};
+                any = true;
+            };
+            embedded(piece.uvTrack0, out.u0, out.v0);
+            embedded(piece.uvTrack1, out.u1, out.v1);
+            embedded(piece.uvTrack2, out.u2, out.v2);
+            embedded(piece.uvTrack3, out.u3, out.v3);
+        }
+        const std::string group = tr::toLowerAscii(piece.group);
+        for (const tr::MaterialTrack& track : pick->second.first->materialTracks) {
+            if (track.keys.empty() || track.parameter.rfind("TexCoordTransform", 0) != 0 || tr::toLowerAscii(track.group) != group) continue;
+            const int slot = std::atoi(track.parameter.c_str() + 17);
+            if (slot < 0 || slot > 3) continue;
+            tr::Vec3 ru, rv;
+            tr::materialKeyTransform(tr::sampleMaterialTrack(track, pick->second.second), ru, rv);
+            Vec4f& u = slot == 0 ? out.u0 : slot == 1 ? out.u1 : slot == 2 ? out.u2 : out.u3;
+            Vec4f& v = slot == 0 ? out.v0 : slot == 1 ? out.v1 : slot == 2 ? out.v2 : out.v3;
+            u = Vec4f{ru.x, ru.y, ru.z, 0};
+            v = Vec4f{rv.x, rv.y, rv.z, 0};
+            any = true;
+        }
+        return any;
+    }
     if (!model.materialAnimated || model.animation.duration <= 0.0f) return false;
     if (piece.uvTrack0 < 0 && piece.uvTrack1 < 0 && piece.uvTrack2 < 0 && piece.uvTrack3 < 0) return false;
     // Same clock and loop as the bone animation (the controller wraps by the animation's length).
-    const float t = std::fmod(std::max(time, 0.0f), model.animation.duration);
+    const float t = (model.multiAnimation ? std::max(time, 0.0f) : std::fmod(std::max(time, 0.0f), model.animation.duration));
     auto apply = [&](int track, Vec4f& u, Vec4f& v) {
         if (track < 0) return;
         tr::Vec3 ru, rv;
@@ -2745,7 +3371,7 @@ bool SceneView::animatedUvTransforms(const Model& model, const ModelPiece& piece
 const std::vector<Mat4>& SceneView::currentSkin(const Model& model) const {
     if (model.animation.duration <= 0.0f || model.skeleton.bones.empty()) return model.restSkin;
     if (model.frameSkinTime != lightTime) {          // recomputed only while the clock runs
-        const float t = std::fmod(std::max(lightTime, 0.0f), model.animation.duration);
+        const float t = (model.multiAnimation ? std::max(lightTime, 0.0f) : std::fmod(std::max(lightTime, 0.0f), model.animation.duration));
         model.frameSkin = skinMatrices(model.skeleton, model.animation, t, nullptr, nullptr, &model.boneTracks);
         model.frameSkinTime = lightTime;
     }
@@ -2778,11 +3404,14 @@ void SceneView::setPieceSkin(const ModelPiece& piece) {
     // Foliage sway (TRDiffMapVertColorWave) applies to this piece's draws until the skin is cleared (SkinScope / clearSkin).
     // viewport_test RASA_SWAYSCALE=<k>: the amplitude x k (a diagnostic to make the centimetre sway visible).
     static const float swayScale = [] { const char* v = std::getenv("RASA_SWAYSCALE"); return v && *v ? float(std::atof(v)) : 1.0f; }();
+    // Clutter: its container's values replace the material's (TribbleGeoContainer::Submit; 0 / 0 when the entry is not Swaying).
+    const float swayRate = clutterSwayActive_ ? clutterSwayRate_ : piece.swayRate;
+    const float swayAmplitude = clutterSwayActive_ ? clutterSwayAmplitude_ : piece.swayAmplitude;
     struct SwayOnExit {                 // set after the skin: clearSkin() below resets the sway too
         Renderer& renderer;
         Vec4f sway;
         ~SwayOnExit() { renderer.setSway(sway); }
-    } swayOnExit{*renderer_, piece.sway && showTextures ? Vec4f{piece.swayRate, piece.swayAmplitude * swayScale, lightTime, 1.0f} : Vec4f{0, 0, 0, 0}};
+    } swayOnExit{*renderer_, piece.sway && showTextures ? Vec4f{swayRate, swayAmplitude * swayScale, lightTime, 1.0f} : Vec4f{0, 0, 0, 0}};
     if (!piece.skinBuffer || !piece.skinOwner) {
         renderer_->clearSkin();
         return;
@@ -2841,7 +3470,7 @@ std::vector<SceneView::ServerBody> SceneView::serverBodies(const ServerPlacement
     std::vector<ServerBody> bodies;
     if (s.model && s.model->loaded) bodies.push_back(ServerBody{s.model, s.world});
     for (const Model* accessory : s.accessories)
-        if (accessory && accessory->loaded) bodies.push_back(ServerBody{accessory, s.world});
+        if (accessory && accessory->loaded) bodies.push_back(ServerBody{accessory, stateAccessoryWorld(s.player, accessory, s.model, s.world)});
     for (const ServerPlacement::BodyAccessory& a : s.bodyAccessories) {
         Mat4 world;
         if (bodyAccessoryWorld(s, a, posedBones, world)) bodies.push_back(ServerBody{a.model, world});
@@ -2932,6 +3561,7 @@ std::vector<std::string> SceneView::debugServerPose(float x, float z) {
     const ServerPlacement& s = serverPlacements_[best];
     const bool posed = poseIdle(s);
     skinOverride_.clear();
+    idleMaterial_.clear();
     char line[200];
     std::snprintf(line, sizeof line, "pose: placement %zu at %.2f %.2f %.2f, posed %d, animation %s, t %.3f", best, s.position.x, s.position.y,
                   s.position.z, int(posed), s.idle.current >= 0 ? s.idles[size_t(s.idle.current)].name.c_str() : "-", lightTime - s.idle.start);
@@ -3002,8 +3632,20 @@ void SceneView::queueBillboards(const Model& model, const Mat4& placementWorld, 
             const tr::GeoVertex& gv = bb.vertices[index];
             const tr::Vec3 centre = transformPoint(world, gv.position1);
             const tr::Vec3 toCamera = normalized(subtract(camera_.position, centre));
-            const tr::Vec3 up = normalized(cross(toCamera, right));
-            const tr::Vec3 p = add(add(add(centre, scaled(right, gv.position.x)), scaled(toCamera, gv.position.y)), scaled(up, -gv.position.z));
+            tr::Vec3 p;
+            if (bb.cylindrical) {
+                // TRCylBillboard (technique CylBill: vsCylBillboardDirHemiPnt[0] in TRBillboardSP_2.shc + psBillboardDefault, CULLMODE
+                // NONE, FOGENABLE 0; disassembled 2026-11-04): h = the horizontal direction to the camera, normalised; the corner =
+                // centre + offset.x (-h.z, 0, h.x) - offset.y h + offset.z (0, 1, 0) - upright, turning about the world vertical only.
+                // Lighting as the spherical ones (the same oD0 code).
+                const float hl = std::sqrt(toCamera.x * toCamera.x + toCamera.z * toCamera.z);
+                const tr::Vec3 hz = hl > 1e-6f ? tr::Vec3{toCamera.x / hl, 0.0f, toCamera.z / hl} : tr::Vec3{0.0f, 0.0f, 1.0f};
+                p = add(add(add(centre, scaled(tr::Vec3{-hz.z, 0.0f, hz.x}, gv.position.x)), scaled(hz, -gv.position.y)),
+                        tr::Vec3{0.0f, gv.position.z, 0.0f});
+            } else {
+                const tr::Vec3 up = normalized(cross(toCamera, right));
+                p = add(add(add(centre, scaled(right, gv.position.x)), scaled(toCamera, gv.position.y)), scaled(up, -gv.position.z));
+            }
             const tr::Vec3& n = gv.normal;
             const float facing = std::clamp(dot(n, normalized(light.forwardTowards)), 0.0f, 1.0f);
             const float h = (n.y + 1.0f) * 0.5f;
@@ -3030,39 +3672,73 @@ void SceneView::queueBillboards(const Model& model, const Mat4& placementWorld, 
 // GeoFilename model (FUN_00531910 -> FUN_005daf60, FUN_00822f30 copies the layer data in) drawn in the Sky phase (TRasa::SkyPhase,
 // FUN_0087fa90: Sky.fx - SRCALPHA / INVSRCALPHA, no depth writes, alpha test > 1/255, no fog, stencil EQUAL 255, i.e. only the
 // background). Per frame (FUN_008223b0 -> FUN_00885af0, time = fraction of the day): rotation = RotsPerDay turns about the
-// normalised RotationAxis combined with the initial yaw / pitch / roll (the editor uses the same rotation as its layer lights,
-// tr::skyLayerDirection, whose roll sign was fitted to the game's sun); position = the given position (taken as the camera's -
+// normalised RotationAxis in the layer's own frame, then YawPitchRoll(InitialYaw, InitialPitch, InitialRoll) (read in the assembly
+// 2026-11-01; the same rotation as its layer lights, tr::skyLayerDirection); position = the given position (taken as the camera's -
 // the argument comes through a virtual call, NOT traced; the layer models are 0.2 to 100 m across, scale 1) + the offset keys
 // (FUN_00885f90). Colour (FUN_00886000): MatDiffuse = (2 x (base + key.rgb) [x 2 x the fog colour with UseFogColor], key.a) and
 // MatEmissive = (1, 1, 1, 1), both through the parameter setter that multiplies Diffuse / Emissive semantics by gModulateScale
 // 0.5 (FUN_0057ea60 -> FUN_005bd040); base = DiffuseColor (FUN_00823470) - and the engine adds the GREEN base to blue too (reads
 // + 0x68 twice), so the moon's (0.5, 0.5, 0) base is grey. Pieces: TREmissive* (psNormal: texture x vertex colour x
 // MatDiffuse.rgb x 4 + (MatEmissive - 0.5) x 2, opaque - the material's AlphaBlendEnable is false) and TRAdditive* (sun, moon,
-// stars, sunset: their own additive shaders with MatDiffuse.a = the key alpha). Not drawn: other effects (e.g. the
-// TRDiffMapVertColor fog ring of sky_concordia_fog_ring.geo), cloud textures (CloudTexture1 / 2 are empty in every shipped
-// sky), the detail / decal layers of TREmissiveDiffMapDetMapDecMapVertColor, and the transition fade between skies.
+// stars, sunset: their own additive shaders with MatDiffuse.a = the key alpha). Other effects draw with their forward
+// technique (the Sky phase is a legacy subphase and holds every piece of the layer's body - see the branch in queueSkyLayers). Not
+// drawn: cloud textures (CloudTexture1 / 2 are empty in every shipped sky).
 void SceneView::queueSky() {
     if (!showSkyDome || !skyLighting) return;
     for (const SkyWeight& w : skyWeights()) queueSkyLayers(skies_[w.index].sky, w.weight);
 }
 
+// A sky layer body's node (SkyLayer::Update): the layer's basis vectors through the same rotation as its lights, at the camera position
+// plus the offset keys.
+Mat4 SceneView::skyLayerWorld(const tr::SkyLayer& layer) const {
+    const float t = timeOfDay;
+    const tr::Vec3 ex = tr::skyLayerDirection(layer, tr::Vec3{1, 0, 0}, t, skyDay);
+    const tr::Vec3 ey = tr::skyLayerDirection(layer, tr::Vec3{0, 1, 0}, t, skyDay);
+    const tr::Vec3 ez = tr::skyLayerDirection(layer, tr::Vec3{0, 0, 1}, t, skyDay);
+    const tr::Vec3 offset = tr::sampleLayerOffset(layer, t);
+    Mat4 world = identityMatrix();
+    world.row0 = Vec4f{ex.x, ey.x, ez.x, camera_.position.x + offset.x};
+    world.row1 = Vec4f{ex.y, ey.y, ez.y, camera_.position.y + offset.y};
+    world.row2 = Vec4f{ex.z, ey.z, ez.z, camera_.position.z + offset.z};
+    return world;
+}
+
 // One sky's layer models; `fade` scales the layers' alpha (a sky change cross-fades, see skyTransitions).
+// A sky layer body's own particle systems: GraphicsUtil::SetPhase(body, "Sky", true) (2007 0x0086db20) puts the systems connected to
+// the layer's body in the Sky phase too, so they draw with that layer, just before its pieces (seen in tabula_rasa.17.trace).
+// Groups by the engine's ZBias sort key, as the other particle systems.
+void SceneView::queueSkyLayerParticles(const tr::Sky& sky, size_t layer) {
+    if (!showEntities || !showParticles) return;
+    const tr::Vec3 right = camera_.right(), up = camera_.up();
+    for (const SkyParticles& sp : skyParticles_) {
+        if (sp.sky != &sky || sp.layer != layer) continue;
+        const tr::ParticleSystem& system = sp.instance->system();
+        std::vector<std::pair<float, size_t>> order;
+        for (size_t g = 0; g < system.groups.size(); ++g) order.emplace_back(-float(system.groups[g].zBias), g);
+        std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (const auto& [key, g] : order) {
+            particleScratch_.clear();
+            sp.instance->buildQuads(g, right, up, particleScratch_);
+            if (particleScratch_.empty()) continue;
+            const tr::ParticleGroup& group = system.groups[g];
+            renderer_->drawParticles(particleScratch_, showTextures && !group.texture.empty() ? texture(group.texture) : nullptr,
+                                     tr::particleBlendType(group), true, true);
+        }
+    }
+}
+
 void SceneView::queueSkyLayers(const tr::Sky& sky, float fade) {
     const float t = timeOfDay;
     const tr::Vec3 fog{frameLighting_.fogColour.x, frameLighting_.fogColour.y, frameLighting_.fogColour.z};
-    for (const tr::SkyLayer& layer : sky.layers) {
+    for (size_t layerIndex = 0; layerIndex < sky.layers.size(); ++layerIndex) {
+        const tr::SkyLayer& layer = sky.layers[layerIndex];
         if (!layer.enabled || layer.geoFilename.empty()) continue;
         Model* model = objectModelFor(layer.geoFilename);
         if (!model || !model->loaded) continue;
-        // Rotation: the layer's basis vectors through the same rotation as its lights.
-        const tr::Vec3 ex = tr::skyLayerDirection(layer, tr::Vec3{1, 0, 0}, t, skyDay);
-        const tr::Vec3 ey = tr::skyLayerDirection(layer, tr::Vec3{0, 1, 0}, t, skyDay);
-        const tr::Vec3 ez = tr::skyLayerDirection(layer, tr::Vec3{0, 0, 1}, t, skyDay);
-        const tr::Vec3 offset = tr::sampleLayerOffset(layer, t);
-        Mat4 world = identityMatrix();
-        world.row0 = Vec4f{ex.x, ey.x, ez.x, camera_.position.x + offset.x};
-        world.row1 = Vec4f{ex.y, ey.y, ez.y, camera_.position.y + offset.y};
-        world.row2 = Vec4f{ex.z, ey.z, ez.z, camera_.position.z + offset.z};
+        // The layer body's own particle systems draw before its pieces (tabula_rasa.17.trace, Ligo Crucible at 09:00: the Arieki sun's
+        // ejecta and corona smoke after the sun matte and before the sun's additive quad, which brightens them).
+        queueSkyLayerParticles(sky, layerIndex);
+        const Mat4 world = skyLayerWorld(layer);
         const tr::SkyColourKey key = tr::sampleLayerColour(layer, t);
         // MatDiffuse as the shader sees it (x gModulateScale 0.5): (base + key) [x 2 fog]; blue takes the green base (engine).
         tr::Vec3 diffuse{layer.baseColour.x + key.colour.x, layer.baseColour.y + key.colour.y, layer.baseColour.y + key.colour.z};
@@ -3079,10 +3755,12 @@ void SceneView::queueSkyLayers(const tr::Sky& sky, float fade) {
             } skinScope{*renderer_};
             setPieceSkin(piece);
             if (piece.skyEmissive && !piece.additive) {
-                renderer_->drawSkyEmissive(piece.mesh, pieceWorld, emissiveTint, showTextures ? piece.texture : nullptr, !piece.twoSided);
+                renderer_->drawSkyEmissive(piece.mesh, pieceWorld, emissiveTint, showTextures ? piece.texture : nullptr, !piece.twoSided,
+                                           showTextures ? piece.skyDetail : nullptr, showTextures ? piece.skyDecal : nullptr, piece.emissiveClamp);
             } else if (piece.aniso && showTextures && showEffects) {
                 AnisoMaterial m = piece.anisoMaterial;
-                m.diffuseAlpha.w = key.alpha * fade;     // MatDiffuse.a = the key alpha (gModulateScale leaves alpha alone)
+                m.diffuseAlpha.w = key.alpha * fade;
+                if (m.hue.w > 1.5) m.diffuseAlpha = Vec4f{diffuse.x, diffuse.y, diffuse.z, key.alpha * fade};   // the layer's MatDiffuse     // MatDiffuse.a = the key alpha (gModulateScale leaves alpha alone)
                 m.normalMatrix = anisoNormalMatrix(model, piece, world, pieceWorld);
                 UvTransforms uv{m.transform0u, m.transform0v, m.transform1u, m.transform1v, m.transform2u, m.transform2v};
                 if (animatedUvTransforms(*model, piece, lightTime, uv)) {
@@ -3090,6 +3768,44 @@ void SceneView::queueSkyLayers(const tr::Sky& sky, float fade) {
                     m.transform2u = uv.u2; m.transform2v = uv.v2;
                 }
                 renderer_->drawAnisoAdditive(piece.mesh, pieceWorld, m, !piece.twoSided, true);
+            } else if (!piece.additive && !piece.noForwardTechnique && showTextures) {
+                // Every other piece (2026-11-04): SkyLayer's constructor puts the whole body into the Sky phase (GraphicsUtil::SetPhase(body,
+                // "Sky", true)), a legacy - forward - subphase, so the piece draws with its forward (RenderMode 0) technique when it has one
+                // (gfxDisplayList::AddPieceInstance), lit by the forward lights, without fog; the layer's colours apply: MatDiffuse =
+                // (diffuse above, key alpha), MatEmissive = 1 x gModulateScale 0.5. E.g. the fog ring of sky_concordia_fog_ring.geo
+                // (TRDiffMapVertColor: psNormal adds MatEmissive; alpha 2 x diffuse.a x vertex.a x MatDiffuse.a) and the Mires mothership's
+                // PalDiffNormalGlossEnvGlowHue hull. (A capture of the _tranz sky could not show the ring's draw either way: no layer but the
+                // dome could be found in it by vertex or triangle count.)
+                const float alpha = key.alpha * fade;
+                if (piece.noMapKind != 0) {
+                    const float k = piece.noMapKind == 1 ? 1.0f : 2.0f;
+                    TrMaterial m;
+                    m.active = true;
+                    m.specular = Vec4f{piece.noMapAmbient.x * k, piece.noMapAmbient.y * k, piece.noMapAmbient.z * k, 0};
+                    m.emissive = Vec4f{0.5f * k, 0.5f * k, 0.5f * k, 0};
+                    renderer_->setNextSky();
+                    renderer_->drawFadingForward(piece.mesh, pieceWorld, Vec4f{diffuse.x * k, diffuse.y * k, diffuse.z * k, alpha}, nullptr, m,
+                                                 !piece.twoSided, 7);
+                } else if (piece.trMaterial.active && piece.fadeAlphaMode >= 2 && piece.fadeAlphaMode <= 5 && materialMaps) {
+                    TrMaterial trm = piece.trMaterial;
+                    UvTransforms uv{trm.transform0u, trm.transform0v, trm.transform1u, trm.transform1v, trm.transform2u, trm.transform2v};
+                    if (animatedUvTransforms(*model, piece, lightTime, uv)) {
+                        trm.transform0u = uv.u0; trm.transform0v = uv.v0; trm.transform1u = uv.u1; trm.transform1v = uv.v1;
+                        trm.transform2u = uv.u2; trm.transform2v = uv.v2;
+                    }
+                    const bool addsEmissive = !(int(trm.flags.w) & 0x2);
+                    if (addsEmissive) trm.emissive = Vec4f{0.5f, 0.5f, 0.5f, 1.0f};
+                    renderer_->setNextSky();
+                    renderer_->drawFadingForward(piece.mesh, pieceWorld, Vec4f{piece.colourScale, piece.colourScale, piece.colourScale, alpha},
+                                                 piece.texture, trm, !piece.twoSided, piece.fadeAlphaMode,
+                                                 piece.alphaTest ? std::fabs(piece.alphaReference) : 0.0f, addsEmissive);
+                } else if (piece.palFading && materialMaps) {
+                    renderer_->setNextSky();
+                    renderer_->setNextFading(6);
+                    renderer_->draw(piece.mesh, pieceWorld, Vec4f{piece.colourScale, piece.colourScale, piece.colourScale, alpha}, true, piece.texture,
+                                    piece.alphaTest, piece.materialHue, piece.glow, piece.twoSided, piece.alphaReference, piece.normalMap, piece.glossMap,
+                                    piece.environment, nullptr, piece.hairCutout, piece.palDecal);
+                }
             }
         }
     }
@@ -3098,6 +3814,25 @@ void SceneView::queueSkyLayers(const tr::Sky& sky, float fade) {
 // ------------------------------------------------------------------------------------------
 // Creature idles
 // ------------------------------------------------------------------------------------------
+const tr::EffectInfo& SceneView::effectInfo(const std::string& effectName) {
+    const std::string key = tr::toLowerAscii(effectName);
+    std::lock_guard<std::mutex> lock(effectInfoMutex_);
+    auto found = effectInfos_.find(key);
+    if (found == effectInfos_.end()) {
+        auto info = std::make_unique<tr::EffectInfo>();
+        const std::string file = key.empty() ? std::string() : tr::compiledEffectName(key, [&](const std::string& n) { return assets_.exists(n); });
+        if (!file.empty()) {
+            try {
+                *info = tr::readEffectInfo(assets_.read(file));
+            } catch (const std::exception& e) {
+                SDL_Log("effect %s: %s", file.c_str(), e.what());
+            }
+        }
+        found = effectInfos_.emplace(key, std::move(info)).first;
+    }
+    return *found->second;
+}
+
 const tr::Animation* SceneView::idleAnimation(const std::string& name) {
     auto found = idleAnimations_.find(name);
     if (found == idleAnimations_.end()) {
@@ -3390,8 +4125,12 @@ bool SceneView::poseSequenceAt(const Model& base, const std::vector<AvatarDraw>&
     }
     idlePosed_ = q.posed;
     skinOverride_[&base] = renderer_->addBones(q.baseSkin);
+    idleMaterial_[&base] = {animation, t};
     for (const auto& p : q.partSkins)
-        if (!skinOverride_.count(p.first)) skinOverride_[p.first] = renderer_->addBones(p.second);
+        if (!skinOverride_.count(p.first)) {
+            skinOverride_[p.first] = renderer_->addBones(p.second);
+            idleMaterial_[p.first] = {animation, t};
+        }
     return true;
 }
 
@@ -3471,7 +4210,7 @@ void SceneView::addPackageEffects(const std::string& package, Model* body, int d
         // Animate opacity (AOPC) on the body itself; a nested package's would fade its accessory (not drawn faded here).
         if (!body)
             for (const tr::SfxOpacity& o : p.opacities)
-                if (o.target == 0) {
+                if (o.target == 0 && o.unknown10 == 0) {   // with an accessory selector it fades that accessory alone (not drawn faded)
                     effects.opacities.push_back(o);
                     effects.opacities.back().marker = markerOf(o.marker);
                 }
@@ -3488,33 +4227,26 @@ void SceneView::addPackageEffects(const std::string& package, Model* body, int d
             e.eventIndex = effects.beams.size();
             effects.beams.push_back(e);
         }
-        // Particles towards (PFXT) from the body to itself (27 of the 199 shipped; the others aim at an attacker / victim, which the
-        // editor does not model): played as a particle attach whose frame faces the target point.
-        for (const tr::SfxParticleTowards& t : p.towards) {
-            if (t.sourceTarget != 0 || t.targetTarget != 0) continue;
-            StateParticle e;
-            e.body = body;
-            e.event.version = t.version;
-            e.event.marker = t.marker;
-            e.event.file = t.file;
-            e.event.contactPoint = t.sourceContactPoint;
-            e.marker = markerOf(t.marker);
-            e.towards = true;
-            e.towardsContactPoint = t.targetContactPoint;
-            e.eventIndex = effects.particles.size();
-            effects.particles.push_back(e);
-        }
+        // Particles towards (PFXT) make one system per TARGET of the event's mode (retail trigger, read 2026-11-01: GetEventInstance
+        // sub-mode 2 pairs the package's body with each target; none without targets - mode 0 included). The editor's packages carry no
+        // targets, so PFXT draws nothing here, as in the game for an object's state package.
         for (tr::SfxTimer t : p.timers) {
             t.marker = markerOf(t.marker);
             effects.timers.push_back(t);
         }
         for (uint32_t m : p.stops) effects.stops.push_back(markerOf(m));
-        // Accessories are drawn at the placement (their own attachment fields are not decoded).
+        // Accessories (TRasa::SfxAccessoryProduct, 2007 build 0x007745b0 - see OpenRasa): phase 0 the event's animation once, phase 1
+        // the loop animation until the package stops, phase 2 the end one. The editor's state packages are long-running states, so the
+        // loop phase is shown when there is one, else the first (UNVERIFIED for one-shot accessories: the game removes them after one
+        // play). Hung on the connection point the event names (stateAccessoryWorld).
         for (const tr::SfxAccessory& a : p.accessories) {
-            Model* accessory = a.mesh.empty() ? nullptr : objectModelFor(a.mesh, a.animation);
+            Model* accessory = a.mesh.empty() ? nullptr : objectModelFor(a.mesh, !a.loopAnimation.empty() ? a.loopAnimation : a.animation);
             if (accessory) {
                 effects.accessories.push_back(accessory);
                 effects.accessoryMarkers.push_back(markerOf(a.marker));
+                effects.accessoryContactPoints.push_back(a.contactPoint);
+                effects.accessoryBodies.push_back(body);
+                effects.accessoryBodyScale.push_back(a.bodyScale ? 1 : 0);
             }
             if (!a.package.empty()) addPackageEffects(a.package, accessory ? accessory : body, depth + 1, effects, markerOf(a.marker));
         }
@@ -3575,10 +4307,13 @@ void SceneView::updateClutterCells() {
             for (const tr::TribbleInstance& instance : tr::placeTribbleCell(t, map_.textureLayers, map_.tribbleSets, index)) {
                 auto found = groupOf.find(instance.container);           // one group per container (mesh)
                 if (found == groupOf.end()) {
-                    const tr::TribbleModel& model = map_.tribbleSets[instance.set].models[instance.model];
+                    const tr::TribbleLayer& model = map_.tribbleSets[instance.set].tribbleVec[instance.model];
                     ClutterGroup group;
-                    group.model = modelFor(model.model);
-                    group.drawDistance = instance.containerDrawDistance;
+                    group.model = modelFor(model.geoName);
+                    group.drawDistance = instance.containerFadeDistance;
+                    group.swayRate = instance.containerSwayRate;
+                    group.swayAmplitude = instance.containerSwayAmplitude;
+                    group.castsShadows = instance.containerCastsShadows;
                     const uint32_t key = instance.container;
                     found = groupOf.emplace(key, cell.groups.size()).first;
                     cell.groups.push_back(std::move(group));
@@ -3738,7 +4473,7 @@ const SceneView::CollisionMesh* SceneView::collisionFor(const Model* model, size
 
 void SceneView::setNavMeshFile(const std::string& path) {
     for (NavTileMesh& t : navTiles_)
-        for (GpuMesh* m : {&t.ground, &t.underground, &t.edges, &t.outerEdges}) renderer_->destroyMesh(*m);
+        for (GpuMesh* m : {&t.ground, &t.underground, &t.edges, &t.outerEdges, &t.links}) renderer_->destroyMesh(*m);
     navTiles_.clear();
     navMeshPath_ = path;
     navMeshLoaded_ = false;
@@ -3764,11 +4499,14 @@ void SceneView::loadNavMesh() {
     char text[160];
     std::snprintf(text, sizeof text, "%zu tiles, %zu polygons, %zu triangles", mesh.tiles.size(), mesh.polyCount(), triangles);
     navMeshStatus_ = navMeshPath_ + ": " + text;
+    size_t links = 0;
+    for (const tr::NavTile& t : mesh.tiles) links += t.offMeshConnections.size();
+    if (links) navMeshStatus_ += ", " + std::to_string(links) + (links == 1 ? " link" : " links");
 }
 
 void SceneView::setBuiltNavMesh(const tr::NavMesh* mesh) {
     for (NavTileMesh& t : builtNavTiles_)
-        for (GpuMesh* m : {&t.ground, &t.underground, &t.edges, &t.outerEdges}) renderer_->destroyMesh(*m);
+        for (GpuMesh* m : {&t.ground, &t.underground, &t.edges, &t.outerEdges, &t.links}) renderer_->destroyMesh(*m);
     builtNavTiles_.clear();
     if (mesh) makeNavTileMeshes(*mesh, builtNavTiles_);
 }
@@ -3840,6 +4578,29 @@ size_t SceneView::makeNavTileMeshes(const tr::NavMesh& mesh, std::vector<NavTile
         t.centre = tr::Vec3{(tile.bounds.min.x + tile.bounds.max.x) * 0.5f, (tile.bounds.min.y + tile.bounds.max.y) * 0.5f,
                             (tile.bounds.min.z + tile.bounds.max.z) * 0.5f};
         t.radius = length(subtract(tile.bounds.max, t.centre));
+        // Off-mesh links (Rasa.NavMesh's MapNavFixes): an arc from end to end and a ring of the link's radius at each.
+        std::vector<MeshVertex> linkVerts;
+        std::vector<uint32_t> linkIdx;
+        for (const tr::NavOffMeshConnection& c : tile.offMeshConnections) {
+            const tr::Vec3 d = subtract(c.end, c.start);
+            const float span = length(d);
+            auto polyline = [&](int segments, const std::function<tr::Vec3(float)>& at) {
+                for (int k = 0; k <= segments; ++k) {
+                    if (k > 0) linkIdx.insert(linkIdx.end(), {uint32_t(linkVerts.size()) - 1, uint32_t(linkVerts.size())});
+                    linkVerts.push_back(vertex(at(float(k) / float(segments))));
+                }
+            };
+            polyline(16, [&](float s) {
+                return tr::Vec3{c.start.x + d.x * s, c.start.y + d.y * s + 4 * s * (1 - s) * std::max(0.6f, span * 0.25f), c.start.z + d.z * s};
+            });
+            for (const tr::Vec3& e : {c.start, c.end})
+                polyline(24, [&](float s) {
+                    const float a = s * 6.2831853f;
+                    return tr::Vec3{e.x + std::cos(a) * c.radius, e.y + 0.05f, e.z + std::sin(a) * c.radius};
+                });
+            t.radius = std::max(t.radius, length(subtract(c.end, t.centre)) + span);
+        }
+        if (!linkIdx.empty()) t.links = renderer_->createMesh(linkVerts, linkIdx, true);
         if (!groundIdx.empty()) t.ground = renderer_->createMesh(groundVerts, groundIdx, false);
         if (!undergroundIdx.empty()) t.underground = renderer_->createMesh(undergroundVerts, undergroundIdx, false);
         if (!edgeIdx.empty()) t.edges = renderer_->createMesh(lineVerts, edgeIdx, true);
@@ -3863,6 +4624,7 @@ void SceneView::drawNavTiles(const std::vector<NavTileMesh>& tiles, const Vec4f&
         if (t.underground.indexCount) renderer_->drawAdditive(t.underground, identity, scaledColour(underground, 0.18f), nullptr, false, nullptr, 0, true);
         if (t.edges.indexCount) renderer_->draw(t.edges, identity, scaledColour(ground, 0.55f), false);
         if (t.outerEdges.indexCount) renderer_->draw(t.outerEdges, identity, ground, false);
+        if (t.links.indexCount) renderer_->draw(t.links, identity, markerColour::navMeshLink, false);
     }
 }
 
@@ -3910,6 +4672,27 @@ void SceneView::queueDraws(const Selection& selection) {
         }
         return true;
     };
+    // Each map entity's culling shape once its model has loaded, again when the bodies attached to it change (updateCullingShape): the
+    // game marks a body's shape dirty only on AttachBody / DetachBody (and piece / skeleton changes; gfxBodyBase + 4, every writer in the
+    // 2007 build) - a particle system, a light or an accessory coming or going - so here a change in how many there are of each.
+    if (modelBounds) {
+        std::vector<uint32_t> children(placements_.size(), 0);
+        for (const LiveParticles& l : liveParticles_)
+            if (!l.server && l.placement < children.size()) ++children[l.placement];
+        for (size_t k = 0; k < placements_.size() && k < map_.map.entities.size(); ++k) {
+            const Placement& p = placements_[k];
+            if (!p.model || !p.model->loaded) continue;
+            if (showStateEffects && p.useState >= 0 && !p.neverDrawn) {
+                tr::PlacedLight light;
+                for (const StateLight& sl : p.stateLights)
+                    if (stateLightWorld(sl, p.model, p.world, light)) children[k] += 1000;
+                for (const Model* a : p.stateAccessories)
+                    if (a && a->loaded) children[k] += 1000000;
+            }
+            if (p.cullShapeReady && p.cullShapeSystems == children[k]) continue;
+            updateCullingShape(k, children[k]);
+        }
+    }
     const auto terrainStart = std::chrono::steady_clock::now();
     if (showTerrain && !terrainChunks_.empty()) queueTerrain(visible);
     queueTerrainMs_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - terrainStart).count();
@@ -3938,6 +4721,8 @@ void SceneView::queueDraws(const Selection& selection) {
         }
         return m;
     };
+    // RASA_NOFORWARDMAPS=1 (viewport_test): Translucent / Additive-phase pieces without their material maps, as before 2026-11-04.
+    static const bool noForwardMaps = [] { const char* v = std::getenv("RASA_NOFORWARDMAPS"); return v && *v == '1'; }();
     auto drawEffect = [&](const Model* model, const ModelPiece& piece, const Mat4& world, const Mat4& placementWorld) {   // model: material tracks
         SkinScope skinScope{*renderer_};
         setPieceSkin(piece);
@@ -3951,10 +4736,21 @@ void SceneView::queueDraws(const Selection& selection) {
             }
             renderer_->drawAnisoAdditive(piece.mesh, world, m, !piece.twoSided);
         }
+        else if (piece.forwardMaterial && showTextures && materialMaps && !noForwardMaps) {
+            // Additive-phase TR piece with its material maps (see ModelPiece::forwardMaterial), blended SRCALPHA / ONE.
+            TrMaterial trm = piece.trMaterial;
+            UvTransforms uv{trm.transform0u, trm.transform0v, trm.transform1u, trm.transform1v, trm.transform2u, trm.transform2v};
+            if (model && animatedUvTransforms(*model, piece, lightTime, uv)) {
+                trm.transform0u = uv.u0; trm.transform0v = uv.v0; trm.transform1u = uv.u1; trm.transform1v = uv.v1;
+                trm.transform2u = uv.u2; trm.transform2v = uv.v2;
+            }
+            renderer_->drawAdditiveForward(piece.mesh, world, scaledTint(Vec4f{1, 1, 1, piece.matDiffuseAlpha}, piece.colourScale), piece.texture, trm,
+                                           !piece.twoSided, piece.fadeAlphaMode, piece.forwardEmissive);
+        }
         else if (piece.forwardLit) {
             const TrMaterial uv = forwardTransforms(model, piece);
             renderer_->drawAdditive(piece.mesh, world, scaledTint(Vec4f{1, 1, 1, piece.matDiffuseAlpha}, piece.colourScale), showTextures ? piece.texture : nullptr,
-                                   true, showTextures ? piece.detail : nullptr, piece.detailSet, !piece.twoSided, &uv);
+                                   !piece.forwardUnlit, showTextures ? piece.detail : nullptr, piece.detailSet, !piece.twoSided, &uv);
         }
         else renderer_->drawAdditive(piece.mesh, world, scaledTint(Vec4f{1, 1, 1, 1}, piece.colourScale), showTextures ? piece.texture : nullptr, false, nullptr,
                                     false, !piece.twoSided);
@@ -3978,13 +4774,24 @@ void SceneView::queueDraws(const Selection& selection) {
     // whose runtime choice is not decoded (the engine validates them, FUN_005c1d40); their pieces stay opaque here (UNVERIFIED).
     auto drawModelPieces = [&](const Model& model, const Mat4& placementWorld, const Vec4f& entityHue, bool selected, float fade = 1.0f) {
         const bool fading = fade < 0.999f;
+        // Its forward pieces' placed lights (TRasa::LightTriage, forwardLightMask): the body's bounding sphere.
+        struct ForwardMaskScope {
+            Renderer& renderer;
+            ~ForwardMaskScope() { renderer.setForwardLightMask(0xffffffffu); }
+        } forwardMaskScope{*renderer_};
+        {
+            const tr::Vec3 c = transformPoint(placementWorld, scaled(add(model.bounds.min, model.bounds.max), 0.5f));
+            const float s = std::sqrt(placementWorld.row0.x * placementWorld.row0.x + placementWorld.row1.x * placementWorld.row1.x +
+                                      placementWorld.row2.x * placementWorld.row2.x);
+            renderer_->setForwardLightMask(forwardLightMask(c, length(subtract(model.bounds.max, model.bounds.min)) * 0.5f * s));
+        }
         const std::vector<Mat4> animatedMatrices = animatedPieceMatrices(model, lightTime);
         auto pieceWorld = [&](const ModelPiece& piece) {
             return piece.animBone >= 0 && size_t(piece.animBone) < animatedMatrices.size() ? multiply(placementWorld, animatedMatrices[size_t(piece.animBone)]) : placementWorld;
         };
         if (showEffects) {     // additive pieces: glows, holograms, light cones; billboard sprites
             for (const ModelPiece& piece : model.pieces)
-                if (piece.additive && !groupHidden(piece)) drawEffect(&model, piece, pieceWorld(piece), placementWorld);
+                if (piece.additive && !groupHidden(piece) && !piece.undrawn(fading)) drawEffect(&model, piece, pieceWorld(piece), placementWorld);
             if (!model.billboards.empty()) queueBillboards(model, placementWorld, animatedMatrices, frameLighting_);
         }
         if (!model.hasSolid) return;
@@ -3992,10 +4799,55 @@ void SceneView::queueDraws(const Selection& selection) {
         SkinScope skinScope{*renderer_};
         for (const ModelPiece& piece : model.pieces) {
             if (piece.additive || groupHidden(piece)) continue;
+            // No technique of the render mode the engine asks for: not drawn (ModelPiece::noDeferredTechnique). Forward phases and the
+            // fade band (SetOpacity moves Opaque pieces to the Translucent phase) use the forward technique; the Opaque phase the
+            // deferred one (RasaEdit's view stands for the deferred renderer). Water and refraction have their own phases.
+            if (!piece.refract && !piece.water && piece.undrawn(fading)) continue;
             setPieceSkin(piece);
             const Mat4 world = pieceWorld(piece);
             if (pieceOverlays_ && !piece.refract && !piece.water)
                 for (const Renderer::TransporterOverlay& o : *pieceOverlays_) renderer_->drawTransporter(piece.mesh, world, o, !piece.twoSided);
+            if (piece.skyEmissive && !piece.deferredPhase && !fading && showTextures) {
+                // TREmissive* in its Emissive phase (forward, unlit, opaque, no fog, no shadow - Renderer::drawEmissive). psNormal's
+                // preshader (TREmissiveDiffMapVertColorSP_3.fxc, its own constant table: c0 = MatEmissive) makes the offset.
+                renderer_->drawEmissive(piece.mesh, world, Vec4f{tint.x * piece.emissiveTint.x, tint.y * piece.emissiveTint.y, tint.z * piece.emissiveTint.z,
+                                                                 tint.w * piece.emissiveTint.w},
+                                        piece.emissiveOffset, piece.texture, !piece.twoSided, piece.skyDetail, piece.skyDecal, piece.emissiveClamp);
+                continue;
+            }
+            if (piece.noMapKind != 0) {
+                // Untextured materials (ModelPiece::noMapKind). Deferred (PalMaterialNoMap in the Opaque phase): albedo = MatDiffuse, no
+                // texture, vertex colour, specular or glow - lit like any deferred surface. Forward (the fade band, a forward phase): the
+                // vertex-lit colour of scene.hlsl mode 7; PalToolMaterialNoMap draws its Ghost pass (where hidden, alpha GhostAlpha) and
+                // then its Solid pass (alpha 1; UNVERIFIED: drawn without depth writes, which the Solid pass has).
+                if (!showTextures) {
+                    renderer_->draw(piece.mesh, world, tint, true, nullptr, false, Vec4f{0, 0, 0, 0}, nullptr, piece.twoSided);
+                    continue;
+                }
+                if (piece.deferredPhase && !fading) {
+                    if (piece.noShadowTechnique) renderer_->setNextCastsNoShadow();
+                    renderer_->draw(piece.mesh, world, Vec4f{tint.x * piece.noMapDiffuse.x, tint.y * piece.noMapDiffuse.y, tint.z * piece.noMapDiffuse.z, tint.w},
+                                    true, nullptr, false, Vec4f{0, 0, 0, 0}, nullptr, piece.twoSided);
+                    continue;
+                }
+                const float k = piece.noMapKind == 1 ? 1.0f : 2.0f;
+                TrMaterial m;
+                m.active = true;
+                m.specular = Vec4f{piece.noMapAmbient.x * k, piece.noMapAmbient.y * k, piece.noMapAmbient.z * k, 0};
+                m.emissive = Vec4f{piece.noMapEmissive.x * k, piece.noMapEmissive.y * k, piece.noMapEmissive.z * k, 0};
+                auto colour = [&](float alpha) {
+                    return Vec4f{tint.x * piece.noMapDiffuse.x * k, tint.y * piece.noMapDiffuse.y * k, tint.z * piece.noMapDiffuse.z * k, alpha};
+                };
+                if (piece.noMapKind == 3) {
+                    renderer_->drawFadingForward(piece.mesh, world, colour(piece.ghostAlpha * fade), nullptr, m, !piece.twoSided, 7, 0.0f, false, true,
+                                                 piece.depthBias);
+                    renderer_->drawFadingForward(piece.mesh, world, colour(fade), nullptr, m, !piece.twoSided, 7, 0.0f, false, false, piece.depthBias);
+                } else {
+                    renderer_->drawFadingForward(piece.mesh, world, colour(piece.noMapDiffuse.w * tint.w * fade), nullptr, m, !piece.twoSided, 7);
+                }
+                if (fading) ++fadingForwardPieces_;
+                continue;
+            }
             if (piece.refract) {
                 if (showTextures && showEffects) {
                     RefractMaterial m = piece.refractMaterial;
@@ -4016,7 +4868,7 @@ void SceneView::queueDraws(const Selection& selection) {
                 }
                 renderer_->drawWater(piece.mesh, world, m);
             } else if (piece.water) renderer_->drawTranslucent(piece.mesh, world, waterTint(selected));
-            else if (piece.translucent) {
+            else if (piece.translucent && !(showTextures && materialMaps && !noForwardMaps && (piece.forwardMaterial || piece.palFading))) {
                 const TrMaterial uv = forwardTransforms(&model, piece);
                 renderer_->drawTranslucent(piece.mesh, world, scaledTint(Vec4f{tint.x, tint.y, tint.z, tint.w * piece.matDiffuseAlpha}, piece.colourScale),
                                           showTextures ? piece.texture : nullptr, showTextures ? piece.detail : nullptr, piece.detailSet, !piece.twoSided,
@@ -4033,23 +4885,27 @@ void SceneView::queueDraws(const Selection& selection) {
                 }
                 // RASA_FADEMODES=0 (viewport_test): only the TRDiffMapDiffMap* rule (mode 1), as before 2026-10-20.
                 static const bool onlyMode1 = [] { const char* v = std::getenv("RASA_FADEMODES"); return v && *v == '0'; }();
-                if (fading && piece.fadeAlphaMode != 0 && (!onlyMode1 || piece.fadeAlphaMode == 1) && showTextures && materialMaps && trm.active) {
+                // A Translucent-phase piece reaching here is drawn forward with its material maps (ModelPiece::forwardMaterial / palFading).
+                const bool forwardMaps = piece.translucent;
+                if (((fading && piece.fadeAlphaMode != 0 && (!onlyMode1 || piece.fadeAlphaMode == 1)) || (forwardMaps && piece.forwardMaterial)) &&
+                    showTextures && materialMaps && trm.active) {
                     // MatDiffuse.a = the fade x the material's own alpha (FUN_007ffd80); the mode picks how the shader uses it.
                     const Vec4f fadeTint = scaledTint(Vec4f{tint.x, tint.y, tint.z, tint.w * piece.matDiffuseAlpha * fade}, piece.colourScale);
                     renderer_->drawFadingForward(piece.mesh, world, fadeTint, piece.texture, trm, !piece.twoSided, piece.fadeAlphaMode,
-                                                 piece.alphaTest ? piece.alphaReference : 0.0f);
-                    ++fadingForwardPieces_;
+                                                 piece.alphaTest ? std::fabs(piece.alphaReference) : 0.0f, piece.forwardEmissive);
+                    if (fading) ++fadingForwardPieces_;
                     continue;
                 }
                 if (showLightBuffer && piece.lavaForward) continue;       // forward-only: not in the game's light buffer
                 Vec4f drawTint = forwardTint(scaledTint(tint, piece.colourScale), piece);
-                if (fading && piece.palFading && !onlyMode1 && showTextures && materialMaps) {
+                if (((fading && !onlyMode1) || forwardMaps) && piece.palFading && showTextures && materialMaps) {
                     // Pal* forward: translucent with the full Pal material; alpha = MatDiffuse.a (the fade x the material's alpha)
-                    // x gBlendFade (its runtime value is NOT traced: 1).
+                    // x gBlendFade = 1 (verified 2026-11-01: every effect's default and all 8,517 pieces that set it are 1; the exe never names it).
                     renderer_->setNextFading(6);
                     drawTint.w = tint.w * piece.matDiffuseAlpha * fade;
-                    ++fadingForwardPieces_;
+                    if (fading) ++fadingForwardPieces_;
                 }
+                if (piece.noShadowTechnique) renderer_->setNextCastsNoShadow();
                 renderer_->draw(piece.mesh, world, drawTint, true, showTextures ? piece.texture : nullptr, showTextures && piece.alphaTest,
                                 hue, showTextures ? piece.glow : nullptr, piece.twoSided, piece.alphaReference,
                                 showTextures && materialMaps ? piece.normalMap : nullptr, showTextures && materialMaps ? piece.glossMap : nullptr,
@@ -4102,8 +4958,17 @@ void SceneView::queueDraws(const Selection& selection) {
             if (gameDistances && int(k) != selectedEntity && entityDistanceAlpha(p) <= 0.01f) continue;     // culled by the game
             const tr::Vec3 d = subtract(p.centre, camera_.position);
             if (dot(d, d) > maxDistance2 + p.radius * p.radius * 4 && int(k) != selectedEntity) continue;
-            if (!visible(p.centre, p.radius)) continue;
-            ++drawnEntities_;
+            // Out of view: drawn into the sun's shadow map alone when its volume reaches the map (the game gathers the sun map's casters
+            // with the shadow view - DeferredLightingPhase::RenderGlobalShadowMap -, so a tree just off screen still shades the ground in
+            // view; before, its shadow came and went as the camera turned).
+            const bool inView = visible(p.centre, p.radius);
+            if (!inView && !(p.castsShadow && p.model && p.model->loaded && renderer_->sunMapCovers(p.centre, p.radius))) continue;
+            struct ShadowOnlyScope {             // bodies out of view still cast into the sun's map (Renderer::setShadowOnly)
+                Renderer& renderer;
+                ~ShadowOnlyScope() { renderer.setShadowOnly(false); }
+            } shadowOnlyScope{*renderer_};
+            renderer_->setShadowOnly(!inView);
+            if (inView) ++drawnEntities_;
             const bool selected = int(k) == selectedEntity;
             renderer_->setShadowCasting(p.castsShadow);      // the sun's map takes only casting bodies (see setClassShadowCasting)
             struct CastScope {
@@ -4116,7 +4981,10 @@ void SceneView::queueDraws(const Selection& selection) {
             {
                 struct IdleScope {              // a map usable's state animation applies to this placement only
                     SceneView& view;
-                    ~IdleScope() { view.skinOverride_.clear(); }
+                    ~IdleScope() {
+                        view.skinOverride_.clear();
+                        view.idleMaterial_.clear();
+                    }
                 } idleScope{*this};
                 if (!p.idles.empty()) poseIdle(p, k);
                 // Its package's TRN2 overlays on the body (connection point 0).
@@ -4129,7 +4997,8 @@ void SceneView::queueDraws(const Selection& selection) {
             }
             if (showStateEffects)                // a map usable's state accessories (e.g. a fire pit's flames' mesh), at the entity
                 for (Model* a : p.stateAccessories)
-                    if (a && a->loaded) drawModelPieces(*a, p.world, Vec4f{0, 0, 0, 0}, selected, selected ? 1.0f : fade);
+                    if (a && a->loaded)
+                        drawModelPieces(*a, stateAccessoryWorld(p.player, a, p.model, p.world), Vec4f{0, 0, 0, 0}, selected, selected ? 1.0f : fade);
             if (p.model && p.model->loaded && p.model->hasSolid) {
                 // drawn above
             } else if (p.model && p.model->loaded && p.model->effectOnly) {
@@ -4203,7 +5072,10 @@ void SceneView::queueDraws(const Selection& selection) {
                 if (mask == 0) continue;
                 struct IdleScope {
                     SceneView& view;
-                    ~IdleScope() { view.skinOverride_.clear(); }
+                    ~IdleScope() {
+                        view.skinOverride_.clear();
+                        view.idleMaterial_.clear();
+                    }
                 } idleScope{*this};
                 if (!p.idles.empty()) poseIdle(p, k);
                 const std::vector<Mat4> animated = animatedPieceMatrices(*p.model, lightTime);
@@ -4212,7 +5084,7 @@ void SceneView::queueDraws(const Selection& selection) {
                     if (piece.additive || piece.refract || piece.water || piece.translucent || groupHidden(piece)) continue;
                     setPieceSkin(piece);
                     const Mat4 world = piece.animBone >= 0 && size_t(piece.animBone) < animated.size() ? multiply(p.world, animated[size_t(piece.animBone)]) : p.world;
-                    renderer_->drawLocalShadowCaster(piece.mesh, world, piece.alphaTest && piece.texture ? piece.texture : nullptr, piece.alphaReference, false,
+                    if (!piece.noShadowTechnique) renderer_->drawLocalShadowCaster(piece.mesh, world, (piece.alphaTest || piece.hairCutout) && piece.texture ? piece.texture : nullptr, shadowCutOf(piece), false,
                                                      piece.twoSided, mask);
                 }
             }
@@ -4230,7 +5102,10 @@ void SceneView::queueDraws(const Selection& selection) {
                 if (mask == 0) continue;
                 struct IdleScope {
                     SceneView& view;
-                    ~IdleScope() { view.skinOverride_.clear(); }
+                    ~IdleScope() {
+                        view.skinOverride_.clear();
+                        view.idleMaterial_.clear();
+                    }
                 } idleScope{*this};
                 if (actor) ++lastActorShadowCasters;
                 const bool idling = poseIdle(s);
@@ -4241,7 +5116,7 @@ void SceneView::queueDraws(const Selection& selection) {
                         if (piece.additive || piece.refract || piece.water || piece.translucent || groupHidden(piece) || !keep(piece)) continue;
                         setPieceSkin(piece);
                         const Mat4 world = piece.animBone >= 0 && size_t(piece.animBone) < animated.size() ? multiply(placement, animated[size_t(piece.animBone)]) : placement;
-                        renderer_->drawLocalShadowCaster(piece.mesh, world, piece.alphaTest && piece.texture ? piece.texture : nullptr, piece.alphaReference, false,
+                        if (!piece.noShadowTechnique) renderer_->drawLocalShadowCaster(piece.mesh, world, (piece.alphaTest || piece.hairCutout) && piece.texture ? piece.texture : nullptr, shadowCutOf(piece), false,
                                                          piece.twoSided, mask);
                     }
                 };
@@ -4258,7 +5133,8 @@ void SceneView::queueDraws(const Selection& selection) {
                     casterPieces(*s.model, s.world, all);
                 }
                 for (const Model* accessory : s.accessories)
-                    if (accessory && accessory->loaded && accessory->hasSolid) casterPieces(*accessory, s.world, all);
+                    if (accessory && accessory->loaded && accessory->hasSolid)
+                        casterPieces(*accessory, stateAccessoryWorld(s.player, accessory, s.model, s.world), all);
                 for (const ServerPlacement::BodyAccessory& a : s.bodyAccessories) {
                     Mat4 world;
                     if (a.model && a.model->loaded && a.model->hasSolid && bodyAccessoryWorld(s, a, idling ? &idlePosed_ : nullptr, world))
@@ -4290,12 +5166,21 @@ void SceneView::queueDraws(const Selection& selection) {
                 const float localRadius = length(subtract(group.model->bounds.max, group.model->bounds.min)) * 0.5f;
                 // The instances are in the container's shuffled order; the first trunc(N x density) are drawn.
                 const auto shown = size_t(double(group.instances.size()) * double(clutterDensity));
+                // The container's sway and its casts-shadows switch (TribbleGeoContainer::Submit: nothing in the shadow pass without it).
+                // viewport_test RASA_CLUTTERLEGACY=1: the drawing before 0.14 (the material's sway, every instance casting) to compare.
+                static const bool legacy = [] { const char* v = std::getenv("RASA_CLUTTERLEGACY"); return v && *v && *v != '0'; }();
+                clutterSwayActive_ = !legacy;
+                clutterSwayRate_ = group.swayRate;
+                clutterSwayAmplitude_ = group.swayAmplitude;
+                renderer_->setShadowCasting(legacy || group.castsShadows);
                 for (size_t k = 0; k < shown && k < group.instances.size(); ++k) {
                     const ClutterInstance& c = group.instances[k];
                     if (!visible(transformPoint(c.world, localCentre), localRadius * c.scale)) continue;
                     drawModelPieces(*group.model, c.world, Vec4f{0, 0, 0, 0}, false);
                     ++drawnClutter_;
                 }
+                renderer_->setShadowCasting(true);
+                clutterSwayActive_ = false;
             }
         }
     }
@@ -4326,6 +5211,7 @@ void SceneView::queueDraws(const Selection& selection) {
             const ParticleInstance* instance;
             size_t group;
             float key;
+            bool sky = false;
         };
         std::vector<GroupDraw> draws;
         for (const LiveParticles& l : liveParticles_) {
@@ -4340,13 +5226,15 @@ void SceneView::queueDraws(const Selection& selection) {
             for (size_t g = 0; g < system.groups.size(); ++g)
                 draws.push_back(GroupDraw{l.instance.get(), g, depth * (1.0f - float(system.groups[g].zBias) * 1e-5f)});
         }
+        // (sky layers' own systems: queueSkyLayerParticles, with their layer in the Sky phase)
         std::stable_sort(draws.begin(), draws.end(), [](const GroupDraw& a, const GroupDraw& b) { return a.key > b.key; });
         for (const GroupDraw& d : draws) {
             particleScratch_.clear();
             d.instance->buildQuads(d.group, right, up, particleScratch_);
             if (particleScratch_.empty()) continue;
             const tr::ParticleGroup& group = d.instance->system().groups[d.group];
-            renderer_->drawParticles(particleScratch_, showTextures && !group.texture.empty() ? texture(group.texture) : nullptr, tr::particleBlendType(group));
+            renderer_->drawParticles(particleScratch_, showTextures && !group.texture.empty() ? texture(group.texture) : nullptr, tr::particleBlendType(group),
+                                     true, d.sky);
         }
         // Accessory beams: TRBeam (ONE / ONE, rgb = texture x vertex alpha, no fog, two-sided); the additive particle path gives the
         // same result for their DXT1 textures (texture alpha 1). The ends follow their contact points; the noise runs on the light clock.
@@ -4426,13 +5314,27 @@ void SceneView::queueDraws(const Selection& selection) {
         };
         modelInView(s.model);
         for (const Model* accessory : s.accessories) modelInView(accessory);
-        if (!inView) continue;
+        // Out of view: a sun shadow caster only, when its model's volume reaches the sun's map (as map entities above).
+        if (!inView) {
+            if (!s.castsShadow || !s.model || !s.model->loaded || serverModelCulled(s)) continue;
+            const tr::Vec3 centre = transformPoint(s.world, scaled(add(s.model->bounds.min, s.model->bounds.max), 0.5f));
+            const float scale = std::sqrt(s.world.row0.x * s.world.row0.x + s.world.row1.x * s.world.row1.x + s.world.row2.x * s.world.row2.x);
+            if (!renderer_->sunMapCovers(centre, length(subtract(s.model->bounds.max, s.model->bounds.min)) * 0.5f * scale)) continue;
+        }
+        struct ShadowOnlyScope {
+            Renderer& renderer;
+            ~ShadowOnlyScope() { renderer.setShadowOnly(false); }
+        } shadowOnlyScope{*renderer_};
+        renderer_->setShadowOnly(!inView);
         const bool hasModel = s.model && s.model->loaded && (s.model->hasSolid || s.model->effectOnly) && (selected || !serverModelCulled(s));
         if (hasModel) {
             const Vec4f tint = modelTint(selected);
             struct IdleScope {                  // the creature's idle palettes apply to this placement only
                 SceneView& view;
-                ~IdleScope() { view.skinOverride_.clear(); }
+                ~IdleScope() {
+                        view.skinOverride_.clear();
+                        view.idleMaterial_.clear();
+                    }
             } idleScope{*this};
             const bool idling = poseIdle(s);
             // A script body's opacity products (AOPC, e.g. the character select's fade-in, vfx_tierselect_recruit.pkg).
@@ -4472,7 +5374,7 @@ void SceneView::queueDraws(const Selection& selection) {
                         renderer_->drawFadingForward(piece.mesh, drawWorld,
                                                      scaledTint(Vec4f{tint.x, tint.y, tint.z, tint.w * piece.matDiffuseAlpha * fade}, piece.colourScale),
                                                      piece.texture, piece.trMaterial, !piece.twoSided, piece.fadeAlphaMode,
-                                                     piece.alphaTest ? piece.alphaReference : 0.0f);
+                                                     piece.alphaTest ? std::fabs(piece.alphaReference) : 0.0f);
                         return;
                     }
                     if (piece.palFading) {
@@ -4480,6 +5382,7 @@ void SceneView::queueDraws(const Selection& selection) {
                         drawTint.w = tint.w * piece.matDiffuseAlpha * fade;
                     }
                 }
+                if (piece.noShadowTechnique) renderer_->setNextCastsNoShadow();
                 renderer_->draw(piece.mesh, drawWorld, drawTint, true, showTextures ? piece.texture : nullptr, showTextures && piece.alphaTest, hue,
                                showTextures ? piece.glow : nullptr, piece.twoSided, piece.alphaReference,
                                showTextures && materialMaps ? piece.normalMap : nullptr, showTextures && materialMaps ? piece.glossMap : nullptr,
@@ -4508,7 +5411,7 @@ void SceneView::queueDraws(const Selection& selection) {
                     if (piece.swapId >= 32 || ((replaced >> piece.swapId) & 0x1) == 0)
                         drawPiece(piece, skinned && piece.swapId >= 1 && piece.swapId <= 8 ? Vec4f{0.5f, 0.5f, 0.5f, 1} : Vec4f{0, 0, 0, 0});
             } else {
-                drawModelPieces(*s.model, s.world, Vec4f{0, 0, 0, 0}, selected);   // objects: the same path as map entities
+                drawModelPieces(*s.model, s.world, s.bodyHue, selected);   // objects: the same path as map entities
             }
             for (const AvatarDraw& part : s.avatarParts) {
                 if (!part.model || !part.model->loaded) continue;
@@ -4517,7 +5420,8 @@ void SceneView::queueDraws(const Selection& selection) {
             }
             pieceOverlays_ = nullptr;
             for (const Model* accessory : s.accessories)
-                if (accessory && accessory->loaded) drawModelPieces(*accessory, s.world, Vec4f{0, 0, 0, 0}, selected);
+                if (accessory && accessory->loaded)
+                    drawModelPieces(*accessory, stateAccessoryWorld(s.player, accessory, s.model, s.world), Vec4f{0, 0, 0, 0}, selected);
             for (const ServerPlacement::BodyAccessory& a : s.bodyAccessories) {
                 if (!bodyAccessoryWorld(s, a, idling ? &idlePosed_ : nullptr, drawWorld)) continue;
                 std::vector<Renderer::TransporterOverlay> accessoryOverlays;
@@ -4558,6 +5462,41 @@ void SceneView::queueDraws(const Selection& selection) {
     // Map lights (lights.xml): a 0.5 m box at each light; the selected one also shows its reach - three range circles for a
     // point light, the axis out to the range for a spot, the box it lights for a plane light (half extents Width/2, Length/2,
     // Range in its frame, as TRPlaneLight tests).
+    auto drawLightMarker = [&](const tr::PlacedLight& light, const Vec4f& colour, bool withReach) {
+        const tr::Vec3& p = light.position;
+        renderer_->draw(unitBoxLines_, boxMatrix(tr::Bounds{tr::Vec3{p.x - 0.25f, p.y - 0.25f, p.z - 0.25f},
+                                                           tr::Vec3{p.x + 0.25f, p.y + 0.25f, p.z + 0.25f}}), colour, false);
+        if (!withReach) return;
+        const float r = light.range;
+        if (light.kind == tr::PlacedLight::Kind::Point) {
+            Mat4 ring = identityMatrix();               // unitCircle_ lies in XZ; also map it onto XY and YZ
+            ring.row0 = {r, 0, 0, p.x};
+            ring.row1 = {0, 1, 0, p.y};
+            ring.row2 = {0, 0, r, p.z};
+            renderer_->draw(unitCircle_, ring, colour, false);
+            ring.row1 = {0, 0, r, p.y};
+            ring.row2 = {0, 1, 0, p.z};
+            renderer_->draw(unitCircle_, ring, colour, false);
+            ring.row0 = {0, 1, 0, p.x};
+            ring.row1 = {r, 0, 0, p.y};
+            ring.row2 = {0, 0, r, p.z};
+            renderer_->draw(unitCircle_, ring, colour, false);
+        } else if (light.kind == tr::PlacedLight::Kind::Spot) {
+            const tr::Vec3 axis = scaled(normalized(light.direction()), r);
+            Mat4 line = identityMatrix();               // pole_ (0..1 along +y) stretched along the axis
+            line.row0 = {1, axis.x, 0, p.x};
+            line.row1 = {0, axis.y, 0, p.y};
+            line.row2 = {0, axis.z, 1, p.z};
+            renderer_->draw(pole_, line, colour, false);
+        } else {
+            const tr::Vec3 half{light.width * 0.5f, light.length * 0.5f, r};
+            Mat4 frame = rotationMatrix(light.worldOrientation);
+            frame.row0.w = p.x;
+            frame.row1.w = p.y;
+            frame.row2.w = p.z;
+            renderer_->draw(unitBoxLines_, multiply(frame, boxMatrix(tr::Bounds{tr::Vec3{-half.x, -half.y, -half.z}, half})), colour, false);
+        }
+    };
     if (showLightMarkers || selection.kind == SelectionKind::MapLight) {
         for (size_t k = 0; k < mapLights_.size(); ++k) {
             const bool selected = selection.kind == SelectionKind::MapLight && selection.index == k;
@@ -4565,39 +5504,24 @@ void SceneView::queueDraws(const Selection& selection) {
             const tr::PlacedLight light = displayedMapLight(k);
             const tr::Vec3 d = subtract(light.position, camera_.position);
             if (!selected && (dot(d, d) > maxDistance2 || !visible(light.position, 0.5f))) continue;
-            const Vec4f colour = selected ? highlight : markerColour::light;
-            const tr::Vec3& p = light.position;
-            renderer_->draw(unitBoxLines_, boxMatrix(tr::Bounds{tr::Vec3{p.x - 0.25f, p.y - 0.25f, p.z - 0.25f},
-                                                               tr::Vec3{p.x + 0.25f, p.y + 0.25f, p.z + 0.25f}}), colour, false);
-            if (!selected) continue;
-            const float r = light.range;
-            if (light.kind == tr::PlacedLight::Kind::Point) {
-                Mat4 ring = identityMatrix();               // unitCircle_ lies in XZ; also map it onto XY and YZ
-                ring.row0 = {r, 0, 0, p.x};
-                ring.row1 = {0, 1, 0, p.y};
-                ring.row2 = {0, 0, r, p.z};
-                renderer_->draw(unitCircle_, ring, colour, false);
-                ring.row1 = {0, 0, r, p.y};
-                ring.row2 = {0, 1, 0, p.z};
-                renderer_->draw(unitCircle_, ring, colour, false);
-                ring.row0 = {0, 1, 0, p.x};
-                ring.row1 = {r, 0, 0, p.y};
-                ring.row2 = {0, 0, r, p.z};
-                renderer_->draw(unitCircle_, ring, colour, false);
-            } else if (light.kind == tr::PlacedLight::Kind::Spot) {
-                const tr::Vec3 axis = scaled(normalized(light.direction()), r);
-                Mat4 line = identityMatrix();               // pole_ (0..1 along +y) stretched along the axis
-                line.row0 = {1, axis.x, 0, p.x};
-                line.row1 = {0, axis.y, 0, p.y};
-                line.row2 = {0, axis.z, 1, p.z};
-                renderer_->draw(pole_, line, colour, false);
-            } else {
-                const tr::Vec3 half{light.width * 0.5f, light.length * 0.5f, r};
-                Mat4 frame = rotationMatrix(light.worldOrientation);
-                frame.row0.w = p.x;
-                frame.row1.w = p.y;
-                frame.row2.w = p.z;
-                renderer_->draw(unitBoxLines_, multiply(frame, boxMatrix(tr::Bounds{tr::Vec3{-half.x, -half.y, -half.z}, half})), colour, false);
+            drawLightMarker(light, selected ? highlight : markerColour::light, selected);
+        }
+    }
+    // Lights attached to map entities (entityAttachedLights): a 0.5 m box each, orange; the selected entity's in the selection colour,
+    // and the one its inspector shows (attachedLightFocus) with its reach. Only entities the viewport draws (culled ones skipped).
+    if (showLightMarkers && showEntities) {
+        for (size_t k = 0; k < placements_.size(); ++k) {
+            const Placement& p = placements_[k];
+            if (p.neverDrawn || !p.model || !p.model->loaded) continue;
+            if (p.model->lights.empty() && (p.useState < 0 || (p.stateLights.empty() && p.stateAccessories.empty()))) continue;
+            const bool selected = selection.kind == SelectionKind::MapEntity && selection.index == k;
+            const tr::Vec3 d = subtract(p.centre, camera_.position);
+            if (!selected && (dot(d, d) > maxDistance2 || !visible(p.centre, p.radius + 1.0f))) continue;
+            if (!selected && gameDistances && entityDistanceAlpha(p) <= 0.01f) continue;
+            const std::vector<AttachedLight> lights = entityAttachedLights(k);
+            for (size_t j = 0; j < lights.size(); ++j) {
+                const bool focused = selected && attachedLightEntity == k && attachedLightFocus == int(j);
+                drawLightMarker(lights[j].light, selected ? highlight : markerColour::attachedLight, focused);
             }
         }
     }
@@ -4839,7 +5763,7 @@ Selection SceneView::pick(float ndcX, float ndcY, bool pickEntities, bool pickSe
         const Placement& p = placements_[k];
         const bool hasGeometry = p.model && p.model->loaded && !p.model->triangles.empty();
         const bool isEffect = p.model && p.model->loaded && p.model->effectOnly;
-        if (!e.hasBounds || (!hasGeometry && (isEffect ? !showEffects : !showPlaceholders))) continue;
+        if (!(e.hasBounds || p.boundsFromModel) || (!hasGeometry && (isEffect ? !showEffects : !showPlaceholders))) continue;
         if (gameDistances && entityDistanceAlpha(p) <= 0.01f) continue;     // not drawn: culled by the game's distance rule
         const Mat4 r = rotationMatrix(e.orientation);
         auto toLocal = [&](const tr::Vec3& v) {            // R^T v
@@ -4854,7 +5778,7 @@ Selection SceneView::pick(float ndcX, float ndcY, bool pickEntities, bool pickSe
         bool hit = true;
         for (uint32_t axis = 0; axis < 3 && hit; ++axis) {
             const float o = tr::component(origin, axis), d = tr::component(dir, axis);
-            const float lo = tr::component(e.bounds.min, axis), hi = tr::component(e.bounds.max, axis);
+            const float lo = tr::component(p.localBounds.min, axis), hi = tr::component(p.localBounds.max, axis);
             if (o < lo || o > hi) inside = false;
             if (std::fabs(d) < 1e-9f) { hit = o >= lo && o <= hi; continue; }
             float t0 = (lo - o) / d, t1 = (hi - o) / d;
@@ -4889,7 +5813,7 @@ Selection SceneView::pick(float ndcX, float ndcY, bool pickEntities, bool pickSe
             // Placeholder / effect boxes: by their outline (see rayHitsBoxOutline).
             const tr::MapEntity& e = map_.map.entities[c.index];
             float t = 0;
-            if (rayHitsBoxOutline(c.origin, c.dir, e.bounds.min, e.bounds.max, e.scale != 0 ? e.scale : 1.0f, t) && t < bestT) {
+            if (rayHitsBoxOutline(c.origin, c.dir, p.localBounds.min, p.localBounds.max, e.scale != 0 ? e.scale : 1.0f, t) && t < bestT) {
                 bestT = t;
                 best = int(c.index);
             }
@@ -4906,6 +5830,29 @@ Selection SceneView::pick(float ndcX, float ndcY, bool pickEntities, bool pickSe
             bestT = t;
             result = Selection{SelectionKind::MapLight, k};
         }
+    }
+
+    // Lights attached to map entities (the same 0.5 m boxes): a hit selects the entity and shows that light in its inspector.
+    int attachedHit = -1;
+    for (size_t k = 0; k < placements_.size() && showLightMarkers && showEntities && pickEntities; ++k) {
+        const Placement& p = placements_[k];
+        if (p.neverDrawn || !p.model || !p.model->loaded) continue;
+        if (p.model->lights.empty() && (p.useState < 0 || (p.stateLights.empty() && p.stateAccessories.empty()))) continue;
+        if (gameDistances && entityDistanceAlpha(p) <= 0.01f) continue;
+        const std::vector<AttachedLight> lights = entityAttachedLights(k);
+        for (size_t j = 0; j < lights.size(); ++j) {
+            float t = 0;
+            if (rayHitsBoxOutline(subtract(camera_.position, lights[j].light.position), direction, tr::Vec3{-0.25f, -0.25f, -0.25f},
+                                  tr::Vec3{0.25f, 0.25f, 0.25f}, 1.0f, t) && t < bestT && t < drawDistance) {
+                bestT = t;
+                result = Selection{SelectionKind::MapEntity, k};
+                attachedHit = int(j);
+            }
+        }
+    }
+    if (attachedHit >= 0) {
+        attachedLightEntity = result.index;
+        attachedLightFocus = attachedHit;
     }
 
     // Sound emitter markers (0.4 m boxes), the same way.
@@ -5089,7 +6036,7 @@ std::vector<std::pair<std::string, Mat4>> SceneView::debugWorldSkinMatrices(size
     const Placement& p = placements_[entityIndex];
     if (!p.model || !p.model->loaded || p.model->skeleton.bones.empty()) return out;
     const Model& m = *p.model;
-    const float t = m.animation.duration > 0.0f ? std::fmod(std::max(time, 0.0f), m.animation.duration) : 0.0f;
+    const float t = m.animation.duration > 0.0f ? (m.multiAnimation ? std::max(time, 0.0f) : std::fmod(std::max(time, 0.0f), m.animation.duration)) : 0.0f;
     const std::vector<Mat4> skin = skinMatrices(m.skeleton, m.animation, t, nullptr, nullptr, &m.boneTracks);
     for (size_t k = 0; k < skin.size(); ++k) out.emplace_back(m.skeleton.bones[k].name, multiply(p.world, skin[k]));
     return out;
@@ -5113,11 +6060,151 @@ void SceneView::setStringLookup(std::function<std::string(int32_t stringId)> loo
     for (size_t k = 0; k < placements_.size() && k < map_.map.entities.size(); ++k) placements_[k].mapParticles = mapParticlesFor(map_.map.entities[k]);
 }
 
+namespace {
+// A light's culling shape (TRasa::Light / LightImpl::SetLocalBSphere; as decoded 2026-10-18 for SubmitVisibleLights): point - the
+// light and its Range; spot - the cone's circumscribed sphere (LightImplSpot::UpdateCullingShape, 2007 0x00844da0: radius
+// R tan(a / 2) / sin(a) = R / (2 cos^2(a / 2)), a the penumbra angle, centre the light + its axis x radius); plane - a box +-Width / 2,
+// +-Length / 2, z 0 .. Range, as a sphere about its middle. A radius at or above 1e6 (0x49742400) leaves the shape empty: false.
+bool lightCullingSphere(const tr::PlacedLight& light, tr::Vec3& centre, float& radius) {
+    centre = light.position;
+    radius = light.range;
+    if (light.kind == tr::PlacedLight::Kind::Plane) {
+        radius = std::sqrt(light.width * light.width * 0.25f + light.length * light.length * 0.25f + light.range * light.range * 0.25f);
+        const Mat4 r = rotationMatrix(light.worldOrientation);
+        centre = add(light.position, scaled(tr::Vec3{r.row0.z, r.row1.z, r.row2.z}, light.range * 0.5f));
+    } else if (light.kind == tr::PlacedLight::Kind::Spot && light.penumbraAngle > 0.0f) {
+        const float c = std::cos(light.penumbraAngle * 0.5f * 0.0174533f);
+        radius = c > 1e-6f ? light.range / (2.0f * c * c) : 1e30f;
+        if (radius < 1e6f) centre = add(light.position, scaled(normalized(light.direction()), radius));
+    }
+    return radius < 1e6f;
+}
+
+// A sphere taking in another (phyBoundingBox::AbsorbOriented, 2007 0x0095c440, for each child; FUN_005ed660 for the children's shape
+// into the pieces' - the same rule): the two spheres' enclosing sphere, or the larger when it holds the other. `empty`: no sphere yet.
+void absorbSphere(tr::Vec3& centre, float& radius, bool& empty, const tr::Vec3& c, float r) {
+    if (empty) {
+        centre = c;
+        radius = r;
+        empty = false;
+        return;
+    }
+    const tr::Vec3 d = subtract(c, centre);
+    const float distance = length(d);
+    const float merged = (distance + r + radius) * 0.5f;
+    if (merged <= radius) return;
+    if (merged <= r) {
+        centre = c;
+        radius = r;
+        return;
+    }
+    if (distance > 0.0f) centre = add(centre, scaled(d, (merged - radius) / distance));
+    radius = merged;
+}
+}   // namespace
+
+// A map entity's culling shape as the game builds it at run time (traced 2026-12-14 for OpenRasa ff50c61; retail gfxBody rebuild
+// FUN_005dd5b0 = 2007 gfxBody::RebuildCullingShape 0x0096b0f0, gfxBodyBase::RebuildCullingShape 0x00625110): first every connected child
+// body - the model's contact-point lights (BodyCPLightAsset, Light::AttachToBody) and particle systems (SceneParticle::ConnectToBody) -
+// each child's sphere absorbed in turn; then the pieces of the highest LOD level that has any, every piece's box placed in the body's
+// space by its bone, the sphere = the box's middle and half its diagonal (no pieces: radius 1 about the origin); then the children's
+// shape absorbed into it. The frustum test and the distance fade (BodyContainer::ComputeOpacity) use that sphere, radius x the body's
+// scale. A particle system's sphere = its PSYS BBOX's stored centre and radius in the system's frame, radius at or below 0.5 -> 1
+// (pfxParticleSystem::Unserialize, retail 0x00584303). Only systems the editor runs count (within particleDistance, Particles on) -
+// the game makes them at PostLoad wherever the body streams in. Skinned pieces: their bone boxes in the bind pose (loadModel). A map
+// usable's use-state lights and accessories count while they live. The shape is rebuilt only when the body is marked dirty - AttachBody /
+// DetachBody, pieces added or removed, a skeleton made (gfxBodyBase + 4; every writer in the 2007 build) - so a child that moves or
+// changes size afterwards (a light's Range / Offset modifier, an animated bone) does not change it: the values at the rebuild count
+// (OpenRasa 6210f96). On 2.45 maps the .map's stored box is the same shape but wraps each
+// light's sphere in a cube (StaticBodySetBounds): with lights the run-time sphere is smaller. UNVERIFIED against a game frame.
+void SceneView::updateCullingShape(size_t k, uint32_t liveSystems) {
+    Placement& p = placements_[k];
+    const Model& model = *p.model;
+    const tr::MapEntity& e = map_.map.entities[k];
+    const float scale = std::fabs(e.scale);
+    tr::Vec3 childCentre{0, 0, 0};
+    float childRadius = 0;
+    bool childEmpty = true;
+    for (const LiveParticles& l : liveParticles_) {
+        if (l.server || l.placement != k || !l.instance) continue;
+        const tr::ParticleSystem& system = l.instance->system();
+        if (!system.hasBounds) continue;
+        float r = system.boundsRadius;
+        if (r <= 0.5f) r = 1.0f;
+        // AbsorbOriented (2007 0x0095c440) scales the child's radius by child / parent node scale; the system's node took the body's scale
+        // at the attach (an accessory's system: the accessory's), so its radius counts x that scale.
+        const Mat4& w = l.instance->world();
+        const float systemScale = l.mapState ? std::sqrt(w.row0.x * w.row0.x + w.row1.x * w.row1.x + w.row2.x * w.row2.x) : scale;
+        absorbSphere(childCentre, childRadius, childEmpty, transformPoint(w, system.boundsCentre), r * systemScale);
+    }
+    if (!p.neverDrawn && !model.lights.empty()) {
+        const tr::Quat rotation = quatFromMatrix(p.world);
+        for (const tr::PlacedLight& source : model.lights) {
+            tr::PlacedLight light = source;
+            light.position = transformPoint(p.world, light.position);
+            light.worldOrientation = multiplyQuat(rotation, light.worldOrientation);
+            tr::Vec3 c;
+            float r;
+            if (lightCullingSphere(light, c, r)) absorbSphere(childCentre, childRadius, childEmpty, c, r);
+        }
+    }
+    // A map usable's use-state package: its lights (SfxLightProduct attaches each to the body, Light::AttachToBody - 2007 0x009b4c6c) at
+    // their values now (the rebuild's moment), and its accessories (SfxAccessoryProduct: gfxBodies connected to the body) while they live,
+    // each as its model's highest LOD level box (its own children not added; whether the parent's rebuild came before or after the
+    // accessory's model loaded - an unloaded body's shape is empty - is NOT traced).
+    if (showStateEffects && p.useState >= 0 && !p.neverDrawn) {
+        for (const StateLight& sl : p.stateLights) {
+            tr::PlacedLight light;
+            tr::Vec3 c;
+            float r;
+            if (stateLightWorld(sl, p.model, p.world, light) && lightCullingSphere(light, c, r)) absorbSphere(childCentre, childRadius, childEmpty, c, r);
+        }
+        for (const Model* accessory : p.stateAccessories) {
+            if (!accessory || !accessory->loaded) continue;
+            const Mat4 world = stateAccessoryWorld(p.player, accessory, p.model, p.world);
+            for (size_t level = accessory->lodBounds.size(); level-- > 0;)
+                if (accessory->lodHasBounds[level]) {
+                    const tr::Bounds& b = accessory->lodBounds[level];
+                    const float s = std::max({length(tr::Vec3{world.row0.x, world.row1.x, world.row2.x}),
+                                              length(tr::Vec3{world.row0.y, world.row1.y, world.row2.y}),
+                                              length(tr::Vec3{world.row0.z, world.row1.z, world.row2.z})});
+                    absorbSphere(childCentre, childRadius, childEmpty, transformPoint(world, scaled(add(b.min, b.max), 0.5f)),
+                                 length(subtract(b.max, b.min)) * 0.5f * s);
+                    break;
+                }
+        }
+    }
+    const tr::Bounds* pieces = nullptr;
+    for (size_t level = model.lodBounds.size(); level-- > 0;)
+        if (model.lodHasBounds[level]) {
+            pieces = &model.lodBounds[level];
+            break;
+        }
+    tr::Vec3 centre = transformPoint(p.world, tr::Vec3{0, 0, 0});
+    float radius = scale;
+    if (pieces) {
+        centre = transformPoint(p.world, scaled(add(pieces->min, pieces->max), 0.5f));
+        radius = length(subtract(pieces->max, pieces->min)) * 0.5f * scale;
+        if (!p.hasBounds) {             // a 2.44 entity: its box for picking and the selection outline
+            p.localBounds = *pieces;
+            p.boxWorld = multiply(p.world, boxMatrix(*pieces));
+            p.boundsFromModel = true;
+        }
+    }
+    bool empty = false;
+    if (!childEmpty) absorbSphere(centre, radius, empty, childCentre, childRadius);
+    p.centre = centre;
+    p.radius = radius;
+    p.cullShapeReady = true;
+    p.cullShapeSystems = liveSystems;
+}
+
 SceneView::Placement SceneView::makePlacement(const tr::MapEntity& e) {
     Placement p;
     p.world = placementMatrix(e.location, e.orientation, e.scale);
     p.hasBounds = e.hasBounds;
     const tr::Bounds bounds = e.hasBounds ? e.bounds : tr::Bounds{tr::Vec3{-0.5f, 0, -0.5f}, tr::Vec3{0.5f, 1, 0.5f}};
+    p.localBounds = bounds;
     p.boxWorld = multiply(p.world, boxMatrix(bounds));
     const tr::Vec3 localCentre = scaled(add(bounds.min, bounds.max), 0.5f);
     p.centre = transformPoint(p.world, localCentre);
@@ -5145,7 +6232,24 @@ SceneView::Placement SceneView::makePlacement(const tr::MapEntity& e) {
             try {
                 const tr::GameData::UsableAnimation animation = usableAnimationFor_(e.classId, p.useState);
                 if (!animation.animations.empty()) {
-                    p.model = modelFor(mesh, "%" + animation.animations.front().name);
+                    // The model's embedded animations keep playing beside the state's (SceneBody::PlayEmbeddedAnimations blends them into
+                    // the same AnimationBlender the state's PlayAnimation uses; one of the same name is the same animation): merged into the
+                    // posed model's animation, each track on its own loop. Shipped (viewport_test RASA_USABLEANIMSCAN over every map, 109
+                    // usables with a state animation): only the Forean fire pits differ - the coals' 'Material #40' scroll beside the
+                    // fire's 'fire 1' (both material tracks only).
+                    const std::string& first = animation.animations.front().name;
+                    std::string key = first;
+                    const std::string embedded = objectAnimationFor(mesh);
+                    for (size_t from = 0; from < embedded.size();) {
+                        const size_t semi = embedded.find(';', from);
+                        const std::string part = embedded.substr(from, semi == std::string::npos ? std::string::npos : semi - from);
+                        if (!part.empty() && tr::toLowerAscii(part) != tr::toLowerAscii(first)) key += ";" + part;
+                        if (semi == std::string::npos) break;
+                        from = semi + 1;
+                    }
+                    if (std::getenv("RASA_USABLEANIMSCAN")) std::fprintf(stderr, "usable %llu %s state %d embedded '%s' state anim '%s'\n",
+                        (unsigned long long)e.entityId, mesh.c_str(), int(p.useState), embedded.c_str(), first.c_str());
+                    p.model = modelFor(mesh, "%" + key);
                     p.idles = animation.animations;
                     p.idleType = animation.type;
                     p.idleDelayLower = animation.delayLower;
@@ -5195,6 +6299,32 @@ void SceneView::setEntityPackage(size_t entityIndex, const std::string& package)
     startPackage(effectLists(p), std::move(fx), !previewTimedEffects);
     loadGlobeMaps();
     invalidateShadowMaps();
+}
+
+Mat4 SceneView::stateAccessoryWorld(const PackagePlayer& player, const Model* accessory, const Model* objectModel, const Mat4& world, int depth) const {
+    const StateEffects& fx = player.pending;
+    for (size_t k = 0; k < fx.accessories.size() && k < fx.accessoryContactPoints.size(); ++k) {
+        if (fx.accessories[k] != accessory) continue;
+        const Model* body = fx.accessoryBodies[k] ? fx.accessoryBodies[k] : objectModel;
+        const Mat4 base = fx.accessoryBodies[k] && fx.accessoryBodies[k] != objectModel && depth < 4
+                              ? stateAccessoryWorld(player, fx.accessoryBodies[k], objectModel, world, depth + 1)
+                              : world;
+        Mat4 frame;
+        tr::Quat rotation;
+        Mat4 out = fx.accessoryContactPoints[k] != 0 && contactFrame(body, fx.accessoryContactPoints[k], 1, frame, rotation) ? multiply(base, frame) : base;
+        // phyCPConnection::Update gives the accessory scale 1; only with the event's bodyScale (v7, + 0x25) does UpdateBodies
+        // (FUN_00774fd0) give it the body's uniform scale. `out` carries the body's scale, so without it the scale is taken out.
+        if (k < fx.accessoryBodyScale.size() && !fx.accessoryBodyScale[k])
+            for (int c = 0; c < 3; ++c) {
+                float* column[3] = {c == 0 ? &out.row0.x : c == 1 ? &out.row0.y : &out.row0.z, c == 0 ? &out.row1.x : c == 1 ? &out.row1.y : &out.row1.z,
+                                    c == 0 ? &out.row2.x : c == 1 ? &out.row2.y : &out.row2.z};
+                const float length = std::sqrt(*column[0] * *column[0] + *column[1] * *column[1] + *column[2] * *column[2]);
+                if (length > 1e-6f)
+                    for (float* v : column) *v /= length;
+            }
+        return out;
+    }
+    return world;
 }
 
 SceneView::EffectLists SceneView::effectLists(Placement& p) {
@@ -5586,6 +6716,7 @@ void SceneView::reloadMapLights() {
     if (map_.lightsXml.empty()) return;
     try {
         mapLights_ = tr::readLights(map_.lightsXml);
+        mapLightOffsets(mapLights_);
         lightModifiers_ = tr::readLightModifiers(map_.lightsXml);
         for (const tr::PlacedLight& light : mapLights_)
             if (!light.globeMap.empty() && !globeIndex_.count(tr::toLowerAscii(light.globeMap))) {
@@ -5607,6 +6738,7 @@ void SceneView::rebuildEntities() {
     placements_.clear();
     placements_.reserve(map_.map.entities.size());
     for (const tr::MapEntity& e : map_.map.entities) placements_.push_back(makePlacement(e));
+    skyParticles_.clear();
     liveParticles_.erase(std::remove_if(liveParticles_.begin(), liveParticles_.end(), [](const LiveParticles& l) { return !l.server; }),
                          liveParticles_.end());
     liveBeams_.erase(std::remove_if(liveBeams_.begin(), liveBeams_.end(), [](const LiveBeam& l) { return !l.server; }), liveBeams_.end());
@@ -5617,6 +6749,14 @@ bool SceneView::entityModelBounds(size_t entityIndex, tr::Bounds& bounds) const 
     const Model* m = placements_[entityIndex].model;
     if (!m || !m->loaded) return false;
     bounds = m->bounds;
+    return true;
+}
+
+bool SceneView::entityPieceBounds(size_t entityIndex, tr::Bounds& bounds) const {
+    if (entityIndex >= placements_.size()) return false;
+    const Model* m = placements_[entityIndex].model;
+    if (!m || !m->loaded || !m->hasPieceBounds) return false;
+    bounds = m->pieceBounds;
     return true;
 }
 
@@ -5646,7 +6786,21 @@ std::string SceneView::objectAnimationFor(const std::string& mesh) {
     try {
         const tr::GeoModel geo = tr::readGeo(assets_.read(mesh));
         for (const tr::GeoProperty& property : geo.properties)
-            if (tr::toLowerAscii(property.key) == "anim" && assets_.exists(property.value)) animation = property.value;
+            if (tr::toLowerAscii(property.key) == "anim") {
+                // SceneBody::PlayEmbeddedAnimations (0x00816860): the value is "<animation>[,<marker file>]", split at the first comma
+                // (396 Logos stones name "arch_eloh_logos.anm,"). Every anim key plays (GetEmbeddedAnimations 0x007ffb00): several are
+                // joined by ';' and merged at load (8 models: sky_light_rays, the stars, the Mires mothership, ...).
+                const std::string name = property.value.substr(0, property.value.find(','));
+                if (name.empty() || !assets_.exists(name)) continue;
+                bool known = false;
+                for (size_t from = 0; from < animation.size();) {
+                    const size_t semi = animation.find(';', from);
+                    if (tr::toLowerAscii(animation.substr(from, semi == std::string::npos ? std::string::npos : semi - from)) == tr::toLowerAscii(name)) known = true;
+                    if (semi == std::string::npos) break;
+                    from = semi + 1;
+                }
+                if (!known) animation += (animation.empty() ? "" : ";") + name;
+            }
     } catch (const std::exception&) {
     }
     objectAnimations_[mesh] = animation;
@@ -5663,6 +6817,12 @@ std::string SceneView::objectAnimationFor(const std::string& mesh) {
 // trace (2026-10-14) with view scalar 1 and f = 1: no entity predicted culled is drawn, and the four predicted fading in view
 // (770, 772, 1105, 1106) are exactly the map objects drawn in the forward pass after the sky. Not reproduced: the fade band's
 // look (the forward shaders differ per material; the two checked ignore MatDiffuse.a) - fading entities are drawn opaque.
+// The game measures the fade from the body's CULLING SHAPE (BodyContainer::ComputeOpacity, retail FUN_00856c00: gfxBody vtable + 0x4c =
+// GetCullingShape - centre through the body's node, radius x its uniform scale). gfxBodyBase::RebuildCullingShape (retail 0x00625110)
+// absorbs the pieces' BBOX chunks AND every connected child body's shape - attached lights included: Light::AttachToBody (retail
+// FUN_0084bcf0) connects the light as a child (AttachBody, weak) and a light's shape is its bounding sphere (Light::SetCullingShape).
+// (The 2007 build skipped weak children; retail does not.) The .map's stored bounds are that shape - for lit entities they match the
+// lights' spheres exactly (viewport_test RASA_BOUNDSCHECK) - so the stored sphere is the game's.
 float SceneView::entityDistanceAlpha(const Placement& p) const { return distanceAlpha(p.cullingLayer, p.centre, p.radius); }
 
 // Rasa.NET ControlPoints (ApplyPools): only the holder's garrison spawns - the pools linked as the other side's (control_point_link
@@ -5685,6 +6845,19 @@ bool SceneView::serverModelCulled(const ServerPlacement& s) const {
     if (!gameDistances || s.cullingLayer == 0 || s.area) return false;
     const float radius = s.model && s.model->loaded ? std::max(0.5f, length(subtract(s.model->bounds.max, s.model->bounds.min)) * 0.5f) : 1.0f;
     return distanceAlpha(s.cullingLayer, tr::Vec3{s.position.x, s.position.y + 1.0f, s.position.z}, radius) <= 0.01f;
+}
+
+std::vector<std::pair<std::string, Mat4>> SceneView::entityParticleMounts(size_t entityIndex) const {
+    std::vector<std::pair<std::string, Mat4>> out;
+    if (entityIndex >= placements_.size()) return out;
+    const Model* m = placements_[entityIndex].model;
+    if (!m || !m->loaded) return out;
+    for (const Model::ParticleMount& mount : m->particles) out.emplace_back(mount.file, mount.local);
+    return out;
+}
+
+float SceneView::entityFadeAlpha(size_t entityIndex) const {
+    return entityIndex < placements_.size() ? entityDistanceAlpha(placements_[entityIndex]) : 1.0f;
 }
 
 float SceneView::distanceAlpha(int32_t layer, const tr::Vec3& centre, float radius) const {
@@ -6030,17 +7203,26 @@ void SceneView::setServerContent(const WorldContent* content, const WorldDatabas
         if (creature) s.cullingLayer = layerOf(creature->classId);
         if (creature) s.castsShadow = castsOf(creature->classId);
         s.model = creature ? modelFor(meshForClass(creature->classId)) : nullptr;
+        // creature_tint: a row with a hue tints the body (BodyAttributes hue -> SetHue2: every piece's HueColor). Not on avatars
+        // (below): how it meets the swap-set hues is not traced. No row: Rasa.NET's random tint cannot be shown - stock colours.
+        // SetHue2 does nothing when the hue is (0, 0, 0, 1) (FUN_00800270 against DAT_00d088a8).
+        if (creature && creature->hasTint && creature->tintHasHue && creature->tintHue != 0xFF000000u) {
+            const uint32_t h = creature->tintHue;
+            s.bodyHue = Vec4f{float(h & 0xFF) / 255.0f, float((h >> 8) & 0xFF) / 255.0f, float((h >> 16) & 0xFF) / 255.0f, 1.0f};
+        }
         if (!creature || !avatarFor) return;
         const AvatarLook look = avatarFor(*creature);
         // "%": built for GPU skinning so the idle sequence can pose it per frame (poseIdle).
         const std::string pose = look.poseAnimation.empty() ? std::string() : "%" + look.poseAnimation;
         if (!look.baseMesh.empty()) s.model = modelFor(look.baseMesh, pose);
+        if (!look.parts.empty() || look.skinColour != 0) s.bodyHue = Vec4f{0, 0, 0, 0};     // drawn as an avatar (swap-set hues)
         s.skinHue = hueFromAbgr(look.skinColour);
         for (const AvatarPart& part : look.parts)
             s.avatarParts.push_back(AvatarDraw{modelFor(part.mesh, pose, look.baseMesh), part.swapsetId, hueFromAbgr(part.colour)});
         s.idles = look.idles;
         for (const AvatarAccessory& a : look.accessories)
-            s.bodyAccessories.push_back(ServerPlacement::BodyAccessory{objectModelFor(a.mesh), uint32_t(a.connectionPoint), hueFromAbgr(a.colour)});
+            s.bodyAccessories.push_back(ServerPlacement::BodyAccessory{objectModelFor(a.mesh, a.animation), uint32_t(a.connectionPoint),
+                                                                       hueFromAbgr(a.colour)});
     };
     // Spawn pools: one figure per creature the pool can spawn at most. Rasa.NET (SpawnPoolManager.CreateListOfCreatures) makes,
     // slot by slot, a random count between min_count and max_count of each slot's creature (slots with creature 0 or max 0
@@ -6122,6 +7304,22 @@ void SceneView::setServerContent(const WorldContent* content, const WorldDatabas
             serverPlacements_.push_back(extra);
         }
     }
+    // A usable in a state plays the state's animation (usable.py UsableState.__call__ -> PlayAnimation: usabledata.animation (class, state,
+    // USE_STATE_NULL) -> objectAnimationSpecification -> a family on the mesh), posed per frame as the ambient figures (poseIdle); its
+    // material tracks drive the pieces (e.g. prop_hum_wormhole_v02_on.anm's "LIGHTS" track uncovers the wormhole's ring of lights).
+    // UNVERIFIED here: the material tracks follow the sequence's first animation (the model's), not each pick.
+    auto playStateAnimation = [&](ServerPlacement& s, int32_t classId, int32_t state) {
+        if (!usableAnimationFor_) return;
+        tr::GameData::UsableAnimation animation;
+        try { animation = usableAnimationFor_(classId, state); } catch (const std::exception&) { return; }
+        const std::string mesh = meshForClass(classId);
+        if (animation.animations.empty() || mesh.empty()) return;
+        s.model = modelFor(mesh, "%" + animation.animations.front().name);
+        s.idles = animation.animations;
+        s.idleType = animation.type;
+        s.idleDelayLower = animation.delayLower;
+        s.idleDelayUpper = animation.delayUpper;
+    };
     for (size_t k = 0; k < content->teleporters.size(); ++k) {
         const Teleporter& t = content->teleporters[k];
         ServerPlacement s;
@@ -6132,6 +7330,7 @@ void SceneView::setServerContent(const WorldContent* content, const WorldDatabas
         s.world = yawPlacement(t.position, t.rotation);
         s.model = objectModelFor(meshForClass(t.classId));
         startPackage(effectLists(s), stateEffects(t.classId, 56), true);
+        playStateAnimation(s, t.classId, 56);    // usable.py UsableState: the state's animation too (the wormhole's turning ring)
         s.colour = markerColour::teleporter;
         s.ringRadius = 2.0f;
         s.facing = true;
@@ -6150,22 +7349,14 @@ void SceneView::setServerContent(const WorldContent* content, const WorldDatabas
             // Rasa.NET creates ambient figures in USE_SS_STATE_0 (44) (Managers/AmbientNpcs.cs); the client's UsableState puts on
             // the state's package and plays the state's animation (usable.py UsableState.__call__: AttachStateSFX, PlayAnimation).
             startPackage(effectLists(s), stateEffects(o.classId, 44), true);
-            tr::GameData::UsableAnimation animation;
-            if (usableAnimationFor_) {
-                try { animation = usableAnimationFor_(o.classId, 44); } catch (const std::exception&) {}
-            }
-            if (!animation.animations.empty()) {
-                s.model = modelFor(meshForClass(o.classId), "%" + animation.animations.front().name);
-                s.idles = animation.animations;
-                s.idleType = animation.type;
-                s.idleDelayLower = animation.delayLower;
-                s.idleDelayUpper = animation.delayUpper;
-            }
+            playStateAnimation(s, o.classId, 44);
         }
         if (o.kind == ObjectKind::Kraftwerk) {
             // Rasa.NET places every station in USE_CRAFTER_STATE_0 (46) (Managers/KraftwerksManager.cs Place: StateId =
-            // UseObjectState.CrafterState0); the client then attaches that state's package (class 9595: arch_hum_craftstation_on_v01.pkg).
+            // UseObjectState.CrafterState0); the client then attaches that state's package (class 9595: arch_hum_craftstation_on_v01.pkg)
+            // and plays the state's animation.
             startPackage(effectLists(s), stateEffects(o.classId, 46), true);
+            playStateAnimation(s, o.classId, 46);
         }
         if (o.kind == ObjectKind::WorldContainer) {
             // Rasa.NET places a container closed (WorldContainers.Build: StateId = UseObjectState.TdStateClosed, 200); the client's
@@ -6241,6 +7432,9 @@ void SceneView::setServerContent(const WorldContent* content, const WorldDatabas
         } else if (link.kind == 6) {
             for (size_t k = 0; k < content->objects.size(); ++k)
                 if (content->objects[k].kind == ObjectKind::Footlocker && content->objects[k].id == link.objectId) target = Selection{SelectionKind::Object, k};
+        } else if (link.kind == 8) {
+            for (size_t k = 0; k < content->objects.size(); ++k)
+                if (content->objects[k].kind == ObjectKind::WorldDestructible && content->objects[k].id == link.objectId) target = Selection{SelectionKind::Object, k};
         }
         if (target.kind == SelectionKind::None) continue;
         bool lineSet = false;

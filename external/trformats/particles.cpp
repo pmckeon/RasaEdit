@@ -270,8 +270,11 @@ public:
                 o.coefficient = r_.f32();
                 break;
             case K::TargetColour:
-                o.time = r_.f32();
+                // pfxTargetColor::Unserialize (2007 0x007cf000): the colour (4 floats, m_Color) then the rate (m_fTime). Read the other
+                // way round before 2026-11-07, which put the rate into red and shifted the target: the rocket launcher's muzzle fire never
+                // faded to black (rate 12 read as alpha) and grew to 5 m, its rocket's shockwave sprites stayed white.
                 o.target = readValue(r_, 4);
+                o.time = r_.f32();
                 break;
             case K::TargetAlpha:
                 o.target.w = r_.f32();
@@ -332,7 +335,7 @@ public:
         g.sourceBlend = r_.u32();
         g.destinationBlend = r_.u32();
         g.blendOperation = r_.u32();
-        if (c.version == 8) g.unknownFlag = r_.u8();
+        if (c.version == 8) g.fogEnabled = r_.u8();
         if (g.primitive >= 2 && g.primitive <= 4) {
             g.texture = readIstr(r_);
             g.billboard = r_.u32();
@@ -384,6 +387,14 @@ ParticleSystem readParticleSystem(const Bytes& data) {
     if (c.version >= 2) {
         const Chunk bounds = readChunk(r);
         if (bounds.tag != fourcc("BBOX")) throw FormatError("expected BBOX but found " + tagName(bounds.tag));
+        s.hasBounds = true;
+        if (bounds.version >= 2) s.boundsEmpty = r.u8() != 0;
+        s.boundsMin = r.vec3();
+        s.boundsMax = r.vec3();
+        if (r.tell() + 16 <= bounds.end) {
+            s.boundsCentre = r.vec3();
+            s.boundsRadius = r.f32();
+        }
         r.seek(bounds.end);
         s.warmupInterval = r.f32();
         s.warmupCount = r.u32();
@@ -476,18 +487,22 @@ SfxPackage readSfxPackage(const Bytes& data) {
             a.animation = readAsset(r);
             a.contactPoint = r.u8();
             if (event.version > 1) {
-                a.animation2 = readAsset(r);
-                readAsset(r);
+                a.loopAnimation = readAsset(r);
+                a.endAnimation = readAsset(r);
                 a.target = r.u8();
             }
             if (event.version > 2) {
-                r.u8();
+                a.follow = r.u8() != 0;
                 a.package = readAsset(r);
             }
-            if (event.version > 3) for (int k = 0; k < 3; ++k) readAsset(r);
+            if (event.version > 3) {
+                a.phaseAsset0 = readAsset(r);
+                a.phaseAsset1 = readAsset(r);
+                a.phaseAsset2 = readAsset(r);
+            }
             if (event.version > 4) a.accessory = r.u8();
-            if (event.version > 6) r.u8();
-            if (event.version > 7) r.f32();
+            if (event.version > 6) a.bodyScale = r.u8() != 0;
+            if (event.version > 7) a.minRelevance = r.f32();
             finish(r, event);
             package.accessories.push_back(a);
         } else if (event.tag == fourcc("PFXA")) {
@@ -606,6 +621,55 @@ SfxPackage readSfxPackage(const Bytes& data) {
             if (event.version > 6) t.chain = r.u8() != 0;
             finish(r, event);
             package.targetBeams.push_back(t);
+        } else if (event.tag == fourcc("CAM!") && event.version == 1) {
+            SfxCameraShake c;
+            c.marker = r.u8();
+            c.target = r.u8();
+            c.nearDist = r.f32();
+            c.nearMag = r.f32();
+            c.farDist = r.f32();
+            c.farMag = r.f32();
+            finish(r, event);
+            package.cameraShakes.push_back(c);
+        } else if (event.tag == fourcc("HUEB") && event.version == 1) {
+            SfxHueBody h;
+            h.marker = r.u8();
+            h.target = r.u8();
+            h.durationMs = r.u32();
+            h.r = r.u32();
+            h.g = r.u32();
+            h.b = r.u32();
+            finish(r, event);
+            package.hueBodies.push_back(h);
+        } else if (event.tag == fourcc("SCRF") && event.version == 1) {
+            auto curve = [&r]() {
+                SfxCurve c;
+                c.loop = r.u8() != 0;
+                r.f32();                        // min (an editor limit)
+                c.uiMax = r.f32();
+                const uint32_t n = r.u32();
+                for (uint32_t k = 0; k < n; ++k) {
+                    const float t = r.f32();
+                    c.keys.emplace_back(t, r.f32());
+                }
+                return c;
+            };
+            SfxScreenFilter f;
+            f.marker = r.u8();
+            f.type = r.u32();
+            f.value10 = r.u32();
+            f.technique = r.u32();
+            f.variant = r.u32();
+            f.durationMs = r.u32();
+            f.value20 = r.f32();
+            f.overlay = readAsset(r);
+            f.distort = readAsset(r);
+            f.intensity = curve();
+            f.alpha = curve();
+            f.distortion = curve();
+            f.overlayAlpha = curve();
+            finish(r, event);
+            package.screenFilters.push_back(f);
         } else if (event.tag == fourcc("AOPC")) {
             SfxOpacity o;
             o.version = event.version;
@@ -725,6 +789,17 @@ SfxPackage readSfxPackage(const Bytes& data) {
             t.fires = r.u8();
             finish(r, event);
             package.timers.push_back(t);
+        } else if (event.tag == fourcc("TCKL") && event.version >= 1 && event.version <= 3) {
+            SfxCullingShapeTickle t;
+            t.marker = r.u8();
+            if (event.version >= 3) {
+                t.maxCount = r.u32();
+                t.intervalMs = r.u32();
+                finish(r, event);
+            } else {
+                r.seek(event.end);      // v2's frame limit (the 2007 build's) is left unread: the chunk reader skips the rest
+            }
+            package.tickles.push_back(t);
         } else if (event.tag == fourcc("STOP")) {
             package.stops.push_back(r.u8());
         } else if (event.tag == fourcc("ACTR") && event.version >= 1 && event.version <= 2) {
@@ -746,13 +821,36 @@ SfxPackage readSfxPackage(const Bytes& data) {
             t.version = event.version;
             t.marker = r.u8();
             t.file = readAsset(r);
-            t.sourceTarget = r.u8();
-            t.sourceContactPoint = r.u8();
-            t.targetTarget = r.u8();
-            t.targetContactPoint = r.u8();
-            if (event.version == 2) t.flag29 = r.u8() != 0;
+            t.location = r.u8();
+            t.startContactPoint = r.u8();
+            t.sourceAccessory = r.u8();
+            t.endContactPoint = r.u8();
+            if (event.version == 2) t.hue = r.u8() != 0;
             finish(r, event);
             package.towards.push_back(t);
+        } else if (event.tag == fourcc("PFX ") && event.version >= 1 && event.version <= 2) {
+            SfxParticle p;
+            p.version = event.version;
+            p.marker = r.u8();
+            p.file = readAsset(r);
+            p.location = r.u8();
+            p.startContactPoint = r.u8();
+            p.accessory = r.u8();
+            p.endContactPoint = r.u8();
+            p.orientation = r.u8();
+            if (event.version == 2) p.hue = r.u8() != 0;
+            finish(r, event);
+            package.plainParticles.push_back(p);
+        } else if ((event.tag == fourcc("PFXP") || event.tag == fourcc("PFXS")) && event.version >= 1 && event.version <= 2) {
+            SfxParticleAtBody p;
+            p.version = event.version;
+            p.surface = event.tag == fourcc("PFXS");
+            p.marker = r.u8();
+            p.file = readAsset(r);
+            p.location = r.u8();
+            if (event.version == 2) p.hue = r.u8() != 0;
+            finish(r, event);
+            package.bodyParticles.push_back(p);
         } else if (event.tag == fourcc("PROJ") && event.version >= 2 && event.version <= 9) {
             SfxProjectile p;
             p.version = event.version;

@@ -80,17 +80,11 @@ uint32_t configKeyHash(const std::string& key) {
     return h;
 }
 
-std::vector<std::string> configKeyOrder(const std::vector<std::string>& keys) {
-    // Unique keys (case-insensitive), then the table's final shape: FUN_00478cd0 grows before an insert when maxidx <= size / 4 -
-    // the mask doubles (+1) once maxidx passes it, and the bucket vector (8 + 1 at first) is doubled when maxidx reaches its end.
-    std::vector<std::string> unique;
-    for (const std::string& k : keys) {
-        bool seen = false;
-        for (const std::string& u : unique) seen = seen || equalsIgnoreCase(u, k);
-        if (!seen) unique.push_back(k);
-    }
+uint32_t configKeyBucket(const std::string& key, size_t keyCount) {
+    // The table's shape after keyCount inserts: FUN_00478cd0 grows before an insert when maxidx <= size / 4 - the mask doubles (+1)
+    // once maxidx passes it, and the bucket vector (8 + 1 at first) is doubled when maxidx reaches its end.
     uint32_t mask = 1, maxidx = 1, vecSize = 9;
-    for (size_t n = 0; n < unique.size(); ++n) {
+    for (size_t n = 0; n < keyCount; ++n) {
         if (maxidx <= n >> 2) {
             if (maxidx < vecSize - 1) {
                 if (mask < maxidx) mask = mask * 2 + 1;
@@ -101,11 +95,19 @@ std::vector<std::string> configKeyOrder(const std::vector<std::string>& keys) {
             ++maxidx;
         }
     }
-    auto bucket = [&](const std::string& k) {
-        uint32_t b = configKeyHash(k) & mask;
-        if (b >= maxidx) b -= (mask >> 1) + 1;
-        return b;
-    };
+    uint32_t b = configKeyHash(key) & mask;
+    if (b >= maxidx) b -= (mask >> 1) + 1;
+    return b;
+}
+
+std::vector<std::string> configKeyOrder(const std::vector<std::string>& keys) {
+    std::vector<std::string> unique;                                      // unique keys (case-insensitive)
+    for (const std::string& k : keys) {
+        bool seen = false;
+        for (const std::string& u : unique) seen = seen || equalsIgnoreCase(u, k);
+        if (!seen) unique.push_back(k);
+    }
+    auto bucket = [&](const std::string& k) { return configKeyBucket(k, unique.size()); };
     std::stable_sort(unique.begin(), unique.end(), [&](const std::string& a, const std::string& b) {
         const uint32_t ba = bucket(a), bb = bucket(b);
         if (ba != bb) return ba < bb;
@@ -217,7 +219,7 @@ std::optional<AssetLocation> AssetLibrary::locateLocked(const std::string& name)
 }
 
 std::optional<AssetLocation> AssetLibrary::locate(const std::string& name) const {
-    std::shared_lock<std::shared_mutex> lock(mountMutex_);
+    std::shared_lock<SharedMutex> lock(mountMutex_);
     return locateLocked(name);
 }
 
@@ -239,7 +241,7 @@ void AssetLibrary::rebuildIndex() {
 }
 
 void AssetLibrary::rewriteArchive(const std::string& path, const std::function<void()>& write) {
-    std::unique_lock<std::shared_mutex> lock(mountMutex_);
+    std::unique_lock<SharedMutex> lock(mountMutex_);
     const auto key = [](const std::string& p) { return toLowerAscii(fs::path(p).lexically_normal().generic_string()); };
     int32_t mounted = -1;
     for (size_t a = 0; a < archives_.size(); ++a)
@@ -292,7 +294,7 @@ Bytes AssetLibrary::read(const std::string& name) const {
         std::lock_guard<std::mutex> lock(overridesMutex_);
         if (auto it = overrides_.find(toLowerAscii(name)); it != overrides_.end()) return it->second.second;
     }
-    std::shared_lock<std::shared_mutex> lock(mountMutex_);
+    std::shared_lock<SharedMutex> lock(mountMutex_);
     const auto location = locateLocked(name);
     if (!location) throw FormatError("asset not found: " + name);
     if (location->inArchive) return archives_[location->archiveIndex].archive->read(*location->entry);
@@ -307,7 +309,7 @@ bool AssetLibrary::tryRead(const std::string& name, Bytes& out) const {
             return true;
         }
     }
-    std::shared_lock<std::shared_mutex> lock(mountMutex_);
+    std::shared_lock<SharedMutex> lock(mountMutex_);
     const auto location = locateLocked(name);
     if (!location) return false;
     out = location->inArchive ? archives_[location->archiveIndex].archive->read(*location->entry) : readFile(location->filePath);
@@ -317,7 +319,7 @@ bool AssetLibrary::tryRead(const std::string& name, Bytes& out) const {
 std::vector<std::string> AssetLibrary::namesWithExtension(const std::string& extension) const {
     const std::string ext = toLowerAscii(extension);
     std::vector<std::string> names;
-    std::shared_lock<std::shared_mutex> lock(mountMutex_);
+    std::shared_lock<SharedMutex> lock(mountMutex_);
     for (const auto& item : index_)
         if (item.first.size() >= ext.size() && item.first.compare(item.first.size() - ext.size(), ext.size(), ext) == 0)
             names.push_back(item.second.inArchive ? item.second.entry->name : fs::path(item.second.filePath).filename().string());
@@ -344,6 +346,12 @@ std::vector<std::string> AssetLibrary::mapNames() const {
     }
     std::sort(names.begin(), names.end());
     return names;
+}
+
+std::string AssetLibrary::mapsDirectory() const {
+    for (const LooseDirectory& dir : loose_)
+        if (equalsIgnoreCase(dir.configKey, "Maps")) return dir.path;
+    return "";
 }
 
 std::string AssetLibrary::mapFolder(const std::string& mapName) const {

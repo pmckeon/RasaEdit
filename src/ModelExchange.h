@@ -17,6 +17,7 @@
 //   meshes            rasaPiece: { group, piece name, swap id, user data, vertex layout, GPCE version, bones per vertex, ... }
 //   animations        rasaAnimation: { source .anm, per-bone flags and key kinds, material (texture scroll) tracks, other tracks }
 
+#include "effect.h"
 #include "trformats.h"
 
 #include <string>
@@ -103,6 +104,21 @@ bool patchArchiveWins(const std::string& gameRoot);
 // The animations a model plays: its `anim` property (the object animation the engine plays), X.anm for X.geo when present, and
 // (for avatar skeletons) none - creatures' animations come from animationdata families, chosen by the caller.
 std::vector<std::string> modelOwnAnimations(tr::AssetLibrary& assets, const std::string& geoName);
+
+// An `anim` property's animation: the value is "<animation>[,<marker file>]", split at the first comma (SceneBody::
+// PlayEmbeddedAnimations, retail 0x00816860; 396 Logos stones name "arch_eloh_logos.anm,"). Every anim key of a model plays.
+std::string animPropertyAnimation(const std::string& value);
+
+// Effects (the same rules SceneView draws by, CLAUDE.md "Technique choice and sky pieces"):
+// - the effect's technique table from its compiled file in the archives (valid = false when no file is found);
+tr::EffectInfo effectInfoFor(tr::AssetLibrary& assets, const std::string& effect);
+// - the phase a piece is drawn in, lower case: its material's Phase, else the effect's default Phase; "opaque" -> "" (deferred);
+std::string piecePhase(const std::string& materialPhase, const tr::EffectInfo& effect);
+// - why the game would not draw a piece with this effect, phase and transform mode ("" when it would): a deferred piece needs a
+//   RenderMode 5 technique, a forward-phase piece a RenderMode 0 one, for its transform mode (0 static, 1 skinned) - the engine has
+//   no fallback (gfxDisplayList::AddPieceInstance). "flora" is taken to be drawn by either (its PhasePriorityKey is not traced).
+//   noShadow: no RenderMode 1 technique - the piece casts no shadow. An effect without a compiled file gives "" and noShadow false.
+std::string pieceTechniqueProblem(const tr::EffectInfo& effect, const std::string& phase, bool skinned, bool* noShadow = nullptr);
 
 // The schema the Blender add-on reads (tools/blender/rasaedit_addon; its material, piece and contact point panels): every
 // effect the shipped models use with the parameters its pieces carry (type, how many pieces, the most common value), the

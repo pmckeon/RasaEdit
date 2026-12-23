@@ -4,6 +4,7 @@
 // filters or the overview's zoom, is per workspace) and draws them under workspace-specific window
 // IDs, so each workspace keeps its own docking layout.
 
+#include "Gpu.h"
 #include "EditorContext.h"
 #include "WorldDatabase.h"
 
@@ -83,6 +84,7 @@ public:
     virtual void dab(const tr::Vec3& point) = 0;
     virtual void endStroke() = 0;
     virtual const std::vector<tr::Vec3>* strokeDabs() const = 0;    // the stroke being drawn (nullptr: none)
+    virtual bool terrainOnly() const { return false; }               // dab on the terrain under the cursor (not on objects over it)
 };
 
 // Per-workspace viewport layers; everything else about the view is shared (EditorContext::view).
@@ -102,7 +104,7 @@ public:
     // Draws the panel. pickEntities / pickServer choose what a click selects; hooks may be nullptr.
     void draw(EditorContext& ctx, const char* title, Selection& selection, bool pickEntities, bool pickServer, ViewportEditHooks* hooks);
     // Records the scene into the frame's command buffer if the panel was drawn this frame.
-    void render(EditorContext& ctx, SDL_GPUCommandBuffer* commands, const Selection& selection);
+    void render(EditorContext& ctx, gpu::CommandBuffer* commands, const Selection& selection);
     // Flies the camera to the selection and brings the panel to the front.
     void focusOn(EditorContext& ctx, const Selection& selection);
     // Go to (toolbar, Ctrl+G): flies the camera to a point - looking at it from `distance` metres (focusOnPoint), or placed at it

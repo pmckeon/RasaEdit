@@ -24,7 +24,7 @@
 class PvsBuilder {
 public:
     // The scene supplies the models, terrain and draws (its models must be loaded); vis is the tree the rows belong to.
-    PvsBuilder(SDL_GPUDevice* device, SceneView& scene, const tr::MapBundle& map, const tr::VisFile& vis);
+    PvsBuilder(gpu::Device* device, SceneView& scene, const tr::MapBundle& map, const tr::VisFile& vis);
     ~PvsBuilder();
 
     uint32_t leafCount() const { return leafCount_; }

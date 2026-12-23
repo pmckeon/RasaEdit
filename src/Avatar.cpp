@@ -1,5 +1,7 @@
 #include "Avatar.h"
 
+#include <cstdlib>
+
 #include "WorldDatabase.h"
 #include "gamedata.h"
 
@@ -54,9 +56,19 @@ AvatarLook resolveAvatar(tr::GameData& data, const WorldDatabase& database, cons
     if (beard) claim(*beard, true);
     for (auto& [swapset, part] : bySwapset)
         if (!part.mesh.empty()) look.parts.push_back(std::move(part));
-    // _AddAccessory runs for every appearance item, excluded or not.
+    // _AddAccessory runs for every appearance item, excluded or not. The weapon (equipmentdata.WEAPON = slot 13; the client's
+    // GetWeaponClassIdFromAppearanceData) also gets its idle animation (see AvatarAccessory::animation): _SelectAnimation picks by weighted
+    // random when the family lists several; every shipped Weapon Idle list (43 meshes) has one.
     for (const AppearanceSlot& item : items)
-        for (const tr::AccessoryAttachment& a : data.itemAccessories(item.classId, 1))
-            look.accessories.push_back(AvatarAccessory{a.mesh, a.connectionPoint, item.colour});
+        for (const tr::AccessoryAttachment& a : data.itemAccessories(item.classId, 1)) {
+            AvatarAccessory accessory{a.mesh, a.connectionPoint, item.colour, {}};
+            // RASA_NOWEAPONIDLE=1 (viewport_test): no weapon idle, as before 2026-11-04.
+            static const bool noWeaponIdle = std::getenv("RASA_NOWEAPONIDLE") != nullptr;
+            if (item.slotId == 13 && !noWeaponIdle) {
+                const tr::GameData::UsableAnimation idle = data.objectSpecAnimation(1, a.meshId);
+                if (!idle.animations.empty()) accessory.animation = idle.animations.front().name;
+            }
+            look.accessories.push_back(std::move(accessory));
+        }
     return look;
 }

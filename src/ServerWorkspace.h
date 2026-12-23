@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Gpu.h"
 #include "LootEditor.h"
 #include "ModuleEditor.h"
 #include "RecipeEditor.h"
@@ -30,7 +31,7 @@ public:
     void handleShortcuts() override;
     void drawEditMenu() override;
     void drawPanels() override;
-    void renderViewport(SDL_GPUCommandBuffer* commands) override { viewport_.render(ctx_, commands, selection_); }
+    void renderViewport(gpu::CommandBuffer* commands) override { viewport_.render(ctx_, commands, selection_); }
     bool hasUnsavedChanges() const override {
         return !cleanReachable_ || undoStack_.size() != cleanUndoDepth_ || creaturesChanged() || missions_.changed() || loot_.changed() ||
                modules_.changed() || recipes_.changed();
@@ -75,6 +76,11 @@ public:
     // (mysql://user@host:port/database) when given. The settings keep the spec without the password; with "remember" the
     // password is stored apart (databasePassword, plain text in the settings file).
     void showMySqlDialog(const std::string& spec = "");
+    // New maps (File > New Map): the open World's map_info context ids ({} without one), and a map_info row added - saved as a
+    // migration like every server edit (WorldDatabase::saveTables). false with error set (nothing written).
+    bool hasWritableDatabase() const { return database_ && !database_->readOnly(); }
+    std::vector<int32_t> mapInfoContextIds() const;
+    bool addMapInfo(int32_t contextId, const std::string& mapName, int32_t mapVersion, int32_t baseRegion, std::string& error);
     bool canEditServer() const { return database_ && !database_->readOnly() && serverContent_.mapContextId >= 0; }
 
     // ViewportEditHooks
@@ -199,6 +205,7 @@ private:
     std::map<int32_t, std::set<int32_t>> classFlags_, classFlagsSaved_;   // creature_class_flag (class id -> flag ids)
     std::vector<std::pair<int32_t, std::string>> creatureFlagNames_;      // generated.client.constant.creatureflag (value, name)
     void drawClassFlags(const CreatureDefinition& d);
+    void drawTint(CreatureDefinition& d);
     SoundPlayer cryPlayer_;                                       // battle cry previews
     int32_t creatureSelected_ = 0;                    // creature id shown in the editor (0: none)
     int focusModules_ = 0;

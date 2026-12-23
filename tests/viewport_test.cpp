@@ -1,6 +1,7 @@
 // Headless viewport test: renders a map with the editor's Renderer/SceneView into an offscreen
 // target and writes the frame as raw RGBA. Runs on any Vulkan driver, including Mesa's lavapipe.
 //   viewport_test <game root> <game.zip> <map> <out.rgba> <width> <height> <eye x y z> <target x y z>
+#include "Gpu.h"
 #include "Avatar.h"
 #include "GameConfig.h"
 #include "RasaNetMapUsables.h"
@@ -10,10 +11,14 @@
 #include "UiCanvas.h"
 #include "UiSchema.h"
 #include "gamedata.h"
+#include "effect.h"
 #include "geofile.h"
 #include "image.h"
 #include "navmesh.h"
 #include "NavMeshBuild.h"
+#include "NewMap.h"
+#include "TerrainPaint.h"
+#include "TerrainPalette.h"
 #include "ModelExchange.h"
 #include "Json.h"
 #include "MissionValidation.h"
@@ -29,6 +34,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <memory>
 #include <sstream>
@@ -42,13 +48,13 @@ static const char* envValue(const char* name) {
 }
 
 // The in-game hooks write client modules as the Text workspace saves them (CLAUDE.md "A separate Python patch zip works"): into
-// data/rasaedit_text.zip beside game.zip (textpatch::write), registered in tabula_rasa.cfg's [Data] on first use; game.zip is not touched.
+// mods/rasaedit/data/rasaedit_text.zip (textpatch::write), registered in tabula_rasa.cfg's [Data] on first use; game.zip is not touched.
 // An existing patch is copied to <patch>.before-<what> first. Returns the patch path; `registered` says what the cfg change was ("" none).
 static std::string writeTestTextPatch(const tr::GameData& data, const std::string& gameRoot, const std::vector<std::pair<std::string, tr::py::Ref>>& modules,
                                       const char* what, std::string& registered) {
     namespace fs = std::filesystem;
-    const std::string gameZip = data.path();
-    const std::string patch = textpatch::pathBeside(gameZip);
+    modcfg::migrateOldPatches(gameRoot);
+    const std::string patch = textpatch::path(gameRoot);
     std::map<std::string, std::string> sources;
     for (const auto& [module, globals] : modules) {
         const std::string entry = data.moduleEntryName(module);
@@ -61,8 +67,8 @@ static std::string writeTestTextPatch(const tr::GameData& data, const std::strin
         fs::copy_file(fs::u8path(patch), keep, fs::copy_options::overwrite_existing, ec);
         if (ec) throw std::runtime_error("cannot keep " + keep.string() + ": " + ec.message());
     }
-    textpatch::write(patch, fs::u8path(gameZip).filename().string(), sources);
-    registered = textpatch::registerInConfig(gameRoot, patch);
+    textpatch::write(patch, sources);
+    registered = textpatch::registerInConfig(gameRoot);
     return patch;
 }
 
@@ -89,17 +95,19 @@ int main(int argc, char** argv) {
     }
     if (argc < 13) { std::puts("usage: viewport_test root game.zip map out.rgba w h ex ey ez tx ty tz"); return 1; }
     if (!SDL_Init(SDL_INIT_VIDEO)) { std::printf("SDL_Init: %s\n", SDL_GetError()); return 1; }
-    SDL_GPUDevice* device = createGpuDevice(SDL_GPU_SHADERFORMAT_SPIRV | SDL_GPU_SHADERFORMAT_DXIL, true);
-    if (!device) { std::printf("SDL_CreateGPUDevice: %s\n", SDL_GetError()); return 1; }
-    std::printf("GPU driver: %s, BC1 textures %s\n", SDL_GetGPUDeviceDriver(device),
-                SDL_GPUTextureSupportsFormat(device, SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM, SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER) ? "supported" : "not supported");
+    gpu::Device* device = gpu::CreateDevice(gpu::SHADERFORMAT_SPIRV, false, "vulkan", false);
+    if (!device) { std::printf("gpu::CreateDevice: %s\n", SDL_GetError()); return 1; }
+    std::printf("GPU driver: %s, BC1 textures %s\n", gpu::GetDeviceDriver(device),
+                gpu::TextureSupportsFormat(device, gpu::TEXTUREFORMAT_BC1_RGBA_UNORM, gpu::TEXTURETYPE_2D, gpu::TEXTUREUSAGE_SAMPLER) ? "supported" : "not supported");
     const uint32_t width = uint32_t(std::atoi(argv[5])), height = uint32_t(std::atoi(argv[6]));
     std::setvbuf(stdout, nullptr, _IONBF, 0);          // keep the output if something goes wrong
     try {
-        Renderer renderer(device);
+        std::unique_ptr<Renderer> rendererOwner = createRenderer(device);
+        Renderer& renderer = *rendererOwner;
+        renderer.setDeferred(false);                        // as the editor draws
         renderer.resize(width, height);
         tr::AssetLibrary assets(argv[1]);
-        // Every [Data] zip in the client's import order (a text patch, data/rasaedit_text.zip, over game.zip), as the editor reads them -
+        // Every [Data] zip in the client's import order (a text patch, mods/rasaedit/data/rasaedit_text.zip, over game.zip), as the editor reads them -
         // when the asset library's game.zip is the one named; otherwise that zip alone.
         auto gameDataPaths = [&]() {
             namespace fs = std::filesystem;
@@ -110,6 +118,77 @@ int main(int argc, char** argv) {
             return std::vector<std::string>{argv[2]};
         };
         tr::GameData data(gameDataPaths());
+        // RASA_NEWMAPTEST=<name>[,<source map>] (CHANGES THE GAME FOLDER - run it on a copy holding tabula_rasa.cfg, data/game.zip and
+        // the source map's folder): creates a new map as File > New Map does (createNewMap: 512 x 384 m, heights 0 - 256; from the
+        // 16-bit PNG RASA_NEWMAPPNG, black 20 m / white 120 m, else flat 50 m), writes its client tables into the text patch, then reads
+        // everything back with a fresh asset library and game data and checks the ids, the folder name and the terrain's heights.
+        if (const char* spec = envValue("RASA_NEWMAPTEST")) {
+            std::string name = spec, source = "adv_bootcamp";
+            if (const size_t comma = name.find(','); comma != std::string::npos) source = name.substr(comma + 1), name = name.substr(0, comma);
+            NewMapSpec m;
+            m.name = name;
+            m.description = "RasaEdit test map";
+            const NewMapIds ids = suggestNewMapIds(data, {});
+            m.contextId = ids.contextId;
+            m.templateId = ids.templateId;
+            m.sizeX = 512;
+            m.sizeZ = 384;
+            m.maxHeight = 256.0f;
+            m.flatHeight = 50.0f;
+            if (const char* png = envValue("RASA_NEWMAPPNG")) m.heightMapPng = png, m.heightLow = 20.0f, m.heightHigh = 120.0f;
+            m.sourceMap = source;
+            m.groundLayer = 1;
+            int failures = 0;
+            auto check = [&](bool ok, const std::string& what) {
+                std::printf("%s  %s\n", ok ? "ok  " : "FAIL", what.c_str());
+                failures += ok ? 0 : 1;
+            };
+            try {
+                const NewMapResult r = createNewMap(m, assets, data, {});
+                std::printf("new map: %s, context %d, template %d, %zu patches, %zu samples\n", r.folder.c_str(), m.contextId, m.templateId,
+                            r.patches, r.samples);
+                textpatch::write(textpatch::path(argv[1]), r.moduleSources);
+                const std::string registered = textpatch::registerInConfig(argv[1]);
+                std::printf("text patch: %s %s\n", textpatch::path(argv[1]).c_str(), registered.c_str());
+                tr::AssetLibrary fresh(argv[1]);
+                tr::GameData freshData(fresh.gameDataPaths());
+                const tr::py::Object* context = tr::py::dictGet(freshData.global("generated.client.gamecontext", "lookup"), m.contextId);
+                check(context && tr::py::asInt(tr::py::item(context, 3)) == m.templateId && tr::py::asInt(tr::py::item(context, 1)) == 4,
+                      "gamecontext[" + std::to_string(m.contextId) + "] = " + tr::py::repr(context));
+                const tr::py::Object* templ = tr::py::dictGet(freshData.global("generated.client.maptemplate", "lookup"), m.templateId);
+                check(templ && tr::py::asString(templ) == name, "maptemplate[" + std::to_string(m.templateId) + "] = " + tr::py::repr(templ));
+                check(!fresh.mapFolder(name).empty(), "the asset library lists the map folder");
+                const tr::MapBundle bundle = tr::loadMap(fresh, name);
+                check(bundle.map.templateVersion == m.mapVersion && bundle.map.entities.empty() && bundle.map.majorVersion == 2 &&
+                          bundle.map.minorVersion == 45,
+                      ".map 2.45, template version " + std::to_string(bundle.map.templateVersion) + ", " +
+                          std::to_string(bundle.map.regions.size()) + " region(s)");
+                check(bundle.hasTerrain && bundle.terrain.header.version == 1 && bundle.terrain.header.patchesX == 5 &&
+                          bundle.terrain.header.patchesZ == 4 && bundle.terrain.boundedColumns() == 513 && bundle.terrain.boundedRows() == 385,
+                      "terrain: 5 x 4 patches, 513 x 385 samples in the bounds");
+                const tr::Terrain expected = buildNewTerrain(m);
+                double worst = 0;
+                for (uint32_t row = 0; row <= 384; row += 32)
+                    for (uint32_t column = 0; column <= 512; column += 32) {
+                        const float want = expected.worldHeightAt(row, column), got = bundle.terrain.worldHeightAt(row, column);
+                        worst = std::max(worst, double(std::fabs(want - got)));
+                    }
+                check(worst < 1e-4, "heights read back as built (worst " + std::to_string(worst) + " m)");
+                const tr::TerrainSample& middle = bundle.terrain.sampleAt(192, 256);
+                std::printf("middle sample: height %.3f m, exists %d walkable %d tribbles %d, layer %d opacity %d\n",
+                            bundle.terrain.worldHeightAt(192, 256), int(tr::terrainExists(middle.word)), int(tr::terrainWalkable(middle.word)),
+                            int(tr::terrainTribbles(middle.word)), int(middle.layer0.channelId), int(middle.layer0.opacity));
+                check(tr::terrainExists(middle.word) && tr::terrainWalkable(middle.word) && middle.layer0.channelId == 1,
+                      "samples exist, walkable, ground layer 1");
+                check(bundle.textureLayers.size() > 0 && bundle.lightsXml.size() > 0 && bundle.audioEmittersXml.size() > 0,
+                      std::to_string(bundle.textureLayers.size()) + " texture layers, lights.xml and audioemitters.xml");
+                check(validateNewMap(m, fresh, freshData, {}) != "", "creating the same map again is refused: " + validateNewMap(m, fresh, freshData, {}));
+            } catch (const std::exception& e) {
+                check(false, std::string("new map: ") + e.what());
+            }
+            std::printf("%d failure(s)\n", failures);
+            return failures ? 1 : 0;
+        }
         // RASA_UIRENDER=<uiid>/<uiid>/...[;<another branch>...] (or "*" for every root widget): draws those branches of
         // data\xml\Tabula_Rasa_UI_EXPORT.xml in turn with UiCanvas into <out.rgba> and exits; prints what could not be resolved.
         // RASA_UIHIDDEN=1 draws hidden widgets too, RASA_UIMOUSE=<x>,<y> puts the mouse there (logical), RASA_UISCREEN=<w>x<h> draws for that screen
@@ -393,6 +472,8 @@ int main(int argc, char** argv) {
                 if (a != std::string::npos && b > a) {
                     scene.previewTimedEffects = true;
                     scene.setEntityPackage(size_t(std::atoi(spec.c_str())), spec.substr(a + 1, b - a - 1));
+                    // RASA_PKGFIRE=<marker>: also fire that marker at the start (15 = Tick: what a BombEffect's DoExplosion sends).
+                    if (const char* f = envValue("RASA_PKGFIRE")) scene.firePackageMarker(uint32_t(std::atoi(f)));
                     scene.lightTime += float(std::atof(spec.c_str() + b + 1));
                 }
             }
@@ -484,9 +565,62 @@ int main(int argc, char** argv) {
                 for (const tr::GeoParameter& p : piece.parameters) std::printf("    %s = %s\n", p.key.c_str(), p.value.c_str());
             }
         }
+        // RASA_FXSCAN=1: every effect a model names (its highest SP_ variant): which (render mode, transform mode) techniques it has -
+        // F forward (0), S shadow (1), D deferred (5); static / skinned.
+        if (envValue("RASA_FXSCAN")) {
+            std::set<std::string> effects;
+            for (const std::string& name : assets.namesWithExtension(".fxc")) {
+                std::string base = name;
+                for (const char* suffix : {"SP_3.fxc", "SP_2b.fxc", "SP_2a.fxc", "SP_2.fxc", "SP_1.fxc"})
+                    if (base.size() > std::strlen(suffix) && tr::toLowerAscii(base).rfind(tr::toLowerAscii(suffix)) == base.size() - std::strlen(suffix)) {
+                        base = base.substr(0, base.size() - std::strlen(suffix));
+                        break;
+                    }
+                effects.insert(base);
+            }
+            for (const std::string& e : effects) {
+                const std::string file = tr::compiledEffectName(e + ".fx", [&](const std::string& n) { return assets.exists(n); });
+                if (file.empty()) continue;
+                const tr::EffectInfo info = tr::readEffectInfo(assets.read(file));
+                auto has = [&](int rm, int tm) { return info.hasTechnique(rm, tm) ? 'y' : '-'; };
+                std::printf("fx %-48s %-14s valid %d  F %c%c  S %c%c  D %c%c  phase %-12s (%zu techniques)\n", e.c_str(), file.substr(e.size()).c_str(),
+                            int(info.valid), has(0, 0), has(0, 1), has(1, 0), has(1, 1), has(5, 0), has(5, 1),
+                            info.defaultPhase.empty() ? "-" : info.defaultPhase.c_str(), info.techniques.size());
+            }
+            // RASA_FXSCAN=pieces: every shipped model piece the engine's technique rule leaves undrawn - a deferred-phase (Opaque) piece
+            // without a deferred technique for its transform mode, a forward-phase piece without a forward one - by effect and phase.
+            if (std::string(envValue("RASA_FXSCAN")) == "pieces") {
+                std::map<std::string, tr::EffectInfo> infos;
+                std::map<std::string, size_t> hidden;
+                std::map<std::string, std::string> example;
+                for (const std::string& name : assets.namesWithExtension(".geo")) {
+                    tr::GeoModel geo;
+                    try { geo = tr::readGeo(assets.read(name)); } catch (const std::exception&) { continue; }
+                    for (const tr::GeoPiece& piece : geo.pieces) {
+                        const std::string effect = tr::toLowerAscii(piece.effectName);
+                        if (!infos.count(effect)) {
+                            const std::string file = tr::compiledEffectName(effect, [&](const std::string& n) { return assets.exists(n); });
+                            infos[effect] = file.empty() ? tr::EffectInfo{} : tr::readEffectInfo(assets.read(file));
+                        }
+                        const tr::EffectInfo& info = infos[effect];
+                        if (!info.valid) continue;
+                        std::string phase;
+                        for (const tr::GeoParameter& gp : piece.parameters)
+                            if (gp.key == "Phase") phase = tr::toLowerAscii(gp.value);
+                        if (phase.empty()) phase = tr::toLowerAscii(info.defaultPhase);
+                        const int tm = piece.skinned ? 1 : 0;
+                        const bool deferredPhase = phase.empty() || phase == "opaque";
+                        if (deferredPhase ? info.hasTechnique(5, tm) : info.hasTechnique(0, tm)) continue;
+                        const std::string key = effect + (tm ? " skinned" : " static") + " phase " + (phase.empty() ? "opaque" : phase);
+                        if (!hidden[key]++) example[key] = name;
+                    }
+                }
+                for (const auto& [key, count] : hidden) std::printf("hidden %-70s %5zu  e.g. %s\n", key.c_str(), count, example[key].c_str());
+            }
+        }
         // RASA_PKGSCAN=1: parse every special-FX package; counts of accessory / particle / light events and failures.
         if (envValue("RASA_PKGSCAN")) {
-            size_t packages = 0, failed = 0, accessories = 0, particles = 0, lights = 0, beams = 0, opacities = 0, sounds = 0;
+            size_t packages = 0, failed = 0, accessories = 0, particles = 0, lights = 0, beams = 0, opacities = 0, sounds = 0, shakes = 0, hues = 0;
             std::map<uint32_t, size_t> tags;                     // every event chunk's tag (decoded or not)
             std::map<uint32_t, std::string> tagExample;
             std::map<uint32_t, std::map<uint32_t, size_t>> markers;   // tag -> first byte (the marker) -> events
@@ -506,11 +640,16 @@ int main(int argc, char** argv) {
                         if (!tagExample.count(t)) tagExample[t] = name;
                     }
                     accessories += p.accessories.size();
+                    // RASA_PKGSCAN=accyflags: each accessory event's version, bodyScale (v7) and minRelevance (v8).
+                    if (std::string(envValue("RASA_PKGSCAN")) == "accyflags")
+                        for (const tr::SfxAccessory& a : p.accessories)
+                            std::printf("accy v%u bodyScale %d minRelevance %g loop %d %s %s\n", a.version, int(a.bodyScale), a.minRelevance,
+                                        int(!a.loopAnimation.empty()), name.c_str(), a.mesh.c_str());
                     tracers += p.tracers.size();
                     towards += p.towards.size();
                     projectiles += p.projectiles.size();
                     for (const tr::SfxTracer& t : p.tracers) ++tracerTargets[t.target];
-                    for (const tr::SfxParticleTowards& t : p.towards) ++towardsTargets[t.sourceTarget * 100 + t.targetTarget];
+                    for (const tr::SfxParticleTowards& t : p.towards) ++towardsTargets[t.location * 100 + t.sourceAccessory];
                     particles += p.particles.size();
                     lights += p.lights.size();
                     beams += p.beams.size();
@@ -519,6 +658,14 @@ int main(int argc, char** argv) {
                     opacities += p.opacities.size();
                     transporters += p.transporters.size();
                     sounds += p.sounds.size();
+                    shakes += p.cameraShakes.size();
+                    hues += p.hueBodies.size();
+                    for (const tr::SfxScreenFilter& f : p.screenFilters)
+                        std::printf("screen filter package %s: marker %u type %u technique %u variant %u %u ms (+0x10 %u, %.2f) %s %s keys %zu %zu %zu %zu\n",
+                                    name.c_str(), f.marker, f.type, f.technique, f.variant, f.durationMs, f.value10, f.value20, f.overlay.c_str(),
+                                    f.distort.c_str(), f.intensity.keys.size(), f.alpha.keys.size(), f.distortion.keys.size(), f.overlayAlpha.keys.size());
+                    for (const tr::SfxHueBody& h : p.hueBodies)
+                        std::printf("hue body package %s: marker %u target %u %u ms colour %u %u %u\n", name.c_str(), h.marker, h.target, h.durationMs, h.r, h.g, h.b);
                     // RASA_PKGSCAN=transporters: packages with a TRN2 / TRNS overlay or an AOPC opacity event.
                     if (std::string(envValue("RASA_PKGSCAN")) == "transporters" && (!p.transporters.empty() || !p.opacities.empty())) {
                         std::printf("overlay package %s:", name.c_str());
@@ -526,7 +673,20 @@ int main(int argc, char** argv) {
                             std::printf(" [%s v%u marker %u %u ms %s / %s / %s proj %u / %u / %u cp %u]", t.two ? "TRN2" : "TRNS", t.version, t.marker,
                                         t.durationMs, t.diffuse.texture.c_str(), t.detail.texture.c_str(), t.decal.texture.c_str(),
                                         t.diffuse.projection, t.detail.projection, t.decal.projection, t.connectionPoint);
-                        for (const tr::SfxOpacity& o : p.opacities) std::printf(" [AOPC marker %u target %u %u ms]", o.marker, o.target, o.durationMs);
+                        // RASA_PKGCURVES=1: each TRN2 overlay's colour curves (loop flag and keys).
+                        if (envValue("RASA_PKGCURVES"))
+                            for (const tr::SfxTransporter& t : p.transporters) {
+                                const tr::SfxCurve* curves[4] = {&t.colourR, &t.colourG, &t.colourB, &t.colourA};
+                                for (int c = 0; c < 4; ++c) {
+                                    std::printf("\n    marker %u colour %c loop %d:", t.marker, "RGBA"[c], int(curves[c]->loop));
+                                    for (const auto& k : curves[c]->keys) std::printf(" %.3f:%.3f", k.first, k.second);
+                                }
+                            }
+                        for (const tr::SfxOpacity& o : p.opacities) {
+                            std::printf(" [AOPC marker %u target %u %u ms selector %u loop %d keys", o.marker, o.target, o.durationMs, o.unknown10, int(o.loop));
+                            for (const auto& k : o.keys) std::printf(" %.2f:%.2f", k.first, k.second);
+                            std::printf("]");
+                        }
                         std::printf("\n");
                     }
                     // RASA_PKGSCAN=projectiles: every PROJ with its fields (tr::SfxProjectile).
@@ -537,20 +697,42 @@ int main(int argc, char** argv) {
                                         name.c_str(), j.version, j.marker, j.projectile.c_str(), j.particle.c_str(), j.velocity, j.launchCp,
                                         j.targetCp, j.location, j.zombieDurationMs, j.animation.c_str(), j.loopAnimation.c_str(), j.accessoryCp,
                                         j.animationPackage.c_str(), j.loopAnimationPackage.c_str(), j.gravity, j.arrivalPackage.c_str());
+                    // RASA_PKGSCAN=bodyparticles: every PFX / PFXP / PFXS (tr::SfxParticle / SfxParticleAtBody).
+                    if (std::string(envValue("RASA_PKGSCAN")) == "bodyparticles") {
+                        for (const tr::SfxParticle& q : p.plainParticles)
+                            std::printf("PFX %s: %s v%u marker %u location %u cp %u accessory %u end cp %u orientation %u hue %d\n", name.c_str(),
+                                        q.file.c_str(), q.version, q.marker, q.location, q.startContactPoint, q.accessory, q.endContactPoint,
+                                        q.orientation, q.hue ? 1 : 0);
+                        for (const tr::SfxParticleAtBody& q : p.bodyParticles)
+                            std::printf("%s %s: %s v%u marker %u location %u hue %d\n", q.surface ? "PFXS" : "PFXP", name.c_str(), q.file.c_str(),
+                                        q.version, q.marker, q.location, q.hue ? 1 : 0);
+                    }
                     // RASA_PKGSCAN=accessories: every ACCY with its connection point, target mode and accessory selector.
                     if (std::string(envValue("RASA_PKGSCAN")) == "accessories")
                         for (const tr::SfxAccessory& a : p.accessories)
-                            std::printf("accessory %s: %s v%u marker %u cp %u target %u accessory %u\n", name.c_str(), a.mesh.c_str(), a.version,
-                                        a.marker, a.contactPoint, a.target, a.accessory);
+                            std::printf("accessory %s: %s v%u marker %u cp %u target %u accessory %u follow %d phases [%s | %s] [%s | %s] [%s | %s]\n",
+                                        name.c_str(), a.mesh.c_str(), a.version, a.marker, a.contactPoint, a.target, a.accessory, a.follow ? 1 : 0,
+                                        a.animation.c_str(), a.phaseAsset0.c_str(), a.loopAnimation.c_str(), a.phaseAsset1.c_str(),
+                                        a.endAnimation.c_str(), a.phaseAsset2.c_str());
+                    // RASA_PKGSCAN=shakes: every CAM! with its marker, target mode and near / far distances and magnitudes.
+                    if (std::string(envValue("RASA_PKGSCAN")) == "shakes")
+                        for (const tr::SfxCameraShake& c : p.cameraShakes)
+                            std::printf("shake %s marker %u target %u near %.2f / %.3f far %.2f / %.3f\n", name.c_str(), c.marker, c.target,
+                                        c.nearDist, c.nearMag, c.farDist, c.farMag);
+                    // RASA_PKGSCAN=sounds: every SND with its audio set, connection point and selector.
+                    if (std::string(envValue("RASA_PKGSCAN")) == "sounds")
+                        for (const tr::SfxSound& s : p.sounds)
+                            std::printf("sound %s: set %u marker %u target %u cp %u selector %u fade %d %.0f ms\n", name.c_str(), s.audioSet,
+                                        s.marker, s.target, s.connectionPoint, s.selector, s.fadeOnStop ? 1 : 0, s.fadeMs);
                     // RASA_PKGSCAN=tracers: packages with an accessory tracer or a particles-towards event, with their assets.
                     if (std::string(envValue("RASA_PKGSCAN")) == "tracers") {
                         for (const tr::SfxTracer& t : p.tracers)
                             std::printf("tracer package %s: %s target %u points %u -> %u, %u ms, + 0x28 %u, marker %u\n", name.c_str(), t.asset.c_str(),
                                         t.target, t.contactPoint1, t.contactPoint2, t.durationMs, t.value28, t.marker);
                         for (const tr::SfxParticleTowards& t : p.towards)
-                            if (t.sourceTarget == 0 && t.targetTarget == 0)
-                                std::printf("towards package %s: %s points %u -> %u, marker %u\n", name.c_str(), t.file.c_str(), t.sourceContactPoint,
-                                            t.targetContactPoint, t.marker);
+                            if (t.location == 0 && t.sourceAccessory == 0)
+                                std::printf("towards package %s: %s points %u -> %u, marker %u\n", name.c_str(), t.file.c_str(), t.startContactPoint,
+                                            t.endContactPoint, t.marker);
                     }
                     // RASA_PKGSCAN=timers: packages with a TIME event, with the markers and files of their particle attaches.
                     if (std::string(envValue("RASA_PKGSCAN")) == "timers" && !p.timers.empty()) {
@@ -575,8 +757,8 @@ int main(int argc, char** argv) {
                 std::printf("\n");
             }
             std::printf("pkg scan: %zu packages, %zu failed; %zu accessories, %zu particle attaches, %zu lights, %zu beams, %zu opacities, %zu "
-                        "transporter overlays, %zu sounds\n",
-                        packages, failed, accessories, particles, lights, beams, opacities, transporters, sounds);
+                        "transporter overlays, %zu sounds, %zu camera shakes, %zu hue bodies\n",
+                        packages, failed, accessories, particles, lights, beams, opacities, transporters, sounds, shakes, hues);
             std::printf("pkg BEAM events: %zu (version x10 + chain:", targetBeams);
             for (const auto& [v, n] : targetBeamVersions) std::printf(" %u x%zu", v, n);
             std::printf(")\n");
@@ -616,8 +798,14 @@ int main(int argc, char** argv) {
                             examples[type + " " + kind(m)].push_back(name + " (" + tr::animMarkerTypeName(int(m)) + ")");
                     };
                     for (const auto& a : p.accessories) note("accessory", a.marker);
-                    for (const auto& a : p.particles) note("particles", a.marker);
-                    for (const auto& l : p.lights) note(l.durationMs ? "light (timed)" : "light (persistent)", l.marker);
+                    for (const auto& a : p.particles) {
+                        note("particles", a.marker);
+                        if (a.accessory) note("particles on accessory " + std::to_string(a.accessory), a.marker);
+                    }
+                    for (const auto& l : p.lights) {
+                        note(l.durationMs ? "light (timed)" : "light (persistent)", l.marker);
+                        if (l.accessory) note("light on accessory " + std::to_string(l.accessory), l.marker);
+                    }
                     for (const auto& b : p.beams) note(b.durationMs ? "beam (timed)" : "beam (persistent)", b.marker);
                     for (const auto& t : p.timers) note("timer", t.marker);
                 } catch (const std::exception&) {
@@ -668,7 +856,7 @@ int main(int argc, char** argv) {
                         note(std::string("primitive ") + (g.primitive < 5 ? kPrimitives[g.primitive] : "other"), name);
                         if (g.sorted) note("sorted, order " + std::to_string(g.sortOrder), name);
                         if (g.zBias) note("zBias " + std::to_string(g.zBias), name);
-                        note(std::string("enabled ") + (g.enabled ? "yes" : "no") + ", flag " + std::to_string(g.unknownFlag) + ", v" + std::to_string(g.version), name);
+                        note(std::string("enabled ") + (g.enabled ? "yes" : "no") + ", fogEnabled " + std::to_string(g.fogEnabled) + ", v" + std::to_string(g.version), name);
                         if (!g.enabled) note("stored disabled", name);
                         std::set<std::string> kinds;
                         walk(g.op, kinds);
@@ -743,10 +931,14 @@ int main(int argc, char** argv) {
                     std::function<void(const tr::ParticleOperator&, int)> tree = [&](const tr::ParticleOperator& op, int depth) {
                         std::printf("%*s%s%s", depth * 2, "", tag(op.tag).c_str(), op.enabled ? "" : " (off)");
                         if (op.kind == tr::ParticleOperatorKind::Emit || op.kind == tr::ParticleOperatorKind::EmitFromParticle)
-                            std::printf(" rate %s lifetime %s", gen(op.emitter.rate).c_str(), gen(op.emitter.lifetime).c_str());
+                            std::printf(" rate %s lifetime %s size %s growth %s velocity %s stretch %s colour %s", gen(op.emitter.rate).c_str(),
+                                        gen(op.emitter.lifetime).c_str(), gen(op.emitter.size).c_str(), gen(op.emitter.growth).c_str(),
+                                        gen(op.emitter.velocity).c_str(), gen(op.emitter.stretch).c_str(), gen(op.emitter.colour).c_str());
                         if (op.kind == tr::ParticleOperatorKind::Sequence)
                             for (const tr::ParticleStage& st : op.stages) std::printf(" [%.2f -> %d]", st.time, st.child);
                         if (op.kind == tr::ParticleOperatorKind::ApplyAfter) std::printf(" after %.2f", op.time);
+                        if (op.kind == tr::ParticleOperatorKind::TargetColour || op.kind == tr::ParticleOperatorKind::TargetAlpha)
+                            std::printf(" target %.3f %.3f %.3f %.3f rate %.3f", op.target.x, op.target.y, op.target.z, op.target.w, op.time);
                         if (op.kind == tr::ParticleOperatorKind::Vortex || op.kind == tr::ParticleOperatorKind::Gravity ||
                             op.kind == tr::ParticleOperatorKind::Accelerate)
                             std::printf(" vector %.2f %.2f %.2f axis %.2f %.2f %.2f coefficient %.4f", op.vector.x, op.vector.y, op.vector.z,
@@ -1156,7 +1348,9 @@ int main(int argc, char** argv) {
             try {
                 const tr::SfxPackage p = tr::readSfxPackage(assets.read(pkg));
                 for (const tr::SfxAccessory& a : p.accessories)
-                    std::printf("pkg %s accessory mesh %s anim %s package %s\n", pkg, a.mesh.c_str(), a.animation.c_str(), a.package.c_str());
+                    std::printf("pkg %s accessory mesh %s anim %s package %s marker %u target %u cp %u accessory %u follow %d loop %s end %s\n", pkg,
+                                a.mesh.c_str(), a.animation.c_str(), a.package.c_str(), a.marker, a.target, a.contactPoint, a.accessory, int(a.follow),
+                                a.loopAnimation.c_str(), a.endAnimation.c_str());
                 for (const tr::SfxParticleAttach& a : p.particles)
                     std::printf("pkg %s particles %s target %u contact point %u (v%u, marker %u, unknown2 %u, flag %d)\n", pkg, a.file.c_str(), a.target,
                                 a.contactPoint, a.version, a.marker, a.accessory, int(a.flag));
@@ -1164,8 +1358,8 @@ int main(int argc, char** argv) {
                     std::printf("pkg %s tracer %s target %u points %u -> %u, %u ms, + 0x28 %u (v%u, marker %u)\n", pkg, t.asset.c_str(), t.target,
                                 t.contactPoint1, t.contactPoint2, t.durationMs, t.value28, t.version, t.marker);
                 for (const tr::SfxParticleTowards& t : p.towards)
-                    std::printf("pkg %s towards %s from %u:%u to %u:%u (v%u, marker %u, flag %d)\n", pkg, t.file.c_str(), t.sourceTarget,
-                                t.sourceContactPoint, t.targetTarget, t.targetContactPoint, t.version, t.marker, int(t.flag29));
+                    std::printf("pkg %s towards %s from %u:%u to %u:%u (v%u, marker %u, flag %d)\n", pkg, t.file.c_str(), t.location,
+                                t.startContactPoint, t.sourceAccessory, t.endContactPoint, t.version, t.marker, int(t.hue));
                 std::printf("pkg %s: %zu lights\n", pkg, p.lights.size());
                 for (const tr::SfxLight& l : p.lights) {
                     std::printf("  light duration %u ms target %u contact point %u spot %d shadows %d priority %.2f\n", l.durationMs,
@@ -1182,44 +1376,18 @@ int main(int argc, char** argv) {
                 std::printf("pkg %s: %s\n", pkg, e.what());
             }
         }
-        // RASA_CFGKEYTEST=<empty folder>: the archives in the order the game takes them (tr::configKeyOrder: the first wins), then
-        // registerPatchArchive on a copy of the stock tabula_rasa.cfg (tabula_rasa.cfg.rasaedit-original) in that folder: added, then a
-        // losing key (AAA_RasaEdit) renamed; each time the patch key must be taken first and the other lines unchanged.
+        // RASA_CFGKEYTEST=<folder>: the archives in the order the game takes them (tr::configKeyOrder: the first wins), then
+        // registerPatchArchive on that folder, a test game root holding tabula_rasa.cfg and a mods/ tree (GameConfig.h modcfg: moves an
+        // old data/rasaedit_patch.glm / rasaedit_text.zip into mods/rasaedit, then writes the mods' [Paths] / [Data] lines). Prints what
+        // it did, RasaEdit's patch key and whether the game takes it before its own archives - compare the cfg with the client mod
+        // loader's (modloader.py SyncArchives) on a copy of the same folder: they must be byte-identical.
         if (const char* folder = envValue("RASA_CFGKEYTEST")) {
             for (size_t k = 0; k < assets.archives().size(); ++k)
                 std::printf("cfg order %zu: %s\n", k, assets.archives()[k].configKey.c_str());
-            namespace fs = std::filesystem;
-            const fs::path dir = fs::u8path(folder), cfg = dir / "tabula_rasa.cfg";
-            fs::create_directories(dir);
-            fs::copy_file(fs::u8path(argv[1]) / "tabula_rasa.cfg.rasaedit-original", cfg, fs::copy_options::overwrite_existing);
-            auto keyLines = [&]() {
-                std::ifstream in(cfg);
-                std::vector<std::string> lines;
-                for (std::string l; std::getline(in, l);) lines.push_back(l);
-                return lines;
-            };
-            const std::vector<std::string> before = keyLines();
-            std::printf("cfg test: %s\n", registerPatchArchive(dir.string()).c_str());
-            std::printf("cfg test: key %s, taken first %s, %zu -> %zu lines\n", patchArchiveKey(dir.string()).c_str(),
-                        patchArchiveWins(dir.string()) ? "yes" : "NO", before.size(), keyLines().size());
-            // A losing key: rewrite the line to AAA_RasaEdit (taken after Mesh10 with the stock keys).
-            {
-                std::vector<std::string> lines = keyLines();
-                for (std::string& l : lines)
-                    if (l.find("rasaedit_patch.glm") != std::string::npos) l = "AAA_RasaEdit = \"data/rasaedit_patch.glm\"";
-                std::ofstream out(cfg, std::ios::binary);
-                for (const std::string& l : lines) out << l << "\n";
-            }
-            std::printf("cfg test: AAA_RasaEdit taken first %s\n", patchArchiveWins(dir.string()) ? "yes" : "no");
-            std::printf("cfg test: %s\n", registerPatchArchive(dir.string()).c_str());
-            const std::vector<std::string> after = keyLines();
-            size_t changed = 0;
-            for (size_t i = 0; i < std::min(before.size(), after.size()); ++i) changed += before[i] != after[i];
-            std::printf("cfg test: key %s, taken first %s, lines %zu (stock %zu), %zu line(s) differ from the stock file\n",
-                        patchArchiveKey(dir.string()).c_str(), patchArchiveWins(dir.string()) ? "yes" : "NO", after.size(), before.size(),
-                        changed);
-        }
-        // RASA_WSSURVEY=1: per bone volume kind, whether the model's property group with id = that bone's index names a WSName (the
+            std::printf("cfg test: %s\n", registerPatchArchive(folder).c_str());
+            std::printf("cfg test: second run: %s\n", registerPatchArchive(folder).c_str());
+            std::printf("cfg test: patch key %s, before the game's %s\n", patchArchiveKey(folder).c_str(), patchArchiveWins(folder) ? "yes" : "no");
+        }        // RASA_WSSURVEY=1: per bone volume kind, whether the model's property group with id = that bone's index names a WSName (the
         // client's WalkableSurfaceManager::AddWalkableSurfaces, FUN_00925590 / FUN_00940840, looks it up that way), and which property
         // groups name a WSName on a bone without a volume.
         if (envValue("RASA_WSSURVEY")) {
@@ -1510,7 +1678,7 @@ int main(int argc, char** argv) {
                             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
                 for (const ImportedFile& f : result.files) std::printf("  %s (%zu bytes): %s\n", f.name.c_str(), f.data.size(), f.note.c_str());
                 for (const std::string& w : result.warnings) std::printf("gltf import warning: %s\n", w.c_str());
-                // RASA_GLTFPATCH=1: the imported files into the game's patch archive (data/rasaedit_patch.glm), registered in
+                // RASA_GLTFPATCH=1: the imported files into the game's patch archive (mods/rasaedit/archives/rasaedit_patch.glm), registered in
                 // tabula_rasa.cfg - what the Blender panel's two buttons do. Changes the game folder.
                 // RASA_GLTFPATCHONLY=<.ext,.ext>: only the imported files with those extensions (e.g. just the edited .mkr / .anm,
                 // leaving the rebuilt model out of the archive).
@@ -1765,6 +1933,33 @@ int main(int argc, char** argv) {
             }
             for (const auto& n : byName) std::printf("zero-colour summary: %4zu  %s\n", n.second, n.first.c_str());
         }
+        // RASA_ALPHATESTSCAN=1: alpha-tested pieces (AlphaTestEnable true) by effect: how many have a vertex alpha below 255 (the game's
+        // cut-out multiplies it in for some effects).
+        if (envValue("RASA_ALPHATESTSCAN")) {
+            std::map<std::string, std::pair<size_t, size_t>> byEffect;
+            for (const std::string& name : assets.namesWithExtension(".geo")) {
+                tr::GeoModel geo;
+                try {
+                    geo = tr::readGeo(assets.read(name));
+                } catch (const std::exception&) {
+                    continue;
+                }
+                for (const tr::GeoPiece& piece : geo.pieces) {
+                    bool test = false;
+                    for (const tr::GeoParameter& gp : piece.parameters) test = test || (gp.key == "AlphaTestEnable" && gp.value == "true");
+                    if (!test) continue;
+                    uint32_t low = 255;
+                    for (const tr::GeoVertex& v : piece.vertices) low = std::min(low, v.colour >> 24);
+                    auto& c = byEffect[piece.effectName];
+                    ++c.first;
+                    if (low < 255) {
+                        ++c.second;
+                        std::printf("alpha-test piece with vertex alpha %u: %s (%s)\n", low, name.c_str(), piece.effectName.c_str());
+                    }
+                }
+            }
+            for (const auto& e : byEffect) std::printf("alpha-test summary: %-50s %4zu pieces, %4zu with vertex alpha < 255\n", e.first.c_str(), e.second.first, e.second.second);
+        }
         // RASA_NEAR=x,z,radius: map entities within the radius (horizontal), with model, position and scale.
         if (const char* near = envValue("RASA_NEAR")) {
             float x = 0, z = 0, radius = 20;
@@ -1842,7 +2037,7 @@ int main(int argc, char** argv) {
                     const float start = 0.9f * maxDistance;
                     if (d > start) alpha = std::clamp(1.0f - (d - radius - start) / (maxDistance - start), 0.0f, 1.0f);
                 }
-                std::printf("fade %zu layer %d d %.1f r %.1f alpha %.3f at %.2f %.2f %.2f\n", k, layer, d, radius, alpha, e.location.x, e.location.y,
+                std::printf("fade %zu layer %d d %.3f r %.3f alpha %.3f at %.2f %.2f %.2f\n", k, layer, d, radius, alpha, e.location.x, e.location.y,
                             e.location.z);
             }
         }
@@ -1969,6 +2164,54 @@ int main(int argc, char** argv) {
         }
         // RASA_PARAMSCAN=<effect prefix>: value counts of every material parameter of pieces whose effect starts with the
         // prefix (lower case, e.g. "trdiff"), over every model; texture names are summarised as "<texture>".
+        // RASA_TRIBBLESCAN=1: every map's clutter models (tribbleset.tab, TribbleLayer): formats, the Swaying flag, sway rate / amplitude,
+        // casts-shadows, and the effects / stored gSwayRate / gSwayAmplitude of their meshes' pieces.
+        if (envValue("RASA_TRIBBLESCAN")) {
+            std::map<std::string, size_t> counts;
+            std::map<std::string, std::string> meshInfo;
+            for (const std::string& map : assets.mapNames()) {
+                std::vector<tr::TribbleSet> sets;
+                try {
+                    tr::GlmArchive glm(assets.terrainArchivePath(map));
+                    sets = tr::readTribbleSets(glm);
+                } catch (const std::exception&) {
+                    continue;
+                }
+                for (const tr::TribbleSet& set : sets)
+                    for (const tr::TribbleLayer& t : set.tribbleVec) {
+                        ++counts["format " + std::to_string(set.format)];
+                        char key[160];
+                        std::snprintf(key, sizeof key, "swaying %d, rate %g, amplitude %g, casts shadows %d", tr::tribbleSwaying(t) ? 1 : 0, t.swayRate,
+                                      t.swayAmplitude, int(t.castsShadows));
+                        ++counts[key];
+                        if (!meshInfo.count(t.geoName)) {
+                            std::string info;
+                            try {
+                                const tr::GeoModel geo = tr::readGeo(assets.read(t.geoName));
+                                for (const tr::GeoPiece& piece : geo.pieces) {
+                                    std::string rate = "-", amplitude = "-";
+                                    for (const tr::GeoParameter& gp : piece.parameters) {
+                                        if (gp.key == "gSwayRate") rate = gp.value;
+                                        if (gp.key == "gSwayAmplitude") amplitude = gp.value;
+                                    }
+                                    info += " [" + piece.effectName + " rate " + rate + " amp " + amplitude + "]";
+                                }
+                            } catch (const std::exception&) {
+                                info = " (not read)";
+                            }
+                            meshInfo[t.geoName] = info;
+                        }
+                        ++counts["mesh:" + std::string(tr::tribbleSwaying(t) ? "swaying " : "still ") + meshInfo[t.geoName]];
+                        // RASA_TRIBBLESCAN=<map>: that map's models one by one.
+                        if (std::string(envValue("RASA_TRIBBLESCAN")) == map)
+                            std::printf("  %s / %s: swaying %d rate %g amplitude %g casts shadows %d fade %g density %g\n", set.name.c_str(),
+                                        t.geoName.c_str(), tr::tribbleSwaying(t) ? 1 : 0, t.swayRate, t.swayAmplitude, int(t.castsShadows),
+                                        t.fadeDistance, t.density);
+                    }
+            }
+            for (const auto& c : counts) std::printf("[%zu] %s\n", c.second, c.first.c_str());
+            return 0;
+        }
         if (const char* prefix = envValue("RASA_PARAMSCAN")) {
             std::map<std::string, std::map<std::string, size_t>> counts;     // "effect | key" -> value -> pieces
             for (const std::string& name : assets.namesWithExtension(".geo")) {
@@ -1984,6 +2227,9 @@ int main(int argc, char** argv) {
                     for (const tr::GeoParameter& gp : piece.parameters) {
                         const bool isTexture = gp.key.size() > 7 && gp.key.compare(gp.key.size() - 7, 7, "Texture") == 0;
                         ++counts[effect + " | " + gp.key][isTexture ? (gp.value.empty() ? "<none>" : "<texture>") : gp.value];
+                        // RASA_PARAMFIND=<key>=<value> (with RASA_PARAMSCAN): also name the models whose pieces set it.
+                        if (const char* find = envValue("RASA_PARAMFIND"))
+                            if (gp.key + "=" + gp.value == find) std::printf("  %s: %s\n", name.c_str(), piece.pieceName.c_str());
                     }
                 }
             }
@@ -2172,7 +2418,7 @@ int main(int argc, char** argv) {
                 destructible.classId = 3896;
                 destructible.position = tr::Vec3{4, 5, 6};
                 destructible.name = "save test destructible";
-                destructible.destructible = DestructibleSettings{100, 22, 3, 1};
+                destructible.destructible = DestructibleSettings{100, 22, 3, 1, database->hasColumn("world_destructible", "sealed")};
                 edited.objects.push_back(destructible);
                 const bool emitters = database->hasTable("map_emitter");
                 if (emitters) {
@@ -2257,6 +2503,10 @@ int main(int argc, char** argv) {
                 type.formation = 1;
                 type.spacing = 2.0;
                 type.engageRange = 25.0;
+                if (database->hasColumn("npc_squad_type", "tether")) {
+                    type.tether = 12.5;
+                    type.leaderBystander = true;
+                }
                 type.members = {SquadMember{1, c1, 1, 1}, SquadMember{2, c2, 2, 3}};
                 SquadPath path;
                 path.id = next("npc_squad_path", edited.squadPaths);
@@ -2656,6 +2906,18 @@ int main(int argc, char** argv) {
                         target->hasScale = true;
                         target->scale = 1.75;
                     }
+                    // creature_tint (development f9130175): the target gets its own hue (hue2 NULL), the new creature a no-tint row, and
+                    // another creature's existing row is removed.
+                    const bool tintTable = database->hasTable("creature_tint");
+                    int32_t untintedId = 0;
+                    if (tintTable) {
+                        target->hasTint = true;
+                        target->tintHasHue = true;
+                        target->tintHue = 0xff3366ccu;
+                        target->tintHasHue2 = false;
+                        for (CreatureDefinition& d : edited)
+                            if (d.hasTint && &d != target) { untintedId = d.creature.id; d.hasTint = false; break; }
+                    }
                     const int32_t expectLevel = target->creature.level, expectAction8 = target->creature.action8;
                     CreatureDefinition added = *target;
                     added.creature.id = edited.back().creature.id + 1;
@@ -2664,6 +2926,7 @@ int main(int argc, char** argv) {
                     added.stat = CreatureStat{1, 2, 3, 4, 5};
                     if (barkTable) added.barks = {852};
                     added.hasScale = false;
+                    if (tintTable) added.tintHasHue = false;                  // a row with no tint
                     edited.push_back(added);
                     WorldDatabase::SaveSummary summary;
                     std::string error;
@@ -2684,6 +2947,17 @@ int main(int argc, char** argv) {
                         }
                         barksOk = targetOk && addedOk;
                         std::printf("creature save test: barks %s\n", barksOk ? "match" : "DIFFER");
+                    }
+                    if (tintTable) {
+                        bool targetOk = false, addedOk = false, removedOk = untintedId == 0;
+                        for (const CreatureDefinition& d : database->creatureDefinitions()) {
+                            if (d.creature.id == id) targetOk = d.hasTint && d.tintHasHue && d.tintHue == 0xff3366ccu && !d.tintHasHue2;
+                            if (d.creature.id == added.creature.id) addedOk = d.hasTint && !d.tintHasHue && !d.tintHasHue2;
+                            if (untintedId != 0 && d.creature.id == untintedId) removedOk = !d.hasTint;
+                        }
+                        const bool drawn = c && c->hasTint && c->tintHasHue && c->tintHue == 0xff3366ccu;
+                        std::printf("creature save test: tint %s (own hue %d, no-tint row %d, row %d removed %d, creature row %d)\n",
+                                    targetOk && addedOk && removedOk && drawn ? "matches" : "DIFFERS", targetOk, addedOk, untintedId, removedOk, drawn);
                     }
                     if (scaleTable)
                         std::printf("creature save test: scale %s\n",
@@ -2890,6 +3164,154 @@ int main(int argc, char** argv) {
             std::printf("entities whose class casts no shadow (vizsetting castsShadowFlag 0): %zu\n", noCast);
         }
         std::printf("models: %zu loaded, %zu failed, %zu total; textures %zu\n", scene.modelsLoaded(), scene.modelsFailed(), scene.modelsTotal(), scene.texturesLoaded());
+        // RASA_BOUNDSCHECK=1: per map entity with a loaded model, how far the .map's stored bounds (StaticBodySetBounds) reach past the
+        // model's solid geometry and past its pieces' BBOX union (the game's body box), and whether they take in the entity's attached
+        // lights (positions, or the range spheres) - summary for entities with and without lights, then lit examples by mesh.
+        if (envValue("RASA_BOUNDSCHECK")) {
+            struct Stat { size_t n = 0, pastGeo = 0, pastPieces = 0, holdsLights = 0, holdsRanges = 0; };
+            Stat lit, unlit;
+            std::set<std::string> shown;
+            std::set<std::string> shownUnlit, shownPsysMiss;
+            std::map<std::string, std::pair<size_t, float>> unlitNoPsys;   // mesh -> (entities larger than the pieces, largest overshoot)
+            size_t unlitByPsys[2][2] = {};          // [has particle mounts][box > 0.5 m past the pieces]
+            auto mesh0 = [&](const tr::MapEntity& e) { return data.classMeshName(e.classId); };
+            // A .pfx's own bounds: the PSYS's BBOX chunk (the last BBOX in the file; trformats' reader skips it). Header: tag, size,
+            // version, 0; version 2 starts with an isEmpty byte, then min, max (as the .geo BBOX).
+            std::map<std::string, std::optional<tr::Bounds>> psysBox;
+            auto pfxBounds = [&](const std::string& file) -> std::optional<tr::Bounds> {
+                auto it = psysBox.find(file);
+                if (it != psysBox.end()) return it->second;
+                std::optional<tr::Bounds> out;
+                try {
+                    const tr::Bytes b = assets.read(file);
+                    for (size_t at = b.size() >= 4 ? b.size() - 4 : 0; at-- > 0;) {
+                        const bool tag = (b[at] == 'B' && b[at + 1] == 'B' && b[at + 2] == 'O' && b[at + 3] == 'X') ||
+                                         (b[at] == 'X' && b[at + 1] == 'O' && b[at + 2] == 'B' && b[at + 3] == 'B');
+                        if (!tag || at + 16 > b.size()) continue;
+                        uint32_t version;
+                        std::memcpy(&version, &b[at + 8], 4);
+                        size_t q = at + 16 + (version == 2 ? 1 : 0);
+                        if (q + 24 > b.size()) break;
+                        float f[6];
+                        std::memcpy(f, &b[q], 24);
+                        out = tr::Bounds{tr::Vec3{f[0], f[1], f[2]}, tr::Vec3{f[3], f[4], f[5]}};
+                        break;
+                    }
+                } catch (const std::exception&) {}
+                psysBox[file] = out;
+                return out;
+            };
+            size_t psysFits = 0, psysTotal = 0;
+            auto beyond = [](const tr::Bounds& outer, const tr::Bounds& inner) {   // largest distance outer reaches past inner on any side
+                return std::max({inner.min.x - outer.min.x, inner.min.y - outer.min.y, inner.min.z - outer.min.z,
+                                 outer.max.x - inner.max.x, outer.max.y - inner.max.y, outer.max.z - inner.max.z});
+            };
+            auto inside = [](const tr::Bounds& b, const tr::Vec3& p, float pad) {
+                return p.x >= b.min.x - pad && p.y >= b.min.y - pad && p.z >= b.min.z - pad && p.x <= b.max.x + pad && p.y <= b.max.y + pad && p.z <= b.max.z + pad;
+            };
+            for (size_t k = 0; k < map.map.entities.size(); ++k) {
+                const tr::MapEntity& e = map.map.entities[k];
+                tr::Bounds geo, pieces;
+                if (!e.hasBounds || !scene.entityModelBounds(k, geo)) continue;
+                const bool hasPieces = scene.entityPieceBounds(k, pieces);
+                const std::vector<SceneView::AttachedLight> lights = scene.entityAttachedLights(k);
+                Stat& st = lights.empty() ? unlit : lit;
+                ++st.n;
+                const float pastGeo = beyond(e.bounds, geo), pastPieces = hasPieces ? beyond(e.bounds, pieces) : 0.0f;
+                if (pastGeo > 0.5f) ++st.pastGeo;
+                if (pastPieces > 0.5f) ++st.pastPieces;
+                // Lights into the entity's own space (inverse of placementMatrix: rotation transposed, divided by the scale).
+                const Mat4 r = rotationMatrix(e.orientation);
+                const float sc = e.scale != 0 ? e.scale : 1.0f;
+                bool allPos = true, allRange = true;
+                std::string lightText;
+                for (const SceneView::AttachedLight& a : lights) {
+                    const tr::Vec3 d = subtract(a.light.position, e.location);
+                    const tr::Vec3 local{(r.row0.x * d.x + r.row1.x * d.y + r.row2.x * d.z) / sc, (r.row0.y * d.x + r.row1.y * d.y + r.row2.y * d.z) / sc,
+                                         (r.row0.z * d.x + r.row1.z * d.y + r.row2.z * d.z) / sc};
+                    if (!inside(e.bounds, local, 0.05f)) allPos = false;
+                    const float rr = a.light.range / sc;
+                    if (!inside(e.bounds, tr::Vec3{local.x - rr, local.y - rr, local.z - rr}, 0.05f) ||
+                        !inside(e.bounds, tr::Vec3{local.x + rr, local.y + rr, local.z + rr}, 0.05f)) allRange = false;
+                    char t[96];
+                    std::snprintf(t, sizeof t, " [%.1f %.1f %.1f r%.1f]", local.x, local.y, local.z, rr);
+                    lightText += t;
+                }
+                if (lights.empty() && hasPieces) {          // unlit: does the model carry particle systems, and is the box larger?
+                    const auto mounts = scene.entityParticleMounts(k);
+                    const bool big = pastPieces > 0.5f;
+                    ++unlitByPsys[mounts.empty() ? 0 : 1][big ? 1 : 0];
+                    if (big && !mounts.empty()) {             // pieces + every system's BBOX at its contact point (model space)
+                        tr::Bounds u = pieces;
+                        bool all = true;
+                        for (const auto& [file, local] : mounts) {
+                            std::optional<tr::Bounds> pb = pfxBounds(file);
+                            if (!pb) { all = false; continue; }
+                            if (pb->min.x > pb->max.x) {        // empty BBOX (min +FLT_MAX, max -FLT_MAX): a 1 m cube in world units
+                                const float h = 1.0f / (e.scale != 0 ? e.scale : 1.0f);
+                                pb = tr::Bounds{tr::Vec3{-h, -h, -h}, tr::Vec3{h, h, h}};
+                                const tr::Vec3 c{local.row0.w, local.row1.w, local.row2.w};
+                                for (int ax = 0; ax < 8; ++ax) {
+                                    const tr::Vec3 v{c.x + ((ax & 1) ? h : -h), c.y + ((ax & 2) ? h : -h), c.z + ((ax & 4) ? h : -h)};
+                                    u.min = tr::Vec3{std::min(u.min.x, v.x), std::min(u.min.y, v.y), std::min(u.min.z, v.z)};
+                                    u.max = tr::Vec3{std::max(u.max.x, v.x), std::max(u.max.y, v.y), std::max(u.max.z, v.z)};
+                                }
+                                continue;
+                            }
+                            for (int c = 0; c < 8; ++c) {
+                                const tr::Vec3 v = transformPoint(local, tr::Vec3{(c & 1) ? pb->max.x : pb->min.x, (c & 2) ? pb->max.y : pb->min.y,
+                                                                                  (c & 4) ? pb->max.z : pb->min.z});
+                                u.min = tr::Vec3{std::min(u.min.x, v.x), std::min(u.min.y, v.y), std::min(u.min.z, v.z)};
+                                u.max = tr::Vec3{std::max(u.max.x, v.x), std::max(u.max.y, v.y), std::max(u.max.z, v.z)};
+                            }
+                        }
+                        ++psysTotal;
+                        const float off = std::max({std::fabs(u.min.x - e.bounds.min.x), std::fabs(u.min.y - e.bounds.min.y), std::fabs(u.min.z - e.bounds.min.z),
+                                                    std::fabs(u.max.x - e.bounds.max.x), std::fabs(u.max.y - e.bounds.max.y), std::fabs(u.max.z - e.bounds.max.z)});
+                        if (all && off < 0.2f) ++psysFits;
+                        else if (shownPsysMiss.insert(mesh0(e)).second)
+                            std::printf("psys miss: %s off %.2f%s  map (%.1f %.1f %.1f)-(%.1f %.1f %.1f) union (%.1f %.1f %.1f)-(%.1f %.1f %.1f)\n",
+                                        mesh0(e).c_str(), off, all ? "" : " (a .pfx without BBOX)", e.bounds.min.x, e.bounds.min.y, e.bounds.min.z,
+                                        e.bounds.max.x, e.bounds.max.y, e.bounds.max.z, u.min.x, u.min.y, u.min.z, u.max.x, u.max.y, u.max.z);
+                    }
+                    if (big && mounts.empty()) {
+                        auto& [count, most] = unlitNoPsys[mesh0(e)];
+                        ++count;
+                        most = std::max(most, pastPieces);
+                    }
+                    if (big && shownUnlit.insert(mesh0(e)).second && shownUnlit.size() <= 60) {
+                        std::string mountText;
+                        for (const auto& [file, local] : mounts) {
+                            char t[160];
+                            std::snprintf(t, sizeof t, " [%s at %.1f %.1f %.1f]", file.c_str(), local.row0.w, local.row1.w, local.row2.w);
+                            mountText += t;
+                        }
+                        std::printf("unlit: %s (entity %zu, scale %.2f) past pieces %.1f m\n   map    (%.1f %.1f %.1f)-(%.1f %.1f %.1f)\n"
+                                    "   pieces (%.1f %.1f %.1f)-(%.1f %.1f %.1f)\n   solid  (%.1f %.1f %.1f)-(%.1f %.1f %.1f)\n   psys%s\n",
+                                    mesh0(e).c_str(), k, e.scale, pastPieces, e.bounds.min.x, e.bounds.min.y, e.bounds.min.z, e.bounds.max.x,
+                                    e.bounds.max.y, e.bounds.max.z, pieces.min.x, pieces.min.y, pieces.min.z, pieces.max.x, pieces.max.y,
+                                    pieces.max.z, geo.min.x, geo.min.y, geo.min.z, geo.max.x, geo.max.y, geo.max.z,
+                                    mountText.empty() ? " none" : mountText.c_str());
+                    }
+                }
+                if (!lights.empty() && allPos) ++st.holdsLights;
+                if (!lights.empty() && allRange) ++st.holdsRanges;
+                const std::string mesh = data.classMeshName(e.classId);
+                if (!lights.empty() && shown.insert(mesh).second && shown.size() <= 25)
+                    std::printf("bounds: %s\n   map    (%.1f %.1f %.1f)-(%.1f %.1f %.1f)\n   solid  (%.1f %.1f %.1f)-(%.1f %.1f %.1f)\n"
+                                "   pieces (%.1f %.1f %.1f)-(%.1f %.1f %.1f)\n   lights%s\n",
+                                mesh.c_str(), e.bounds.min.x, e.bounds.min.y, e.bounds.min.z, e.bounds.max.x, e.bounds.max.y, e.bounds.max.z,
+                                geo.min.x, geo.min.y, geo.min.z, geo.max.x, geo.max.y, geo.max.z, pieces.min.x, pieces.min.y, pieces.min.z,
+                                pieces.max.x, pieces.max.y, pieces.max.z, lightText.c_str());
+            }
+            for (const auto& [mesh, cm] : unlitNoPsys) std::printf("unlit no psys: %4zu  %6.1f m  %s\n", cm.first, cm.second, mesh.c_str());
+            std::printf("bounds psys: %zu of %zu larger boxes = pieces + the systems' BBOX within 0.2 m\n", psysFits, psysTotal);
+            std::printf("bounds unlit: no particle systems %zu fit / %zu larger; with particle systems %zu fit / %zu larger\n",
+                        unlitByPsys[0][0], unlitByPsys[0][1], unlitByPsys[1][0], unlitByPsys[1][1]);
+            for (const auto& [name, st] : {std::pair<const char*, Stat>{"with lights", lit}, {"without lights", unlit}})
+                std::printf("bounds summary %s: %zu entities; map box > 0.5 m past solid geometry %zu, past the pieces' BBOX %zu; holds the light "
+                            "positions %zu, holds the range spheres %zu\n", name, st.n, st.pastGeo, st.pastPieces, st.holdsLights, st.holdsRanges);
+        }
         ViewCamera& cam = scene.camera();
         cam.position = tr::Vec3{float(std::atof(argv[7])), float(std::atof(argv[8])), float(std::atof(argv[9]))};
         const tr::Vec3 to = subtract(tr::Vec3{float(std::atof(argv[10])), float(std::atof(argv[11])), float(std::atof(argv[12]))}, cam.position);
@@ -2897,6 +3319,11 @@ int main(int argc, char** argv) {
         cam.pitch = std::atan2(to.y, std::sqrt(to.x * to.x + to.z * to.z));
         if (const char* fov = envValue("RASA_FOV")) cam.fovY = float(std::atof(fov)) * 3.14159265f / 180.0f;   // vertical, degrees
         if (argc > 13) scene.showPlaceholders = false;
+        // With RASA_FADEDUMP: the scene's own fade (SceneView::entityDistanceAlpha, from the model's pieces once loaded) for every entity
+        // not fully opaque at the camera.
+        if (envValue("RASA_FADEDUMP"))
+            for (size_t k = 0; k < map.map.entities.size(); ++k)
+                if (const float a = scene.entityFadeAlpha(k); a < 0.999f) std::printf("scenefade %zu alpha %.3f\n", k, a);
         if (!scene.skies().empty()) {
             const SceneLighting active = scene.lighting();
             std::printf("sky at the camera: %s%s; hemi top %.2f %.2f %.2f, sun %.2f %.2f %.2f\n", scene.skies()[std::min(scene.activeSkyIndex(), scene.skies().size() - 1)].name.c_str(),
@@ -2940,6 +3367,7 @@ int main(int argc, char** argv) {
         if (envValue("RASA_NOBEAMS")) scene.showBeams = false;            // no accessory beams
         if (envValue("RASA_NOSTATEFX")) scene.showStateEffects = false;   // no use-state particles / lights of server objects
         if (envValue("RASA_NOTERRAIN")) scene.showTerrain = false;
+        if (envValue("RASA_WALKABLEMASK")) scene.showWalkableMask = true;    // the terrain's walkable mask tinted magenta
         scene.terrainBuildsPerFrame = SIZE_MAX;      // a single frame: every chunk at its distance's detail
         if (envValue("RASA_TWOSIDED")) renderer.cullBackFaces = false;
         if (envValue("RASA_NOENTITIES")) scene.showEntities = false;
@@ -2947,6 +3375,7 @@ int main(int argc, char** argv) {
         // Terrain clutter: every cell around the camera at once, models loaded before the frame (RASA_NOCLUTTER=1: none).
         if (envValue("RASA_NOCLUTTER")) scene.showClutter = false;
         if (envValue("RASA_NOGAMEDISTANCES")) scene.gameDistances = false;   // draw every entity within the editor's draw distance
+        if (envValue("RASA_NOMODELBOUNDS")) scene.modelBounds = false;       // .map 2.44 entities keep the 1 m stand-in box (the old culling)
         // RASA_NOSERVER=1: hide the server layer (markers, creatures) while RASA_DB still supplies the regions (sky, environment map).
         if (envValue("RASA_NOSERVER")) { scene.showServer = false; scene.showMissionAreas = false; }
         // RASA_PVSTEST=<rows>: the PVS builder (PvsBuilder.h) against the shipped .vis - every leaf scouted for camera points (a leaf the
@@ -3074,7 +3503,7 @@ int main(int argc, char** argv) {
                     for (const tr::TribbleInstance& in : tr::placeTribbleCell(t, map.textureLayers, map.tribbleSets, cell)) {
                         const float dx = in.position.x - c.x, dz = in.position.z - c.z;
                         if (dx * dx + dz * dz > r * r) continue;
-                        std::printf("clutter cell %u %s: %.2f %.2f %.2f scale %.2f set %s layer %u entry %u rank %u of %u\n", cell, map.tribbleSets[in.set].models[in.model].model.c_str(),
+                        std::printf("clutter cell %u %s: %.2f %.2f %.2f scale %.2f set %s layer %u entry %u rank %u of %u\n", cell, map.tribbleSets[in.set].tribbleVec[in.model].geoName.c_str(),
                                     in.position.x, in.position.y, in.position.z, in.scale, map.tribbleSets[in.set].name.c_str(), in.layer, in.model, in.rank, in.containerSize);
                     }
                 }
@@ -3413,6 +3842,7 @@ int main(int argc, char** argv) {
         if (const char* navOut = envValue("RASA_NAVBUILD")) {
             NavBuildSettings settings = envValue("RASA_NAVPROFILE") ? rasaWildernessProfile() : rasaNavMeshDefaults();
             if (const char* cell = envValue("RASA_NAVCELL")) settings.cellSize = float(std::atof(cell));
+            if (envValue("RASA_NAVWALKMASK")) settings.walkableMask = true;     // the terrain's walkable mask as obstacles
             std::vector<std::string> meshes;
             for (const tr::MapEntity& e : map.map.entities) meshes.push_back(data.classMeshName(e.classId));
             const auto started = std::chrono::steady_clock::now();
@@ -3425,10 +3855,30 @@ int main(int argc, char** argv) {
                         if (meshes[k] == name) excludedIds.insert(map.map.entities[k].entityId);
                 std::printf("nav build: %zu entities excluded\n", excludedIds.size());
             }
-            auto input = std::make_shared<NavInput>(gatherNavInput(map, meshes, assets, settings, excludedIds));
-            std::printf("nav build input: terrain %zu tris (%zu steep quads, %zu hole quads), surfaces %zu tris on %zu entities (%zu ignored by "
+            // Rasa.NavMesh's corrections for the map (MapNavFixes.cs of the Rasa.NET source, RASA_RASANET); RASA_NAVNOFIXES=1 leaves them out.
+            const std::string netSource = rasanet::findSource(envValue("RASA_RASANET") ? envValue("RASA_RASANET") : "", envValue("RASA_DB") ? envValue("RASA_DB") : "");
+            const rasanet::NavMapFixes fixes = rasanet::navMapFixes(netSource, map.name);
+            settings.mapFixes = !envValue("RASA_NAVNOFIXES");
+            if (envValue("RASA_NAVKEEPHOLES")) settings.cutTerrainHoles = false;    // terrain holes fed as ground, as Rasa.NavMesh does
+            if (envValue("RASA_NAVNOVOLUMES")) settings.generatedVolumes = false;   // the .map's generated ABVs left out, as Rasa.NavMesh does
+            settings = settingsForMap(settings, &fixes);
+            tr::Vec3 origin;
+            bool haveOrigin = false;
+            if (const std::string file = rasanet::navMeshFile(rasanet::navMeshFolder("", netSource), map.name);
+                !file.empty() && std::filesystem::exists(std::filesystem::u8path(file))) {
+                origin = tr::readNavMeshFile(file).origin;
+                haveOrigin = true;
+            }
+            std::printf("nav fixes: %s %s%s, %zu fine tiles, %zu terrain cuts, %zu links%s\n", fixes.found ? "found" : "none", fixes.error.c_str(),
+                        fixes.fine ? ", whole map fine" : "", fixes.fineTiles.size(), fixes.terrainCuts.size(), fixes.offMeshLinks.size(),
+                        settings.mapFixes ? "" : " (not applied)");
+            auto input = std::make_shared<NavInput>(gatherNavInput(map, meshes, assets, settings, excludedIds, &fixes, haveOrigin ? &origin : nullptr));
+            if (haveOrigin)
+                std::printf("nav fixes: grid origin server %.3f %.3f, here %.3f %.3f; %zu terrain triangles left out\n", origin.x, origin.z,
+                            input->bounds.min.x, input->bounds.min.z, input->terrainCutTriangles);
+            std::printf("nav build input: terrain %zu tris (%zu steep quads, %zu hole quads, %zu unwalkable quads), surfaces %zu tris on %zu entities (%zu ignored by "
                         "flag, %zu bones without WSName), %zu generated volumes %zu tris; %.1f s\n", input->terrainTriangles, input->steepTerrainQuads,
-                        input->holeQuads, input->surfaceTriangles, input->entitiesWithSurfaces, input->entitiesIgnored, input->unnamedSurfaceBones,
+                        input->holeQuads, input->unwalkableQuads, input->surfaceTriangles, input->entitiesWithSurfaces, input->entitiesIgnored, input->unnamedSurfaceBones,
                         input->volumes, input->volumeTriangles, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
             NavMeshBuild build(input, settings, map.hasTerrain ? &map.terrain : nullptr);
             while (!build.done()) std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -3436,6 +3886,7 @@ int main(int argc, char** argv) {
             for (const std::string& line : r.log) std::printf("nav build: %s\n", line.c_str());
             std::printf("nav build: %s%s; %zu x %zu tiles, %zu with polygons, %zu polygons, %zu underground, %zu failed tiles, %.1f s\n",
                         r.ok ? "ok" : "FAILED: ", r.error.c_str(), r.tilesX, r.tilesZ, r.tilesWithPolys, r.polygons, r.underground, r.failedTiles, r.seconds);
+            std::printf("nav build: %zu fine tiles, %zu links\n", r.fineTiles, r.links);
             // RASA_NAVBRUSH=<paint|erase>,radius,height,x,y,z[,x,y,z...];... : brush strokes (the Navmesh workspace's), applied as a patch of
             // the build above (only the tiles they touch) and as a whole build with them; the two must write the same .nav. The patch
             // then replaces the result (files and paths below use it). Prints polygons centred inside each stroke's dabs before / after.
@@ -3917,7 +4368,9 @@ int main(int argc, char** argv) {
             std::printf("mission check: %zu enabled, %zu left out, %zu diagnostics, start-up %s, readiness %s (%.1f ms)\n", v.enabledMissions,
                         v.inactiveMissions.size(), v.diagnostics.size(), v.startupFails ? "FAILS" : "ok", v.blocksReadiness ? "BLOCKED" : "ok", ms);
             for (const MissionDiagnostic& d : v.diagnostics)
-                std::printf("  mission %lld %s o%lld t%lld g%lld a%lld s%lld p%lld %s: %s\n", static_cast<long long>(d.missionId), d.revision.c_str(),
+                // A diagnostic without a mission prints no id (as the harness); the loader's not-operational ones apart from the validator's.
+                std::printf("  %s %s %s o%lld t%lld g%lld a%lld s%lld p%lld %s: %s\n", d.notOperational ? "not operational" : "mission",
+                            d.missionId < 0 ? "" : std::to_string(d.missionId).c_str(), d.revision.c_str(),
                             static_cast<long long>(d.objectiveId), static_cast<long long>(d.transitionId), static_cast<long long>(d.triggerId),
                             static_cast<long long>(d.actionId), static_cast<long long>(d.scenarioId), static_cast<long long>(d.stepId), d.code.c_str(),
                             d.message.c_str());
@@ -4172,6 +4625,362 @@ int main(int argc, char** argv) {
             }
             std::printf("map round trip: %zu of %zu maps byte-identical\n", identical, maps);
         }
+        // RASA_TERRAINROUNDTRIP=1: every map folder's t*_terrain.glm read (readTerrain, readTextureLayers) and written back - the .thd,
+        // the patches and the texlayers.tab from the parsed data, every other entry as read, original timestamps - must give the
+        // archive byte for byte (buildGlmArchive).
+        if (envValue("RASA_TERRAINROUNDTRIP")) {
+            size_t archives = 0, identical = 0, patches = 0, absent = 0;
+            std::error_code ec;
+            for (const auto& dir : std::filesystem::directory_iterator(std::filesystem::path(argv[1]) / "data" / "maps", ec)) {
+                for (const auto& file : std::filesystem::directory_iterator(dir.path(), ec)) {
+                    const std::string fileName = tr::toLowerAscii(file.path().filename().string());
+                    if (fileName.size() != 21 || fileName[0] != 't' || fileName.substr(9) != "_terrain.glm") continue;
+                    ++archives;
+                    try {
+                        const tr::Bytes original = tr::readFile(file.path().string());
+                        tr::GlmArchive glm(file.path().string());
+                        const tr::Terrain terrain = tr::readTerrain(glm);
+                        const std::vector<tr::TextureLayer> layers = tr::readTextureLayers(glm);
+                        const uint32_t layerVersion = tr::readTextureLayersVersion(glm);
+                        std::vector<tr::GlmSource> files = tr::terrainArchiveFiles(terrain);
+                        for (const uint8_t p : terrain.patchPresent) (p ? patches : absent) += 1;
+                        std::set<std::string> written;
+                        for (const tr::GlmSource& f : files) written.insert(tr::toLowerAscii(f.name));
+                        size_t entryDiffs = 0;
+                        for (const tr::GlmEntry& e : glm.entries()) {
+                            const std::string lower = tr::toLowerAscii(e.name);
+                            const bool layerFile = lower == tr::toLowerAscii(terrain.prefix) + "_texlayers.tab";
+                            if (written.count(lower)) {
+                                for (tr::GlmSource& f : files)
+                                    if (tr::toLowerAscii(f.name) == lower) {
+                                        f.timestamp = e.timestamp;
+                                        if (f.data != glm.read(e)) ++entryDiffs;
+                                    }
+                            } else {
+                                tr::GlmSource f{e.name, layerFile ? tr::writeTextureLayers(layers, layerVersion) : glm.read(e), e.flags != 0,
+                                                e.timestamp};
+                                if (layerFile && f.data != glm.read(e)) ++entryDiffs;
+                                files.push_back(std::move(f));
+                            }
+                        }
+                        if (files.size() != glm.entries().size()) ++entryDiffs;
+                        const tr::Bytes rebuilt = tr::buildGlmArchive(std::move(files));
+                        if (rebuilt == original && entryDiffs == 0) ++identical;
+                        else {
+                            size_t at = 0;
+                            while (at < rebuilt.size() && at < original.size() && rebuilt[at] == original[at]) ++at;
+                            std::printf("terrain round trip DIFFERS: %s (%zu entries differ, sizes %zu / %zu, first byte difference at %zu)\n",
+                                        file.path().string().c_str(), entryDiffs, original.size(), rebuilt.size(), at);
+                        }
+                    } catch (const std::exception& e) {
+                        std::printf("terrain round trip FAILED: %s: %s\n", file.path().string().c_str(), e.what());
+                    }
+                }
+            }
+            std::printf("terrain round trip: %zu of %zu archives byte-identical (%zu patches, %zu absent)\n", identical, archives, patches, absent);
+        }
+        // RASA_PAINTTEST=<map> (or 1 = adv_bootcamp): the terrain brush's arithmetic (TerrainPaint.h) on the map's own samples, read from
+        // its archive (nothing written). Every existing sample (every 3rd) is painted with a layer it has and one it lacks at amounts 1 /
+        // 0.5 / 0.1 and erased at 0.5 / 1; the game's relative opacities of the result (tr::slotRelativeOpacity) must follow: painted layer c + a (1 - c),
+        // the sample's total relative opacity kept, amount 1 = that layer alone, erase 1 = the layer gone where others are painted. Then dabs on a
+        // copy of the terrain: only samples within the radius change, the reported rectangle holds them, palette compaction keeps samples.
+        if (const char* test = envValue("RASA_PAINTTEST")) {
+            const std::string target = std::string(test) == "1" ? "adv_bootcamp" : std::string(test);
+            tr::GlmArchive glm(assets.terrainArchivePath(target));
+            tr::Terrain terrain = tr::readTerrain(glm);
+            const size_t layerCount = tr::readTextureLayers(glm).size();
+            const auto relativeOpacityOf = [](const tr::TerrainSample& s, int layer) {
+                int c = 0;
+                for (int k = 0; k < 4; ++k)
+                    if (tr::sampleLayer(s, k).channelId == layer) { c = tr::slotRelativeOpacity(s, k); break; }
+                return c;
+            };
+            const auto totalOf = [](const tr::TerrainSample& s) {
+                int t = 0;
+                std::set<int> seen;
+                for (int k = 0; k < 4; ++k) {
+                    const int layer = tr::sampleLayer(s, k).channelId;
+                    if (layer && seen.insert(layer).second) t += tr::slotRelativeOpacity(s, k);
+                }
+                return t;
+            };
+            size_t tested = 0, paintBad = 0, totalBad = 0, fullBad = 0, eraseBad = 0, flagsBad = 0, brushBad = 0;
+            int worstPaint = 0, worstTotal = 0;
+            uint32_t rng = 12345;
+            const uint32_t rows = terrain.boundedRows(), columns = terrain.boundedColumns();
+            for (uint32_t row = 0; row < rows; row += 3)
+                for (uint32_t column = 0; column < columns; column += 3) {
+                    if (!terrain.hasData(row, column)) continue;
+                    const tr::TerrainSample s = terrain.sampleAt(row, column);
+                    const std::vector<LayerRelativeOpacity> cov = sampleRelativeOpacities(s);
+                    rng = rng * 1664525u + 1013904223u;
+                    const int other = int(1 + (rng >> 8) % std::max<size_t>(layerCount, 1));
+                    std::vector<int> layers{other};
+                    if (!cov.empty()) layers.push_back(cov[(rng >> 20) % cov.size()].layer);
+                    const int before = totalOf(s);
+                    for (int layer : layers)
+                        for (float a : {1.0f, 0.5f, 0.1f}) {
+                            ++tested;
+                            const tr::TerrainSample p = paintTerrainSample(s, layer, a, false);
+                            if (p.word != s.word || p.gameLayer1 != s.gameLayer1 || p.gameLayer2 != s.gameLayer2) ++flagsBad;
+                            const float c = relativeOpacityOf(s, layer) / 255.0f;
+                            const int expected = int(std::lround((c + a * (1.0f - c)) * 255.0f)), got = relativeOpacityOf(p, layer);
+                            const int after = totalOf(p);
+                            const int expectedTotal = before >= 254 ? 255 : int(std::lround(before / 255.0f * (1.0f - a) * 255.0f + a * 255.0f));
+                            worstPaint = std::max(worstPaint, std::abs(got - expected));
+                            worstTotal = std::max(worstTotal, std::abs(after - expectedTotal));
+                            if (std::abs(got - expected) > 3 && ++paintBad <= 6) {
+                                std::printf("  paint %d x %.1f: expected %d, got %d;", layer, a, expected, got);
+                                for (int k = 0; k < 4; ++k) std::printf(" (%d %d)", tr::sampleLayer(s, k).channelId, tr::sampleLayer(s, k).opacity);
+                                std::printf(" ->");
+                                for (int k = 0; k < 4; ++k) std::printf(" (%d %d)", tr::sampleLayer(p, k).channelId, tr::sampleLayer(p, k).opacity);
+                                std::puts("");
+                            }
+                            if (std::abs(after - expectedTotal) > 4) ++totalBad;
+                            if (a == 1.0f && (got < 254 || after - got > 1)) ++fullBad;
+                        }
+                    if (!cov.empty() && cov.size() > 1) {
+                        const int layer = cov[0].layer;
+                        ++tested;
+                        const tr::TerrainSample e1 = paintTerrainSample(s, layer, 1.0f, true);
+                        if (relativeOpacityOf(e1, layer) > 1 || std::abs(totalOf(e1) - before) > 4) ++eraseBad;
+                        const tr::TerrainSample e5 = paintTerrainSample(s, layer, 0.5f, true);
+                        const int expected = int(std::lround(relativeOpacityOf(s, layer) * 0.5f));
+                        if (std::abs(relativeOpacityOf(e5, layer) - expected) > 3 || std::abs(totalOf(e5) - before) > 4) ++eraseBad;
+                    }
+                    // A brush sample of two or three layers (the lowest at 255, the others random): amount 1 = that sample exactly; 0.5 =
+                    // halfway for every layer when the sample and the brush hold four layers at most between them; erase 1 = the brush's
+                    // layers gone where the sample has others.
+                    if (layerCount >= 3) {
+                        TerrainBrush multi;
+                        const int n = 2 + int((rng >> 4) % 2);
+                        std::vector<int> picked;
+                        for (int k = 0; k < n; ++k) {
+                            int l = int(1 + (rng >> (6 + 3 * k)) % layerCount);
+                            while (std::find(picked.begin(), picked.end(), l) != picked.end()) l = l % int(layerCount) + 1;
+                            picked.push_back(l);
+                        }
+                        const int lowest = *std::min_element(picked.begin(), picked.end());
+                        for (int k = 0; k < n; ++k)
+                            brushSlot(multi, k) = BrushLayer{picked[size_t(k)], uint8_t(picked[size_t(k)] == lowest ? 255 : 40 + (rng >> (12 + 2 * k)) % 200)};
+                        const std::vector<LayerRelativeOpacity> want = brushRelativeOpacities(multi);
+                        ++tested;
+                        const tr::TerrainSample p1 = paintTerrainSample(s, want, 1.0f, false);
+                        int sum = 0;
+                        bool bad = false;
+                        for (const LayerRelativeOpacity& w : want) {
+                            const int got = relativeOpacityOf(p1, w.layer), expected = int(std::lround(w.relativeOpacity * 255.0f));
+                            sum += got;
+                            if (std::abs(got - expected) > 3) bad = true;
+                        }
+                        if (bad || std::abs(totalOf(p1) - sum) > 1 || p1.word != s.word) ++brushBad;
+                        std::set<int> both;
+                        for (const LayerRelativeOpacity& c : cov) both.insert(c.layer);
+                        for (const LayerRelativeOpacity& w : want) both.insert(w.layer);
+                        if (both.size() <= 4) {
+                            ++tested;
+                            const tr::TerrainSample p5 = paintTerrainSample(s, want, 0.5f, false);
+                            for (int l : both) {
+                                float t = 0;
+                                for (const LayerRelativeOpacity& w : want)
+                                    if (w.layer == l) t = w.relativeOpacity;
+                                const float c = relativeOpacityOf(s, l) / 255.0f;
+                                if (std::abs(relativeOpacityOf(p5, l) - int(std::lround((c + 0.5f * (t - c)) * 255.0f))) > 4) {
+                                    ++brushBad;
+                                    break;
+                                }
+                            }
+                        }
+                        bool others = false;
+                        for (const LayerRelativeOpacity& c : cov)
+                            if (std::find(picked.begin(), picked.end(), c.layer) == picked.end()) others = true;
+                        if (others) {
+                            ++tested;
+                            const tr::TerrainSample e = paintTerrainSample(s, want, 1.0f, true);
+                            bool left = false;
+                            for (int l : picked)
+                                if (relativeOpacityOf(e, l) > 1) left = true;
+                            if (left || std::abs(totalOf(e) - before) > 4) ++brushBad;
+                        }
+                    }
+                }
+            std::printf("paint test %s: %zu cases; painted relative opacity off by > 3/255: %zu (worst %d), total relative opacity off by > 4/255: %zu (worst %d), "
+                        "amount 1 not alone: %zu, erase wrong: %zu, flags / height changed: %zu, multi-layer brush wrong: %zu\n",
+                        target.c_str(), tested, paintBad, worstPaint, totalBad, worstTotal, fullBad, eraseBad, flagsBad, brushBad);
+            // Dabs on a copy.
+            tr::Terrain copy = terrain;
+            TerrainBrush brush;
+            brush.slot0 = BrushLayer{int(std::min<size_t>(layerCount, 3)), 255};
+            brush.radius = 9.5f;
+            brush.strength = 0.8f;
+            brush.hardness = 0.3f;
+            const float cx = copy.worldX(columns / 2) + 0.3f, cz = copy.worldZ(rows / 2) - 0.2f;
+            std::set<size_t> touched;
+            const TerrainSampleRect rect = paintTerrainDab(copy, brush, cx, cz, [&](size_t n) { touched.insert(n); });
+            size_t changed = 0, outside = 0, outsideRect = 0;
+            for (uint32_t row = 0; row < copy.rows; ++row)
+                for (uint32_t column = 0; column < copy.columns; ++column) {
+                    const tr::TerrainSample a = terrain.sampleAt(row, column), b = copy.sampleAt(row, column);
+                    if (std::memcmp(&a, &b, sizeof a) == 0) continue;
+                    ++changed;
+                    const float dx = copy.worldX(column) - cx, dz = copy.worldZ(row) - cz;
+                    if (dx * dx + dz * dz >= brush.radius * brush.radius) ++outside;
+                    if (row < rect.row0 || row > rect.row1 || column < rect.col0 || column > rect.col1) ++outsideRect;
+                }
+            const std::vector<tr::TerrainSample> beforeCompact = copy.allSamples();
+            size_t paletteBefore = 0, paletteAfter = 0;
+            for (size_t n : touched) paletteBefore += copy.patches[n].palette.size();
+            for (size_t n : touched) compactTerrainPatchPalette(copy.patches[n]);
+            for (size_t n : touched) paletteAfter += copy.patches[n].palette.size();
+            const std::vector<tr::TerrainSample> afterCompact = copy.allSamples();
+            const bool compactSame = beforeCompact.size() == afterCompact.size() &&
+                                     std::memcmp(beforeCompact.data(), afterCompact.data(), beforeCompact.size() * sizeof(tr::TerrainSample)) == 0;
+            std::printf("paint dab: %zu samples changed in %zu patch(es), %zu outside the radius, %zu outside the rectangle; palette %zu -> %zu "
+                        "entries, samples %s\n",
+                        changed, touched.size(), outside, outsideRect, paletteBefore, paletteAfter, compactSame ? "unchanged" : "CHANGED");
+            const bool pass = paintBad == 0 && totalBad == 0 && fullBad == 0 && eraseBad == 0 && flagsBad == 0 && brushBad == 0 && changed > 200 &&
+                              outside == 0 && outsideRect == 0 && compactSame;
+            std::printf("paint test %s\n", pass ? "PASS" : "FAIL");
+            return pass ? 0 : 1;
+        }
+        // RASA_TERRAINLAYERTEST=<map>[,<source map>] (or 1): (1) every map's texlayers.tab and tribbleset.tab parsed and written back
+        // (parseTextureLayers / writeTextureLayers, parseTribbleSetBlocks / writeTribbleSetBlocks) must equal the files; (2) on <map>
+        // (default adv_bootcamp): a layer copied from <source map> (default adv_foreas_concordia_wilderness; its first layer with clutter
+        // sets) with its clutter, two painted layers swapped and an unpainted one deleted (samples renumbered), written to a scratch
+        // archive in the temp folder (never the game's) and read back: every painted sample slot must still name the same layer.
+        if (const char* test = envValue("RASA_TERRAINLAYERTEST")) {
+            std::string target = "adv_bootcamp", source = "adv_foreas_concordia_wilderness";
+            const std::string arg = test;
+            if (arg != "1") {
+                const size_t comma = arg.find(',');
+                target = arg.substr(0, comma);
+                if (comma != std::string::npos) source = arg.substr(comma + 1);
+            }
+            const TerrainPalette palette = scanTerrainPalette(assets, assets.mapNames());
+            size_t layerFiles = 0, layerSame = 0, setFiles = 0, setSame = 0, setBlocks = 0, setBlocksSame = 0;
+            for (const TerrainMapLayers& m : palette.maps) {
+                tr::GlmArchive glm(assets.terrainArchivePath(m.map));
+                for (const tr::GlmEntry& e : glm.entries()) {
+                    const std::string lower = tr::toLowerAscii(e.name);
+                    if (lower.size() > 14 && lower.compare(lower.size() - 14, 14, "_texlayers.tab") == 0) {
+                        ++layerFiles;
+                        const tr::Bytes data = glm.read(e);
+                        uint32_t version = 0;
+                        const std::vector<tr::TextureLayer> layers = tr::parseTextureLayers(data, &version);
+                        if (tr::writeTextureLayers(layers, version) == data) ++layerSame;
+                        else std::printf("  texlayers.tab DIFFERS on %s\n", m.map.c_str());
+                    } else if (lower.size() > 15 && lower.compare(lower.size() - 15, 15, "_tribbleset.tab") == 0) {
+                        ++setFiles;
+                        const tr::Bytes data = glm.read(e);
+                        uint32_t version = 0;
+                        const std::vector<tr::TribbleSetBlock> sets = tr::parseTribbleSetBlocks(data, &version);
+                        if (tr::writeTribbleSetBlocks(sets, version) == data && tr::parseTribbleSets(data).size() == sets.size()) ++setSame;
+                        else std::printf("  tribbleset.tab DIFFERS on %s\n", m.map.c_str());
+                        // Each set read and written again from its parsed form (writeTribbleSetBlock, as an edited set is saved).
+                        for (const tr::TribbleSetBlock& b : sets) {
+                            ++setBlocks;
+                            if (tr::writeTribbleSetBlock(tr::parseTribbleSetBlock(b)).raw == b.raw) ++setBlocksSame;
+                            else std::printf("  clutter set \"%s\" on %s rewrites differently\n", b.name.c_str(), m.map.c_str());
+                        }
+                    }
+                }
+            }
+            std::printf("terrain layer files: texlayers.tab %zu / %zu, tribbleset.tab %zu / %zu written back byte-identical; palette %zu maps, "
+                        "%zu textures, %zu errors\n",
+                        layerSame, layerFiles, setSame, setFiles, palette.maps.size(), palette.textures.size(), palette.errors.size());
+            for (const std::string& e : palette.errors) std::printf("  palette error: %s\n", e.c_str());
+            std::printf("clutter sets rewritten from their parsed form: %zu / %zu byte-identical\n", setBlocksSame, setBlocks);
+
+            const auto mapIndex = [&](const std::string& name) {
+                for (size_t k = 0; k < palette.maps.size(); ++k)
+                    if (tr::toLowerAscii(palette.maps[k].map) == tr::toLowerAscii(name)) return int(k);
+                return -1;
+            };
+            const int ti = mapIndex(target), si = mapIndex(source);
+            if (ti < 0 || si < 0) std::printf("terrain layer edit test: map not found\n");
+            else {
+                tr::GlmArchive glm(assets.terrainArchivePath(target));
+                tr::Terrain terrain = tr::readTerrain(glm);
+                std::vector<tr::TextureLayer> layers = palette.maps[size_t(ti)].layers;
+                std::vector<tr::TribbleSetBlock> sets = palette.maps[size_t(ti)].tribbleSets;
+                const std::vector<tr::TextureLayer> before = layers;
+                const tr::Terrain beforeTerrain = terrain;
+                std::vector<uint64_t> use(layers.size(), 0);
+                for (const tr::TerrainSample& sm : terrain.allSamples())
+                    for (int slot = 0; slot < 4; ++slot) {
+                        const tr::TextureLayerInfo& b = tr::sampleLayer(sm, slot);
+                        if (b.opacity > 0 && b.channelId >= 1 && b.channelId <= use.size()) ++use[b.channelId - 1];
+                    }
+                const TerrainMapLayers& from = palette.maps[size_t(si)];
+                size_t fromLayer = 0;
+                while (fromLayer < from.layers.size() && from.layers[fromLayer].tribbleSets.empty()) ++fromLayer;
+                if (fromLayer == from.layers.size()) fromLayer = 0;
+                std::vector<std::string> notes;
+                layers.push_back(copyLayerClutter(from.layers[fromLayer], from.tribbleSets, from.map, sets, notes));
+                for (const std::string& n : notes) std::printf("  %s\n", n.c_str());
+                std::vector<size_t> origin(layers.size());                   // new position -> position in `before` (SIZE_MAX: added)
+                for (size_t k = 0; k < origin.size(); ++k) origin[k] = k < before.size() ? k : SIZE_MAX;
+                std::vector<size_t> painted;
+                for (size_t k = 0; k < use.size(); ++k)
+                    if (use[k] > 0) painted.push_back(k);
+                if (painted.size() >= 2) {
+                    const size_t a = painted[0], b = painted[1];
+                    std::vector<uint8_t> map(layers.size() + 1);
+                    for (size_t k = 0; k < map.size(); ++k) map[k] = uint8_t(k);
+                    map[a + 1] = uint8_t(b + 1), map[b + 1] = uint8_t(a + 1);
+                    tr::remapTerrainLayers(terrain, map);
+                    std::swap(layers[a], layers[b]);
+                    std::swap(origin[a], origin[b]);
+                }
+                size_t deleted = SIZE_MAX;
+                for (size_t k = 0; k < use.size() && deleted == SIZE_MAX; ++k)
+                    if (use[k] == 0) deleted = k;
+                if (deleted != SIZE_MAX) {
+                    std::vector<uint8_t> del(layers.size() + 1);
+                    for (size_t k = 0; k < del.size(); ++k) del[k] = k == deleted + 1 ? 0 : k > deleted + 1 ? uint8_t(k - 1) : uint8_t(k);
+                    tr::remapTerrainLayers(terrain, del);
+                    layers.erase(layers.begin() + std::ptrdiff_t(deleted));
+                    origin.erase(origin.begin() + std::ptrdiff_t(deleted));
+                }
+                const uint32_t version = textureLayersVersionFor(layers, palette.maps[size_t(ti)].layersVersion);
+                const std::string out = (std::filesystem::temp_directory_path() / "rasaedit_terrainlayer_test.glm").string();
+                tr::writeGlmArchive(out, terrainArchiveWithLayers(glm, terrain, true, layers, version, sets, 1));
+                size_t slotsChecked = 0, slotsWrong = 0;
+                bool setsOk = false, countOk = false, addedOk = false;
+                {
+                    tr::GlmArchive check(out);
+                    const std::vector<tr::TextureLayer> readLayers = tr::readTextureLayers(check);
+                    const std::vector<tr::TribbleSet> readSets = tr::readTribbleSets(check);
+                    const tr::Terrain readTerrain = tr::readTerrain(check);
+                    for (size_t k = 0; k < readTerrain.sampleCount(); ++k)
+                        for (int slot = 0; slot < 4; ++slot) {
+                            const tr::TerrainSample wasSample = beforeTerrain.sampleAtIndex(k), nowSample = readTerrain.sampleAtIndex(k);
+                            const tr::TextureLayerInfo& was = tr::sampleLayer(wasSample, slot);
+                            const tr::TextureLayerInfo& now = tr::sampleLayer(nowSample, slot);
+                            if (was.opacity == 0 || was.channelId == 0 || was.channelId > before.size()) continue;
+                            ++slotsChecked;
+                            if (now.channelId == 0 || now.channelId > readLayers.size() || now.opacity != was.opacity ||
+                                origin[now.channelId - 1] != size_t(was.channelId - 1) ||
+                                readLayers[now.channelId - 1].textureName != before[was.channelId - 1].textureName)
+                                ++slotsWrong;
+                        }
+                    setsOk = readSets.size() == sets.size();
+                    for (const std::string& name : readLayers.back().tribbleSets)
+                        setsOk = setsOk && std::any_of(readSets.begin(), readSets.end(), [&](const tr::TribbleSet& t) { return t.name == name; });
+                    countOk = readLayers.size() == layers.size();
+                    addedOk = readLayers.back().textureName == from.layers[fromLayer].textureName;
+                }
+                const bool ok = slotsWrong == 0 && slotsChecked > 0 && setsOk && countOk && addedOk;
+                const std::string swapped = painted.size() >= 2 ? std::to_string(painted[0] + 1) + " / " + std::to_string(painted[1] + 1) : "none";
+                const std::string removed = deleted != SIZE_MAX ? std::to_string(deleted + 1) : "none";
+                std::printf("terrain layer edit test %s: %s %zu -> %zu layers (added \"%s\" from %s, swapped %s, deleted %s), %zu painted sample "
+                            "slots checked, %zu wrong, %zu clutter sets (%s), version %u\n",
+                            ok ? "PASS" : "FAIL", target.c_str(), before.size(), layers.size(), from.layers[fromLayer].name.c_str(), source.c_str(),
+                            swapped.c_str(), removed.c_str(), slotsChecked, slotsWrong, sets.size(), setsOk ? "named sets present" : "MISSING", version);
+                std::error_code ec;
+                std::filesystem::remove(out, ec);
+            }
+        }
         // RASA_MAPPFXSCAN=1: the .map's particle attaches (gamemap.py StaticBodyAttachParticle) over every map - how many, how their cpID
         // resolves on the entity's model: as a contact point's own id (what FUN_00625300 compares), as a connection point id, or -1.
         if (envValue("RASA_MAPPFXSCAN")) {
@@ -4409,13 +5218,13 @@ int main(int argc, char** argv) {
                 scene.queueDraws(highlighted);
                 const auto t4 = now();
                 for (int k = 0; k < 7; ++k) sections[k] += scene.queueSectionMs(k);
-                SDL_GPUCommandBuffer* cb = SDL_AcquireGPUCommandBuffer(device);
+                gpu::CommandBuffer* cb = gpu::AcquireCommandBuffer(device);
                 renderer.record(cb);
                 const auto t5 = now();
-                SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cb);
+                gpu::Fence* fence = gpu::SubmitCommandBufferAndAcquireFence(cb);
                 if (fence) {
-                    SDL_WaitForGPUFences(device, true, &fence, 1);
-                    SDL_ReleaseGPUFence(device, fence);
+                    gpu::WaitForFences(device, true, &fence, 1);
+                    gpu::ReleaseFence(device, fence);
                 }
                 const auto t6 = now();
                 t = Times{ms(t0, t1), ms(t1, t2), ms(t2, t3), ms(t3, t4), ms(t4, t5), ms(t5, t6), ms(t0, t6)};
@@ -4456,31 +5265,31 @@ int main(int argc, char** argv) {
             std::sscanf(at, "%f,%f,%f", &p.x, &p.y, &p.z);
             auto frame = [&] {
                 scene.queueDraws(highlighted);
-                SDL_GPUTransferBufferCreateInfo ti = {};
-                ti.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+                gpu::TransferBufferCreateInfo ti = {};
+                ti.usage = gpu::TRANSFERBUFFERUSAGE_DOWNLOAD;
                 ti.size = width * height * 4;
-                SDL_GPUTransferBuffer* dl = SDL_CreateGPUTransferBuffer(device, &ti);
-                SDL_GPUCommandBuffer* cb = SDL_AcquireGPUCommandBuffer(device);
+                gpu::TransferBuffer* dl = gpu::CreateTransferBuffer(device, &ti);
+                gpu::CommandBuffer* cb = gpu::AcquireCommandBuffer(device);
                 renderer.record(cb);
-                SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cb);
-                SDL_GPUTextureRegion src = {};
+                gpu::CopyPass* copy = gpu::BeginCopyPass(cb);
+                gpu::TextureRegion src = {};
                 src.texture = renderer.colourTarget();
                 src.w = width;
                 src.h = height;
                 src.d = 1;
-                SDL_GPUTextureTransferInfo dst = {};
+                gpu::TextureTransferInfo dst = {};
                 dst.transfer_buffer = dl;
                 dst.pixels_per_row = width;
                 dst.rows_per_layer = height;
-                SDL_DownloadFromGPUTexture(copy, &src, &dst);
-                SDL_EndGPUCopyPass(copy);
-                SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cb);
-                SDL_WaitForGPUFences(device, true, &fence, 1);
-                SDL_ReleaseGPUFence(device, fence);
-                const uint8_t* px = static_cast<const uint8_t*>(SDL_MapGPUTransferBuffer(device, dl, false));
+                gpu::DownloadFromTexture(copy, &src, &dst);
+                gpu::EndCopyPass(copy);
+                gpu::Fence* fence = gpu::SubmitCommandBufferAndAcquireFence(cb);
+                gpu::WaitForFences(device, true, &fence, 1);
+                gpu::ReleaseFence(device, fence);
+                const uint8_t* px = static_cast<const uint8_t*>(gpu::MapTransferBuffer(device, dl, false));
                 std::vector<uint8_t> image(px, px + size_t(width) * height * 4);
-                SDL_UnmapGPUTransferBuffer(device, dl);
-                SDL_ReleaseGPUTransferBuffer(device, dl);
+                gpu::UnmapTransferBuffer(device, dl);
+                gpu::ReleaseTransferBuffer(device, dl);
                 return std::make_pair(image, scene.lastShadowMapsDrawn);
             };
             auto differing = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
@@ -4529,6 +5338,14 @@ int main(int argc, char** argv) {
         }
         scene.queueDraws(highlighted);
         std::printf("draws queued: %zu (entities drawn %zu, fading forward pieces %zu), particle vertices %zu\n", renderer.queuedDraws(), scene.drawnEntities(), scene.fadingForwardPieces(), renderer.queuedParticleVertices());
+        // RASA_SHAPEDUMP=1: every map entity's culling sphere as the last frame used it (SceneView::entityCullSphere; "-" = not built yet).
+        if (envValue("RASA_SHAPEDUMP"))
+            for (size_t k = 0; k < map.map.entities.size(); ++k) {
+                tr::Vec3 c;
+                float r;
+                if (scene.entityCullSphere(k, c, r)) std::printf("shape %zu %.3f %.3f %.3f r %.3f\n", k, c.x, c.y, c.z, r);
+                else std::printf("shape %zu -\n", k);
+            }
         std::printf("clutter drawn: %zu\n", scene.drawnClutter());
         std::printf("terrain chunks: %zu, %zu at full detail\n", scene.terrainChunkCount(), scene.terrainChunksAtFullDetail());
         {
@@ -4538,7 +5355,7 @@ int main(int argc, char** argv) {
             {
                 std::printf("ground under the view centre: %.2f, %.2f, %.2f (terrain height there %.2f)\n", ground.x, ground.y, ground.z,
                             scene.groundHeight(ground.x, ground.z, -9999.0f));
-                // The sample there: layers (texlayers.tab name) with stored weight and the client's coverage.
+                // The sample there: layers (texlayers.tab name) with stored opacity and the client's relative opacity.
                 const tr::Terrain& t = map.terrain;
                 const long column = std::lround((ground.x - t.worldX(0)) / t.header.spacing);
                 const long row = std::lround((ground.z - t.worldZ(0)) / t.header.spacing);
@@ -4546,11 +5363,11 @@ int main(int argc, char** argv) {
                     const tr::TerrainSample& s = t.sampleAt(uint32_t(row), uint32_t(column));
                     std::printf("terrain sample (row %ld, column %ld), category %d:", row, column, int(tr::surfaceCategory(s.word)));
                     for (int k = 0; k < 4; ++k) {
-                        const tr::LayerBlend& b = tr::sampleLayer(s, k);
+                        const tr::TextureLayerInfo& b = tr::sampleLayer(s, k);
                         const int entry = tr::textureLayerOf(b);
-                        std::printf(" [%d %s w%d c%d]", int(b.layerIndex),
-                                    entry >= 0 && size_t(entry) < map.textureLayers.size() ? map.textureLayers[entry].name.c_str() : "-", int(b.weight),
-                                    int(tr::slotCoverage(s, k)));
+                        std::printf(" [%d %s opacity %d relative opacity %d]", int(b.channelId),
+                                    entry >= 0 && size_t(entry) < map.textureLayers.size() ? map.textureLayers[entry].name.c_str() : "-", int(b.opacity),
+                                    int(tr::slotRelativeOpacity(s, k)));
                     }
                     std::printf("\n");
                 }
@@ -4567,33 +5384,33 @@ int main(int argc, char** argv) {
         else
             std::puts("pick at centre: nothing");
 
-        SDL_GPUTransferBufferCreateInfo info = {};
-        info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+        gpu::TransferBufferCreateInfo info = {};
+        info.usage = gpu::TRANSFERBUFFERUSAGE_DOWNLOAD;
         info.size = width * height * 4;
-        SDL_GPUTransferBuffer* download = SDL_CreateGPUTransferBuffer(device, &info);
-        SDL_GPUCommandBuffer* commands = SDL_AcquireGPUCommandBuffer(device);
+        gpu::TransferBuffer* download = gpu::CreateTransferBuffer(device, &info);
+        gpu::CommandBuffer* commands = gpu::AcquireCommandBuffer(device);
         renderer.record(commands);
-        SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(commands);
-        SDL_GPUTextureRegion source = {};
+        gpu::CopyPass* copy = gpu::BeginCopyPass(commands);
+        gpu::TextureRegion source = {};
         source.texture = renderer.colourTarget();
         source.w = width;
         source.h = height;
         source.d = 1;
-        SDL_GPUTextureTransferInfo destination = {};
+        gpu::TextureTransferInfo destination = {};
         destination.transfer_buffer = download;
         destination.pixels_per_row = width;
         destination.rows_per_layer = height;
-        SDL_DownloadFromGPUTexture(copy, &source, &destination);
-        SDL_EndGPUCopyPass(copy);
-        SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(commands);
-        SDL_WaitForGPUFences(device, true, &fence, 1);
-        SDL_ReleaseGPUFence(device, fence);
-        const void* pixels = SDL_MapGPUTransferBuffer(device, download, false);
+        gpu::DownloadFromTexture(copy, &source, &destination);
+        gpu::EndCopyPass(copy);
+        gpu::Fence* fence = gpu::SubmitCommandBufferAndAcquireFence(commands);
+        gpu::WaitForFences(device, true, &fence, 1);
+        gpu::ReleaseFence(device, fence);
+        const void* pixels = gpu::MapTransferBuffer(device, download, false);
         FILE* f = std::fopen(argv[4], "wb");
         std::fwrite(pixels, 1, width * height * 4, f);
         std::fclose(f);
-        SDL_UnmapGPUTransferBuffer(device, download);
-        SDL_ReleaseGPUTransferBuffer(device, download);
+        gpu::UnmapTransferBuffer(device, download);
+        gpu::ReleaseTransferBuffer(device, download);
 
         // Focus check: from a camera looking 30 degrees up (the old failure case), "show in viewport" must not put
         // the camera under the terrain. Targets below the terrain surface (caves, interiors) are counted apart.
@@ -4623,14 +5440,14 @@ int main(int argc, char** argv) {
             std::printf("focus check: %zu targets, camera under the terrain for %zu (%zu targets below the surface skipped)\n",
                         tried, underground, caveTargets);
         }
-        SDL_WaitForGPUIdle(device);
+        gpu::WaitForIdle(device);
     } catch (const std::exception& e) {
         std::printf("error: %s\n", e.what());               // report instead of aborting (a Debug Error dialog)
-        SDL_DestroyGPUDevice(device);
+        gpu::DestroyDevice(device);
         SDL_Quit();
         return 2;
     }
-    SDL_DestroyGPUDevice(device);
+    gpu::DestroyDevice(device);
     SDL_Quit();
     std::puts("done");
     return 0;
